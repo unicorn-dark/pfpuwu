@@ -50,7 +50,7 @@
 		['💎', '🐸', '🍒'],
 		['🦄', '🚀', '🍒']
 	]);
-	let reelOffsets = $state<[number, number, number]>([-CELL_H, -CELL_H, -CELL_H]);
+	let reelOffsets = $state<[number, number, number]>([0, 0, 0]);
 	let reelDurations = $state<[number, number, number]>([0, 0, 0]);
 	let reelRolling = $state<[boolean, boolean, boolean]>([false, false, false]);
 	let leverPulled = $state(false);
@@ -59,6 +59,20 @@
 	let lastHandledSeq = 0;
 	let lastHandledSpace = 0;
 	let timers: number[] = [];
+
+	// Keep initial idle payline synced to displayReels when returning to Slots tab
+	$effect(() => {
+		const [r0, r1, r2] = displayReels;
+		if (lastHandledSeq === 0 && !isSpinning) {
+			reelDurations = [0, 0, 0];
+			reelOffsets = [0, 0, 0];
+			reelStrips = [
+				['🚀', r0, '🍒'],
+				['💎', r1, '🐸'],
+				['🦄', r2, '💀']
+			];
+		}
+	});
 
 	function clearAllTimers() {
 		for (const t of timers) clearTimeout(t);
@@ -124,9 +138,9 @@
 			window.setTimeout(() => {
 				reelDurations = [d1, d2, d3];
 				reelOffsets = [
-					-(strip1.length - 2) * CELL_H,
-					-(strip2.length - 2) * CELL_H,
-					-(strip3.length - 2) * CELL_H
+					-(strip1.length - 3) * CELL_H,
+					-(strip2.length - 3) * CELL_H,
+					-(strip3.length - 3) * CELL_H
 				];
 			}, 25)
 		);
@@ -396,6 +410,7 @@
 
 	.reel-window {
 		position: relative;
+		box-sizing: content-box;
 		height: 168px; /* 3 * 56px CELL_H -> middle row centered pixel-exact */
 		overflow: hidden;
 		border-radius: 0;
@@ -423,6 +438,8 @@
 	}
 
 	.reel-cell {
+		box-sizing: border-box;
+		flex-shrink: 0;
 		height: 56px;
 		display: flex;
 		align-items: center;
