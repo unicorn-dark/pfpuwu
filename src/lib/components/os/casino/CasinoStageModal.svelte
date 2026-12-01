@@ -418,28 +418,48 @@
 		style="transform: translate3d({shakeOffset.x}px, {shakeOffset.y}px, 0);"
 		onclick={(e) => e.stopPropagation()}
 	>
-		<!-- Marquee Chasing LED Bulb Crown -->
-		<div class="marquee-rail top" aria-hidden="true">
+		<!-- Classic Windows 98 Title Bar -->
+		<div class="win98-title-bar casino-title-bar">
+			<div class="title-left">
+				<span class="title-icon">{currentMeta.icon}</span>
+				<span class="win98-title-txt">{currentMeta.title}</span>
+				<span class="title-badge-sep">—</span>
+				<span class="title-rule-tag">{currentMeta.badge}</span>
+			</div>
+			<div class="title-actions">
+				<button
+					type="button"
+					class="win98-title-btn {sfxMuted ? 'muted' : ''}"
+					title={sfxMuted ? 'Unmute Casino SFX' : 'Mute Casino SFX'}
+					onclick={toggleSfxMute}
+				>
+					{sfxMuted ? '🔇' : '🔊'}
+				</button>
+				<button
+					type="button"
+					class="win98-title-btn close-x"
+					title="Stand up from table (ESC)"
+					onclick={onClose}
+				>
+					✕
+				</button>
+			</div>
+		</div>
+
+		<!-- Recessed Pixel Marquee LED Crown -->
+		<div class="marquee-rail" aria-hidden="true">
 			{#each topBulbs as b}
 				<span class="led-bulb {b % 2 === 0 ? 'even' : 'odd'}" style="--idx: {b};"></span>
 			{/each}
 		</div>
 
-		<!-- Stage Header -->
-		<header class="stage-header">
-			<div class="title-cluster">
-				<span class="game-emblem">{currentMeta.icon}</span>
-				<div class="title-texts">
-					<h2>{currentMeta.title}</h2>
-					<span class="rule-badge">{currentMeta.badge}</span>
-				</div>
-			</div>
-
+		<!-- Single-Row Win98 Table Switcher + Sunken LCD Bankroll -->
+		<header class="win98-toolbar">
 			<nav class="table-hop-nav" aria-label="Switch Casino Table">
 				{#each CASINO_TABLES as t}
 					<button
 						type="button"
-						class="hop-pill {activeGame === t.id ? 'active' : ''}"
+						class="win98-tab-btn {activeGame === t.id ? 'active' : ''}"
 						disabled={roundLocked && activeGame !== t.id}
 						title={roundLocked && activeGame !== t.id ? 'Finish current round first' : t.title}
 						onclick={() => {
@@ -455,7 +475,7 @@
 			</nav>
 
 			<div class="bankroll-cluster">
-				<div class="odometer-pill" title="Your $UWU Casino Bankroll">
+				<div class="odometer-lcd" title="Your $UWU Casino Bankroll">
 					<span class="coin-dot">🪙</span>
 					<span class="odometer-val">{displayChips.toLocaleString()}</span>
 					<span class="odometer-unit">$UWU</span>
@@ -465,24 +485,13 @@
 						</span>
 					{/each}
 				</div>
-
 				<button
 					type="button"
-					class="stage-icon-btn {sfxMuted ? 'muted' : ''}"
-					title={sfxMuted ? 'Unmute Casino SFX' : 'Mute Casino SFX'}
-					onclick={toggleSfxMute}
-				>
-					{sfxMuted ? '🔇' : '🔊'}
-				</button>
-
-				<button
-					type="button"
-					class="standup-btn"
-					title="Stand up from table (ESC)"
+					class="standup-win98-btn"
+					title="Stand up (ESC)"
 					onclick={onClose}
 				>
-					<span>ESC</span>
-					<span>Stand Up</span>
+					Stand Up [ESC]
 				</button>
 			</div>
 		</header>
@@ -492,11 +501,11 @@
 			{@render children?.()}
 		</main>
 
-		<!-- Shared Tactile Clay Poker Chip Rack -->
+		<!-- Compact Win98 Clay Poker Chip Rack Footer -->
 		{#if showChipRack}
 			<footer class="chip-rack-footer {roundLocked ? 'locked' : ''}">
-				<div class="wager-readout">
-					<span class="wager-cap">BET WAGER</span>
+				<div class="wager-lcd">
+					<span class="wager-cap">BET:</span>
 					<strong class="wager-num">{selectedWager.toLocaleString()} $UWU</strong>
 				</div>
 
@@ -543,13 +552,6 @@
 			</footer>
 		{/if}
 
-		<!-- Bottom Marquee Strip -->
-		<div class="marquee-rail bottom" aria-hidden="true">
-			{#each topBulbs as b}
-				<span class="led-bulb {b % 2 === 1 ? 'even' : 'odd'}" style="--idx: {b};"></span>
-			{/each}
-		</div>
-
 		<!-- Full-Stage 60FPS Particle FX Overlay -->
 		<canvas bind:this={fxCanvas} class="fx-overlay-canvas"></canvas>
 
@@ -573,10 +575,10 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 10px;
-		background: radial-gradient(circle at 50% 42%, rgba(16, 10, 36, 0.78), rgba(4, 4, 12, 0.9));
-		backdrop-filter: blur(5px);
-		animation: backdropFadeIn 180ms ease-out;
+		padding: 6px;
+		background: rgba(4, 6, 18, 0.72);
+		backdrop-filter: blur(2px);
+		animation: backdropFadeIn 140ms ease-out;
 	}
 
 	@keyframes backdropFadeIn {
@@ -588,283 +590,343 @@
 		}
 	}
 
+	/* Authentic Windows 98 Window Chrome */
 	.casino-cabinet {
 		position: relative;
-		width: min(880px, 98%);
-		max-height: 95%;
+		width: min(820px, 98%);
+		max-height: 97%;
 		display: flex;
 		flex-direction: column;
-		border-radius: 14px;
-		background: linear-gradient(180deg, #161326 0%, #0b0a16 100%);
-		border: 2px solid #c99a3c;
+		border-radius: 0;
+		background: #c0c0c0;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
 		box-shadow:
-			0 24px 60px rgba(0, 0, 0, 0.88),
-			0 0 36px rgba(255, 200, 70, 0.22),
-			inset 0 1px 0 rgba(255, 238, 170, 0.28);
+			0 0 0 1px #000000,
+			8px 10px 28px rgba(0, 0, 0, 0.85);
 		overflow: hidden;
-		color: #f8fafc;
-		transition: box-shadow 220ms ease, border-color 220ms ease;
+		color: #000000;
 		will-change: transform;
+		transition: box-shadow 180ms ease;
 	}
 
 	.casino-cabinet.mood-active {
-		border-color: #22d3ee;
 		box-shadow:
-			0 24px 60px rgba(0, 0, 0, 0.9),
-			0 0 42px rgba(34, 211, 238, 0.34);
+			0 0 0 1px #000000,
+			0 0 28px rgba(0, 229, 255, 0.45),
+			8px 10px 28px rgba(0, 0, 0, 0.85);
 	}
 
 	.casino-cabinet.mood-tension {
-		border-color: #ff3b5c;
 		box-shadow:
-			0 24px 60px rgba(0, 0, 0, 0.92),
-			0 0 54px rgba(255, 59, 92, 0.55);
+			0 0 0 1px #000000,
+			0 0 38px rgba(255, 23, 68, 0.7),
+			8px 10px 28px rgba(0, 0, 0, 0.9);
 	}
 
 	.casino-cabinet.mood-win {
-		border-color: #22c55e;
 		box-shadow:
-			0 24px 60px rgba(0, 0, 0, 0.9),
-			0 0 52px rgba(34, 197, 94, 0.55);
+			0 0 0 1px #000000,
+			0 0 38px rgba(0, 230, 118, 0.65),
+			8px 10px 28px rgba(0, 0, 0, 0.9);
 	}
 
 	.casino-cabinet.mood-jackpot {
-		border-color: #fde047;
 		box-shadow:
-			0 24px 60px rgba(0, 0, 0, 0.92),
-			0 0 70px rgba(250, 204, 21, 0.72);
+			0 0 0 1px #000000,
+			0 0 54px rgba(255, 215, 0, 0.85),
+			8px 10px 28px rgba(0, 0, 0, 0.9);
 	}
 
 	.casino-cabinet.mood-loss {
-		border-color: #b91c1c;
 		box-shadow:
-			0 24px 60px rgba(0, 0, 0, 0.92),
-			0 0 40px rgba(185, 28, 28, 0.5);
+			0 0 0 1px #000000,
+			0 0 32px rgba(213, 0, 0, 0.65),
+			8px 10px 28px rgba(0, 0, 0, 0.9);
 	}
 
-	/* Animated Marquee Bulbs */
+	/* Classic Win98 Title Bar */
+	.casino-title-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 3px 6px;
+		background: linear-gradient(90deg, #000080 0%, #1084d0 100%);
+		color: #ffffff;
+		flex-shrink: 0;
+		user-select: none;
+	}
+
+	.mood-tension .casino-title-bar,
+	.mood-loss .casino-title-bar {
+		background: linear-gradient(90deg, #7f0000 0%, #d32f2f 100%);
+	}
+
+	.mood-jackpot .casino-title-bar {
+		background: linear-gradient(90deg, #7c2d12 0%, #ca8a04 100%);
+	}
+
+	.mood-win .casino-title-bar {
+		background: linear-gradient(90deg, #004d40 0%, #00897b 100%);
+	}
+
+	.title-left {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+	}
+
+	.title-icon {
+		font-size: 13px;
+		line-height: 1;
+	}
+
+	.win98-title-txt {
+		font-size: 11.5px;
+		font-weight: bold;
+		letter-spacing: 0.02em;
+		color: #ffffff;
+	}
+
+	.title-badge-sep {
+		opacity: 0.6;
+		font-size: 10px;
+	}
+
+	.title-rule-tag {
+		font-size: 10px;
+		font-weight: bold;
+		color: #ffff80;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.title-actions {
+		display: flex;
+		align-items: center;
+		gap: 3px;
+		flex-shrink: 0;
+	}
+
+	.win98-title-btn {
+		width: 20px;
+		height: 18px;
+		padding: 0;
+		background: #c0c0c0;
+		color: #000000;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
+		border-radius: 0;
+		font-size: 10px;
+		font-weight: bold;
+		line-height: 1;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		cursor: pointer;
+	}
+
+	.win98-title-btn:active {
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+	}
+
+	.win98-title-btn.muted {
+		color: #b71c1c;
+	}
+
+	/* Sunken Pixel Marquee Strip */
 	.marquee-rail {
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		padding: 4px 14px;
-		background: linear-gradient(90deg, #1b132b, #281b3a, #1b132b);
-		border-bottom: 1px solid rgba(255, 215, 100, 0.25);
+		margin: 4px 6px 0;
+		padding: 3px 8px;
+		background: #0a0714;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
 		flex-shrink: 0;
 	}
 
-	.marquee-rail.bottom {
-		border-bottom: none;
-		border-top: 1px solid rgba(255, 215, 100, 0.25);
-	}
-
 	.led-bulb {
-		width: 7px;
-		height: 7px;
-		border-radius: 50%;
+		width: 6px;
+		height: 6px;
+		border-radius: 0;
 		background: #ffd166;
-		box-shadow: 0 0 6px #fbbf24;
-		opacity: 0.45;
-		animation: bulbChase 1.4s infinite ease-in-out;
-		animation-delay: calc(var(--idx) * 0.06s);
+		box-shadow: 0 0 5px #fbbf24;
+		opacity: 0.42;
+		animation: bulbChase 1.2s infinite ease-in-out;
+		animation-delay: calc(var(--idx) * 0.05s);
 	}
 
 	.mood-active .led-bulb {
-		background: #38bdf8;
-		box-shadow: 0 0 8px #0ea5e9;
-		animation-duration: 0.7s;
+		background: #00e5ff;
+		box-shadow: 0 0 7px #00e5ff;
+		animation-duration: 0.65s;
 	}
 
 	.mood-tension .led-bulb {
-		background: #ff2e55;
-		box-shadow: 0 0 11px #ff2e55;
-		animation-duration: 0.28s;
+		background: #ff1744;
+		box-shadow: 0 0 10px #ff1744;
+		animation-duration: 0.25s;
 	}
 
 	.mood-win .led-bulb,
 	.mood-jackpot .led-bulb {
-		background: #fde047;
-		box-shadow: 0 0 12px #facc15;
-		animation: jackpotStrobe 0.35s infinite alternate;
+		background: #ffea00;
+		box-shadow: 0 0 10px #ffea00;
+		animation: jackpotStrobe 0.32s infinite alternate;
 		animation-delay: calc(var(--idx) * 0.03s);
 	}
 
 	.mood-loss .led-bulb {
 		background: #ef4444;
-		box-shadow: 0 0 6px #991b1b;
-		animation-duration: 1.8s;
+		box-shadow: 0 0 5px #991b1b;
+		animation-duration: 1.6s;
 	}
 
 	@keyframes bulbChase {
 		0%, 100% {
 			opacity: 0.28;
-			transform: scale(0.85);
 		}
 		50% {
 			opacity: 1;
-			transform: scale(1.2);
 		}
 	}
 
 	@keyframes jackpotStrobe {
 		0% {
-			opacity: 0.4;
-			background: #facc15;
-			transform: scale(0.9);
+			opacity: 0.45;
+			background: #ffea00;
 		}
 		50% {
 			opacity: 1;
-			background: #22d3ee;
-			transform: scale(1.3);
+			background: #00e5ff;
 		}
 		100% {
 			opacity: 1;
-			background: #f472b6;
-			transform: scale(1.15);
+			background: #ff4081;
 		}
 	}
 
-	/* Header */
-	.stage-header {
+	/* Single-Row Win98 Table Switcher + Bankroll LCD */
+	.win98-toolbar {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 8px;
-		padding: 8px 12px;
-		background: linear-gradient(90deg, rgba(24, 18, 44, 0.98), rgba(14, 18, 36, 0.98));
-		border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+		gap: 6px;
+		padding: 5px 6px 2px;
+		background: #c0c0c0;
 		flex-wrap: wrap;
 		flex-shrink: 0;
-	}
-
-	.title-cluster {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		min-width: 0;
-	}
-
-	.game-emblem {
-		font-size: 22px;
-		filter: drop-shadow(0 0 8px rgba(255, 215, 0, 0.5));
-	}
-
-	.title-texts {
-		display: flex;
-		flex-direction: column;
-		line-height: 1.1;
-	}
-
-	.title-texts h2 {
-		margin: 0;
-		font-size: 13.5px;
-		font-weight: 900;
-		letter-spacing: 0.06em;
-		color: #fef08a;
-		text-shadow: 0 1px 8px rgba(250, 204, 21, 0.4);
-	}
-
-	.rule-badge {
-		font-size: 9.5px;
-		font-weight: 700;
-		letter-spacing: 0.05em;
-		color: #94a3b8;
-		margin-top: 2px;
 	}
 
 	.table-hop-nav {
 		display: flex;
 		align-items: center;
-		gap: 4px;
-		background: rgba(5, 6, 15, 0.65);
-		padding: 3px;
-		border-radius: 999px;
-		border: 1px solid rgba(255, 255, 255, 0.1);
+		gap: 3px;
 	}
 
-	.hop-pill {
+	.win98-tab-btn {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
-		padding: 4px 8px;
-		border-radius: 999px;
-		border: none;
-		background: transparent;
-		color: #cbd5e1;
-		font-size: 11px;
-		font-weight: 700;
-		cursor: pointer;
+		gap: 3px;
+		padding: 3px 7px;
+		border-radius: 0;
+		background: #d4d0c8;
+		color: #000000;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
 		font-family: inherit;
-		transition: background 140ms ease, color 140ms ease, transform 100ms ease;
+		font-size: 11px;
+		font-weight: bold;
+		cursor: pointer;
 	}
 
-	.hop-pill:hover:not(:disabled) {
-		background: rgba(255, 255, 255, 0.12);
-		color: #ffffff;
+	.win98-tab-btn:hover:not(:disabled):not(.active) {
+		background: #e4e0d8;
 	}
 
-	.hop-pill.active {
-		background: linear-gradient(135deg, #f59e0b, #eab308);
-		color: #111827;
-		box-shadow: 0 0 12px rgba(245, 158, 11, 0.45);
+	.win98-tab-btn.active {
+		background: #000080;
+		color: #ffff00;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
 	}
 
-	.hop-pill:disabled {
-		opacity: 0.4;
+	.win98-tab-btn:disabled {
+		opacity: 0.45;
 		cursor: not-allowed;
 	}
 
 	.bankroll-cluster {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 5px;
 	}
 
-	.odometer-pill {
+	.odometer-lcd {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
-		background: linear-gradient(180deg, #091326, #040914);
-		border: 1.5px solid rgba(250, 204, 21, 0.6);
-		border-radius: 8px;
-		padding: 4px 10px;
-		box-shadow: inset 0 1px 6px rgba(0, 0, 0, 0.8), 0 0 12px rgba(250, 204, 21, 0.16);
+		gap: 4px;
+		background: #050a18;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		padding: 2px 8px;
 	}
 
 	.odometer-val {
 		font-family: 'Courier New', monospace;
-		font-size: 14px;
+		font-size: 13px;
 		font-weight: 900;
-		color: #fde047;
+		color: #00ff88;
 		font-variant-numeric: tabular-nums;
 	}
 
 	.odometer-unit {
-		font-size: 10px;
+		font-size: 9.5px;
 		font-weight: 800;
-		color: #f59e0b;
+		color: #ffd700;
 	}
 
 	.delta-pop {
 		position: absolute;
 		right: 6px;
-		bottom: -16px;
+		bottom: -15px;
 		font-family: 'Courier New', monospace;
 		font-size: 11.5px;
 		font-weight: 900;
 		pointer-events: none;
 		animation: deltaFloat 1.1s ease-out forwards;
-		text-shadow: 0 2px 6px #000;
-		z-index: 10;
+		text-shadow: 0 2px 4px #000;
+		z-index: 20;
 	}
 
 	.delta-pop.pos {
-		color: #4ade80;
+		color: #00ff88;
 	}
 
 	.delta-pop.neg {
-		color: #fb7185;
+		color: #ff5252;
 	}
 
 	@keyframes deltaFloat {
@@ -878,57 +940,34 @@
 		}
 		100% {
 			opacity: 0;
-			transform: translateY(18px) scale(0.95);
+			transform: translateY(16px) scale(0.95);
 		}
 	}
 
-	.stage-icon-btn {
-		background: rgba(255, 255, 255, 0.08);
-		border: 1px solid rgba(255, 255, 255, 0.16);
-		color: #ffffff;
-		border-radius: 7px;
-		padding: 5px 8px;
-		font-size: 13px;
-		cursor: pointer;
-		line-height: 1;
-	}
-
-	.stage-icon-btn:hover {
-		background: rgba(255, 255, 255, 0.18);
-	}
-
-	.stage-icon-btn.muted {
-		opacity: 0.55;
-		border-color: rgba(248, 113, 113, 0.5);
-	}
-
-	.standup-btn {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		background: rgba(220, 38, 38, 0.22);
-		border: 1px solid rgba(248, 113, 113, 0.55);
-		color: #fecaca;
-		border-radius: 7px;
-		padding: 5px 9px;
-		font-size: 11px;
-		font-weight: 800;
-		cursor: pointer;
+	.standup-win98-btn {
+		background: #d4d0c8;
+		color: #8b0000;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
+		border-radius: 0;
+		padding: 3px 7px;
 		font-family: inherit;
-		transition: background 120ms ease, transform 100ms ease;
+		font-size: 10.5px;
+		font-weight: bold;
+		cursor: pointer;
 	}
 
-	.standup-btn:hover {
-		background: rgba(220, 38, 38, 0.45);
-		color: #ffffff;
+	.standup-win98-btn:hover {
+		background: #ffebee;
 	}
 
-	.standup-btn span:first-child {
-		background: rgba(0, 0, 0, 0.45);
-		padding: 1px 4px;
-		border-radius: 3px;
-		font-size: 9px;
-		color: #fca5a5;
+	.standup-win98-btn:active {
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
 	}
 
 	/* Body */
@@ -936,107 +975,108 @@
 		flex: 1 1 auto;
 		min-height: 0;
 		overflow-y: auto;
-		padding: 10px 14px;
+		padding: 5px 6px;
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: 6px;
 	}
 
-	/* Clay Poker Chip Rack Footer */
+	/* Compact Win98 Clay Poker Chip Rack Footer */
 	.chip-rack-footer {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 10px;
-		padding: 8px 14px;
-		background: linear-gradient(180deg, #1b142a 0%, #100b1a 100%);
-		border-top: 1px solid rgba(255, 215, 100, 0.2);
+		gap: 8px;
+		padding: 4px 8px;
+		background: #c0c0c0;
+		border-top: 2px groove #ffffff;
 		flex-wrap: wrap;
 		flex-shrink: 0;
 	}
 
 	.chip-rack-footer.locked {
-		opacity: 0.55;
+		opacity: 0.6;
 	}
 
-	.wager-readout {
-		display: flex;
-		flex-direction: column;
-		line-height: 1.15;
+	.wager-lcd {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		background: #060b19;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		padding: 3px 8px;
 	}
 
 	.wager-cap {
-		font-size: 9px;
-		font-weight: 800;
-		letter-spacing: 0.08em;
+		font-size: 9.5px;
+		font-weight: bold;
 		color: #94a3b8;
 	}
 
 	.wager-num {
 		font-family: 'Courier New', monospace;
-		font-size: 13.5px;
+		font-size: 12px;
 		font-weight: 900;
-		color: #fde047;
+		color: #ffd700;
 	}
 
 	.poker-chips-row {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 6px;
 	}
 
 	.clay-chip {
 		position: relative;
-		width: 40px;
-		height: 40px;
+		width: 32px;
+		height: 32px;
 		border-radius: 50%;
-		border: 3.5px dashed var(--chip-rim);
+		border: 3px dashed var(--chip-rim);
 		background: radial-gradient(circle at 32% 30%, rgba(255, 255, 255, 0.35), transparent 55%),
 			var(--chip-bg);
 		color: #ffffff;
 		font-family: 'Courier New', monospace;
-		font-size: 10.5px;
+		font-size: 9.5px;
 		font-weight: 900;
 		cursor: pointer;
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		box-shadow:
-			0 4px 0 rgba(0, 0, 0, 0.72),
-			0 6px 12px rgba(0, 0, 0, 0.5),
-			inset 0 0 0 2px rgba(0, 0, 0, 0.35);
-		transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 120ms ease;
+			0 3px 0 rgba(0, 0, 0, 0.72),
+			0 4px 8px rgba(0, 0, 0, 0.45),
+			inset 0 0 0 1.5px rgba(0, 0, 0, 0.35);
+		transition: transform 110ms ease, box-shadow 110ms ease;
 	}
 
 	.clay-chip:hover:not(:disabled) {
-		transform: translateY(-4px) scale(1.06);
-		box-shadow:
-			0 7px 0 rgba(0, 0, 0, 0.7),
-			0 10px 18px rgba(255, 215, 0, 0.35),
-			inset 0 0 0 2px rgba(255, 255, 255, 0.4);
+		transform: translateY(-2px) scale(1.06);
 	}
 
 	.clay-chip.selected {
-		transform: translateY(-5px) scale(1.1);
+		transform: translateY(-3px) scale(1.1);
 		box-shadow:
-			0 7px 0 rgba(0, 0, 0, 0.75),
-			0 0 18px #fde047,
+			0 4px 0 rgba(0, 0, 0, 0.8),
+			0 0 12px #ffd700,
 			inset 0 0 0 2px #fde047;
 	}
 
 	.clay-chip.bouncing {
-		animation: chipDrop 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+		animation: chipDrop 190ms cubic-bezier(0.34, 1.56, 0.64, 1);
 	}
 
 	@keyframes chipDrop {
 		0% {
-			transform: translateY(-10px) scale(1.16);
+			transform: translateY(-7px) scale(1.14);
 		}
 		60% {
 			transform: translateY(2px) scale(0.95);
 		}
 		100% {
-			transform: translateY(-5px) scale(1.1);
+			transform: translateY(-3px) scale(1.1);
 		}
 	}
 
@@ -1048,8 +1088,8 @@
 		background: rgba(0, 0, 0, 0.45);
 		border: 1px solid rgba(255, 255, 255, 0.35);
 		border-radius: 50%;
-		width: 26px;
-		height: 26px;
+		width: 20px;
+		height: 20px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -1059,30 +1099,34 @@
 	.quick-mults {
 		display: flex;
 		align-items: center;
-		gap: 5px;
+		gap: 4px;
 	}
 
 	.q-mult-btn {
-		background: rgba(255, 255, 255, 0.08);
-		border: 1px solid rgba(255, 255, 255, 0.22);
-		color: #e2e8f0;
+		background: #d4d0c8;
+		color: #000000;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
+		border-radius: 0;
 		font-family: inherit;
 		font-size: 11px;
-		font-weight: 800;
-		padding: 6px 10px;
-		border-radius: 6px;
+		font-weight: bold;
+		padding: 3px 8px;
 		cursor: pointer;
 	}
 
-	.q-mult-btn:hover:not(:disabled) {
-		background: rgba(255, 255, 255, 0.2);
-		color: #ffffff;
+	.q-mult-btn:active:not(:disabled) {
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
 	}
 
 	.q-mult-btn.max {
-		background: rgba(245, 158, 11, 0.24);
-		border-color: rgba(251, 191, 36, 0.6);
-		color: #fde047;
+		background: #000080;
+		color: #ffff00;
 	}
 
 	.q-mult-btn:disabled {
@@ -1090,7 +1134,7 @@
 		opacity: 0.45;
 	}
 
-	/* FX Overlay Canvas & Splash */
+	/* FX Overlay Canvas & Retro Splash Plaque */
 	.fx-overlay-canvas {
 		position: absolute;
 		inset: 0;
@@ -1108,43 +1152,42 @@
 		z-index: 32;
 		pointer-events: none;
 		text-align: center;
-		padding: 12px 26px;
-		border-radius: 14px;
-		backdrop-filter: blur(4px);
-		animation: splashPop 1.65s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+		padding: 10px 22px;
+		border-radius: 0;
+		animation: splashPop 1.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 	}
 
 	.kinetic-splash.kind-win {
-		background: linear-gradient(135deg, rgba(6, 78, 59, 0.92), rgba(21, 128, 61, 0.92));
-		border: 2px solid #4ade80;
-		box-shadow: 0 0 40px rgba(74, 222, 128, 0.65);
+		background: #064e3b;
+		border: 3px ridge #00ff88;
+		box-shadow: 4px 4px 0 #000000, 0 0 28px rgba(0, 255, 136, 0.7);
 	}
 
 	.kinetic-splash.kind-jackpot {
-		background: linear-gradient(135deg, rgba(120, 53, 15, 0.95), rgba(161, 98, 7, 0.95));
-		border: 2.5px solid #fde047;
-		box-shadow: 0 0 56px rgba(250, 204, 21, 0.85);
+		background: #78350f;
+		border: 3px ridge #ffd700;
+		box-shadow: 4px 4px 0 #000000, 0 0 42px rgba(255, 215, 0, 0.9);
 	}
 
 	.kinetic-splash.kind-loss {
-		background: linear-gradient(135deg, rgba(127, 29, 29, 0.92), rgba(69, 10, 10, 0.94));
-		border: 2px solid #f87171;
-		box-shadow: 0 0 40px rgba(239, 68, 68, 0.65);
+		background: #7f1d1d;
+		border: 3px ridge #ff5252;
+		box-shadow: 4px 4px 0 #000000, 0 0 28px rgba(255, 23, 68, 0.75);
 	}
 
 	.splash-headline {
-		font-size: 24px;
+		font-size: 21px;
 		font-weight: 900;
-		letter-spacing: 0.08em;
+		letter-spacing: 0.06em;
 		color: #ffffff;
-		text-shadow: 0 3px 12px rgba(0, 0, 0, 0.8);
+		text-shadow: 2px 2px 0 #000000;
 	}
 
 	.splash-subline {
 		font-family: 'Courier New', monospace;
-		font-size: 15px;
+		font-size: 14px;
 		font-weight: 900;
-		color: #fef08a;
+		color: #ffff00;
 		margin-top: 2px;
 	}
 
@@ -1171,17 +1214,19 @@
 	}
 
 	@media (max-width: 720px) {
-		.hop-label {
+		.hop-label,
+		.title-rule-tag,
+		.title-badge-sep {
 			display: none;
 		}
 		.clay-chip {
-			width: 34px;
-			height: 34px;
-			font-size: 9.5px;
+			width: 28px;
+			height: 28px;
+			font-size: 8.5px;
 		}
 		.chip-inner {
-			width: 22px;
-			height: 22px;
+			width: 17px;
+			height: 17px;
 		}
 	}
 </style>

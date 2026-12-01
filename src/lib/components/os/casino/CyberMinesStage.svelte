@@ -199,108 +199,113 @@
 	.mines-stage {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: 6px;
 	}
 
 	.mines-layout {
 		display: grid;
-		grid-template-columns: 310px 1fr;
-		gap: 14px;
+		grid-template-columns: 248px 1fr;
+		gap: 10px;
 		align-items: stretch;
 	}
 
 	.vault-frame {
-		background: linear-gradient(180deg, #0b1324, #050914);
-		border: 2.5px solid #334155;
-		border-radius: 14px;
-		padding: 10px;
-		box-shadow: inset 0 0 28px rgba(0, 0, 0, 0.9);
-		transition: border-color 240ms ease, box-shadow 240ms ease;
+		background: #060b19;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		border-radius: 0;
+		padding: 7px;
+		box-shadow: inset 0 0 22px rgba(0, 0, 0, 0.9);
+		transition: outline-color 200ms ease, box-shadow 200ms ease;
 	}
 
 	.vault-frame.danger-1 {
-		border-color: #22d3ee;
-		box-shadow: 0 0 20px rgba(34, 211, 238, 0.35), inset 0 0 24px rgba(34, 211, 238, 0.14);
+		outline: 2px solid #00e5ff;
+		box-shadow: 0 0 14px rgba(0, 229, 255, 0.35), inset 0 0 18px rgba(0, 229, 255, 0.14);
 	}
 
 	.vault-frame.danger-2 {
-		border-color: #f59e0b;
-		box-shadow: 0 0 26px rgba(245, 158, 11, 0.45), inset 0 0 24px rgba(245, 158, 11, 0.18);
+		outline: 2px solid #f59e0b;
+		box-shadow: 0 0 20px rgba(245, 158, 11, 0.45), inset 0 0 18px rgba(245, 158, 11, 0.18);
 	}
 
 	.vault-frame.danger-3 {
-		border-color: #f43f5e;
-		box-shadow: 0 0 32px rgba(244, 63, 94, 0.65), inset 0 0 28px rgba(244, 63, 94, 0.22);
+		outline: 2px solid #ff1744;
+		box-shadow: 0 0 24px rgba(255, 23, 68, 0.65), inset 0 0 20px rgba(255, 23, 68, 0.22);
 	}
 
 	.vault-frame.phase-exploded {
-		border-color: #ef4444;
-		box-shadow: 0 0 38px rgba(239, 68, 68, 0.75);
+		outline: 2px solid #ef4444;
+		box-shadow: 0 0 28px rgba(239, 68, 68, 0.75);
 	}
 
 	.vault-grid {
 		display: grid;
 		grid-template-columns: repeat(5, 1fr);
-		gap: 6px;
+		gap: 4px;
 	}
 
 	.vault-tile {
 		position: relative;
 		aspect-ratio: 1;
-		border-radius: 8px;
-		border: 1.5px solid rgba(56, 189, 248, 0.25);
-		background: linear-gradient(145deg, #1e293b, #0f172a);
-		box-shadow: 0 3px 0 #020617, inset 0 1px 0 rgba(255, 255, 255, 0.12);
+		border-radius: 0;
+		border-top: 2px solid #94a3b8;
+		border-left: 2px solid #94a3b8;
+		border-right: 2px solid #0f172a;
+		border-bottom: 2px solid #0f172a;
+		background: #1e293b;
 		cursor: pointer;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		transition: transform 110ms ease, border-color 120ms ease, box-shadow 120ms ease;
 	}
 
 	.vault-tile.state-hidden:hover:not(:disabled) {
-		transform: translateY(-2px);
-		border-color: #38bdf8;
-		box-shadow: 0 5px 0 #020617, 0 0 14px rgba(56, 189, 248, 0.45);
+		background: #27364f;
+		outline: 1px solid #38bdf8;
 	}
 
 	.vault-tile.scanning {
-		border-color: #fde047;
-		background: #422006;
-		box-shadow: 0 0 16px rgba(250, 204, 21, 0.7);
-		transform: scale(0.94);
+		background: #713f12;
+		outline: 2px solid #fde047;
 	}
 
 	.vault-tile.state-gem {
-		background: radial-gradient(circle at 50% 40%, #059669, #064e3b);
-		border-color: #4ade80;
-		box-shadow: 0 0 16px rgba(74, 222, 128, 0.45), inset 0 0 10px rgba(167, 243, 208, 0.35);
+		background: #064e3b;
+		border-top: 2px solid #022c22;
+		border-left: 2px solid #022c22;
+		border-right: 2px solid #4ade80;
+		border-bottom: 2px solid #4ade80;
 	}
 
 	.vault-tile.state-bomb {
-		background: radial-gradient(circle at 50% 40%, #dc2626, #7f1d1d);
-		border-color: #fca5a5;
-		box-shadow: 0 0 18px rgba(239, 68, 68, 0.7);
+		background: #7f1d1d;
+		border-top: 2px solid #450a0a;
+		border-left: 2px solid #450a0a;
+		border-right: 2px solid #fca5a5;
+		border-bottom: 2px solid #fca5a5;
 	}
 
 	.vault-tile:disabled:not(.state-gem):not(.state-bomb) {
 		cursor: default;
-		opacity: 0.75;
+		opacity: 0.78;
 	}
 
 	.tile-core {
-		width: 10px;
-		height: 10px;
-		border-radius: 3px;
-		background: rgba(56, 189, 248, 0.24);
-		border: 1px solid rgba(56, 189, 248, 0.45);
+		width: 8px;
+		height: 8px;
+		border-radius: 0;
+		background: rgba(56, 189, 248, 0.28);
+		border: 1px solid rgba(56, 189, 248, 0.5);
 	}
 
 	.scan-ring {
-		width: 22px;
-		height: 22px;
+		width: 18px;
+		height: 18px;
 		border-radius: 50%;
-		border: 2.5px solid #fde047;
+		border: 2px solid #fde047;
 		border-top-color: transparent;
 		animation: spinScan 0.3s linear infinite;
 	}
@@ -312,7 +317,7 @@
 	}
 
 	.tile-emoji {
-		font-size: 24px;
+		font-size: 20px;
 		line-height: 1;
 	}
 
@@ -338,7 +343,7 @@
 			transform: scale(0.4);
 		}
 		55% {
-			transform: scale(1.32);
+			transform: scale(1.3);
 		}
 		100% {
 			transform: scale(1);
@@ -349,123 +354,147 @@
 		display: flex;
 		flex-direction: column;
 		justify-content: space-between;
-		gap: 10px;
+		gap: 7px;
 	}
 
-	.risk-card,
+	.risk-card {
+		background: #d4d0c8;
+		border: 2px groove #ffffff;
+		border-radius: 0;
+		padding: 7px 9px;
+		color: #000000;
+	}
+
 	.ladder-card {
-		background: rgba(15, 23, 42, 0.85);
-		border: 1px solid rgba(255, 255, 255, 0.12);
-		border-radius: 10px;
-		padding: 10px 12px;
+		background: #060b19;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		border-radius: 0;
+		padding: 8px 10px;
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
 	}
 
 	.card-cap {
 		display: block;
-		font-size: 9.5px;
+		font-size: 9px;
 		font-weight: 900;
-		letter-spacing: 0.08em;
-		color: #94a3b8;
-		margin-bottom: 6px;
+		letter-spacing: 0.06em;
+		color: #000080;
+		margin-bottom: 4px;
 	}
 
 	.risk-pills {
 		display: grid;
 		grid-template-columns: repeat(3, 1fr);
-		gap: 6px;
+		gap: 5px;
 	}
 
 	.risk-pill {
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		padding: 7px 6px;
-		border-radius: 8px;
-		background: rgba(255, 255, 255, 0.05);
-		border: 1.5px solid rgba(255, 255, 255, 0.12);
-		color: #cbd5e1;
+		padding: 5px 4px;
+		border-radius: 0;
+		background: #d4d0c8;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
+		color: #000000;
 		cursor: pointer;
 		font-family: inherit;
 	}
 
 	.risk-pill strong {
-		font-size: 11px;
+		font-size: 10.5px;
 	}
 
 	.risk-pill span {
-		font-size: 9px;
-		color: #94a3b8;
-		margin-top: 2px;
+		font-size: 8.5px;
+		color: #4b5563;
+		margin-top: 1px;
 	}
 
 	.risk-pill.active {
-		background: rgba(245, 158, 11, 0.22);
-		border-color: #fbbf24;
-		color: #fef08a;
+		background: #000080;
+		color: #ffff00;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+	}
+
+	.risk-pill.active span {
+		color: #bae6fd;
 	}
 
 	.risk-pill:disabled {
-		opacity: 0.45;
+		opacity: 0.5;
 		cursor: not-allowed;
-	}
-
-	.ladder-card {
-		display: flex;
-		flex-direction: column;
-		gap: 7px;
 	}
 
 	.ladder-row {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		font-size: 11px;
-		color: #94a3b8;
+		font-size: 10.5px;
+		color: #cbd5e1;
 	}
 
 	.mult-val {
 		font-family: 'Courier New', monospace;
-		font-size: 16px;
+		font-size: 15px;
 		color: #38bdf8;
 	}
 
 	.gems-val {
 		font-family: 'Courier New', monospace;
-		font-size: 14px;
+		font-size: 13px;
 		color: #4ade80;
 	}
 
 	.ladder-divider {
 		height: 1px;
-		background: rgba(255, 255, 255, 0.1);
+		background: rgba(255, 255, 255, 0.14);
 	}
 
 	.ladder-row.highlight strong {
-		color: #fde047;
+		color: #ffd700;
 		font-family: 'Courier New', monospace;
 	}
 
 	.vault-action-btn {
-		padding: 14px 16px;
-		border-radius: 10px;
-		border: 2px solid transparent;
+		padding: 10px 12px;
+		border-radius: 0;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
 		font-family: inherit;
-		font-size: 13px;
+		font-size: 12.5px;
 		font-weight: 900;
 		cursor: pointer;
 	}
 
+	.vault-action-btn:active:not(:disabled) {
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+	}
+
 	.vault-action-btn.arm {
-		background: linear-gradient(135deg, #2563eb, #0284c7);
-		border-color: #93c5fd;
-		color: #ffffff;
+		background: #000080;
+		color: #ffff00;
 	}
 
 	.vault-action-btn.cashout {
-		background: linear-gradient(135deg, #16a34a, #22c55e);
-		border-color: #bbf7d0;
-		color: #052e16;
-		box-shadow: 0 0 26px rgba(34, 197, 94, 0.6);
+		background: #16a34a;
+		color: #ffffff;
 	}
 
 	.vault-action-btn:disabled {
@@ -475,25 +504,26 @@
 
 	.mines-status {
 		text-align: center;
-		font-size: 11.5px;
-		font-weight: 800;
-		padding: 6px 10px;
-		border-radius: 8px;
-		background: rgba(15, 23, 42, 0.8);
-		border: 1px solid rgba(255, 255, 255, 0.1);
-		color: #e2e8f0;
+		font-size: 11px;
+		font-weight: bold;
+		padding: 4px 8px;
+		border-radius: 0;
+		background: #ffffe1;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		color: #111111;
 	}
 
 	.mines-status.phase-exploded {
-		background: rgba(127, 29, 29, 0.55);
-		border-color: #f87171;
-		color: #fecaca;
+		background: #ffebee;
+		color: #b71c1c;
 	}
 
 	.mines-status.phase-cashed_out {
-		background: rgba(6, 78, 59, 0.6);
-		border-color: #4ade80;
-		color: #bbf7d0;
+		background: #e8f5e9;
+		color: #1b5e20;
 	}
 
 	@media (max-width: 720px) {

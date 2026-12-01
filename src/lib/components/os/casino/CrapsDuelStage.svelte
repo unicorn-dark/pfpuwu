@@ -295,18 +295,21 @@
 	.craps-stage {
 		display: flex;
 		flex-direction: column;
-		gap: 9px;
+		gap: 6px;
 	}
 
 	.craps-topbar {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 8px;
-		background: rgba(15, 23, 42, 0.85);
-		border: 1px solid rgba(250, 204, 21, 0.25);
-		border-radius: 8px;
-		padding: 6px 10px;
+		gap: 6px;
+		background: #060b19;
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		border-radius: 0;
+		padding: 3px 8px;
 	}
 
 	.round-steps {
@@ -315,131 +318,141 @@
 	}
 
 	.r-step {
-		font-size: 10px;
+		font-size: 9.5px;
 		font-weight: 900;
-		padding: 2px 8px;
-		border-radius: 999px;
-		background: rgba(255, 255, 255, 0.06);
-		color: #64748b;
+		padding: 1px 7px;
+		border-radius: 0;
+		background: #1e293b;
+		color: #94a3b8;
+		border: 1px solid #475569;
 	}
 
 	.r-step.active {
 		background: #0284c7;
 		color: #ffffff;
-		box-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
+		border-color: #7dd3fc;
 	}
 
 	.r-step.done {
 		background: #059669;
 		color: #ecfdf5;
+		border-color: #6ee7b7;
 	}
 
 	.r-step.winner {
 		background: #eab308;
 		color: #111827;
+		border-color: #fef08a;
 	}
 
 	.craps-pot-badge {
-		font-size: 11.5px;
-		color: #fde047;
+		font-size: 11px;
+		color: #ffd700;
 	}
 
 	.ready-counter {
-		font-size: 10.5px;
+		font-size: 10px;
 		font-weight: 800;
-		color: #94a3b8;
+		color: #cbd5e1;
 	}
 
 	.craps-pit {
-		background: radial-gradient(ellipse at 50% 45%, #0c6441, #053521 75%);
-		border: 5px solid #7f1d1d;
-		box-shadow:
-			inset 0 0 0 2px rgba(250, 204, 21, 0.4),
-			inset 0 0 34px rgba(0, 0, 0, 0.72);
-		border-radius: 18px;
-		padding: 10px 12px;
+		background: radial-gradient(ellipse at 50% 45%, #0c6441, #053521 78%);
+		border-top: 3px solid #450a0a;
+		border-left: 3px solid #450a0a;
+		border-right: 3px solid #991b1b;
+		border-bottom: 3px solid #991b1b;
+		box-shadow: inset 0 0 0 1.5px rgba(250, 204, 21, 0.45), inset 0 0 26px rgba(0, 0, 0, 0.72);
+		border-radius: 0;
+		padding: 7px 9px;
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: 6px;
+		color: #ffffff;
 	}
 
 	.turn-callout {
 		text-align: center;
-		font-size: 11.5px;
+		font-size: 11px;
 		font-weight: 800;
-		padding: 5px 10px;
-		border-radius: 8px;
-		background: rgba(2, 6, 23, 0.55);
+		padding: 3px 8px;
+		border-radius: 0;
+		background: rgba(2, 6, 23, 0.65);
+		border: 1px solid rgba(255, 255, 255, 0.16);
 		color: #e2e8f0;
 	}
 
 	.turn-callout.my-turn {
 		background: rgba(234, 179, 8, 0.25);
-		border: 1px solid #fde047;
+		border-color: #fde047;
 		color: #fef08a;
 	}
 
 	.fighters-grid {
 		display: grid;
 		grid-template-columns: repeat(2, 1fr);
-		gap: 10px;
-	}
-
-	.pit-fighter {
-		background: rgba(2, 6, 23, 0.48);
-		border: 1.5px solid rgba(255, 255, 255, 0.14);
-		border-radius: 12px;
-		padding: 8px 10px;
-		display: flex;
-		flex-direction: column;
 		gap: 7px;
 	}
 
+	.pit-fighter {
+		background: rgba(2, 6, 23, 0.55);
+		border-top: 1.5px solid rgba(255, 255, 255, 0.25);
+		border-left: 1.5px solid rgba(255, 255, 255, 0.25);
+		border-right: 1.5px solid rgba(0, 0, 0, 0.7);
+		border-bottom: 1.5px solid rgba(0, 0, 0, 0.7);
+		border-radius: 0;
+		padding: 5px 8px;
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+	}
+
 	.pit-fighter.active-turn {
-		border-color: #38bdf8;
-		box-shadow: 0 0 20px rgba(56, 189, 248, 0.45);
+		outline: 2px solid #38bdf8;
+		box-shadow: 0 0 14px rgba(56, 189, 248, 0.45);
 	}
 
 	.pit-fighter.winner {
-		border-color: #fde047;
-		background: rgba(234, 179, 8, 0.14);
-		box-shadow: 0 0 24px rgba(250, 204, 21, 0.55);
+		outline: 2px solid #ffd700;
+		background: rgba(234, 179, 8, 0.16);
+		box-shadow: 0 0 18px rgba(250, 204, 21, 0.55);
 	}
 
 	.fighter-top {
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		font-size: 11px;
+		font-size: 10.5px;
 		font-weight: 800;
 	}
 
 	.fighter-total {
 		font-family: 'Courier New', monospace;
-		color: #fde047;
-		background: rgba(0, 0, 0, 0.45);
-		padding: 1px 7px;
-		border-radius: 999px;
+		color: #ffd700;
+		background: #000000;
+		padding: 1px 6px;
+		border: 1px solid #ffd700;
+		border-radius: 0;
 	}
 
 	.dice-tray {
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		gap: 10px;
-		min-height: 48px;
+		gap: 8px;
+		min-height: 38px;
 	}
 
 	.pit-die {
-		width: 42px;
-		height: 42px;
-		border-radius: 8px;
-		padding: 5px;
+		width: 34px;
+		height: 34px;
+		border-radius: 5px;
+		padding: 4px;
 		display: grid;
 		grid-template-columns: repeat(3, 1fr);
 		grid-template-rows: repeat(3, 1fr);
 		gap: 2px;
-		box-shadow: 0 4px 0 rgba(0, 0, 0, 0.45), 0 6px 12px rgba(0, 0, 0, 0.5);
+		box-shadow: 0 3px 0 rgba(0, 0, 0, 0.5), 0 4px 8px rgba(0, 0, 0, 0.5);
 	}
 
 	.pit-die.ivory {
@@ -475,7 +488,7 @@
 
 	@keyframes diceTumble {
 		0% {
-			transform: translate(-3px, -5px) rotate(-14deg) scale(1.06);
+			transform: translate(-3px, -4px) rotate(-14deg) scale(1.06);
 		}
 		100% {
 			transform: translate(3px, 2px) rotate(16deg) scale(0.96);
@@ -484,12 +497,12 @@
 
 	.pair-badge {
 		font-family: 'Courier New', monospace;
-		font-size: 11px;
+		font-size: 10.5px;
 		font-weight: 900;
 		color: #86efac;
-		background: rgba(0, 0, 0, 0.45);
-		padding: 2px 6px;
-		border-radius: 6px;
+		background: rgba(0, 0, 0, 0.55);
+		padding: 1px 5px;
+		border-radius: 0;
 	}
 
 	.round-chips {
@@ -501,16 +514,16 @@
 	.r-chip {
 		flex: 1;
 		text-align: center;
-		font-size: 9.5px;
+		font-size: 9px;
 		font-family: 'Courier New', monospace;
-		padding: 2px 0;
-		border-radius: 5px;
-		background: rgba(255, 255, 255, 0.05);
-		color: #94a3b8;
+		padding: 1px 0;
+		border-radius: 0;
+		background: rgba(255, 255, 255, 0.08);
+		color: #cbd5e1;
 	}
 
 	.r-chip.filled {
-		background: rgba(34, 197, 94, 0.22);
+		background: rgba(34, 197, 94, 0.25);
 		color: #bbf7d0;
 		font-weight: 800;
 	}
@@ -518,33 +531,35 @@
 	.seats-rim {
 		display: grid;
 		grid-template-columns: repeat(4, 1fr);
-		gap: 6px;
+		gap: 5px;
 	}
 
 	.rim-seat {
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		gap: 2px;
-		padding: 6px 4px;
-		border-radius: 8px;
-		background: rgba(15, 23, 42, 0.8);
-		border: 1px solid rgba(255, 255, 255, 0.14);
-		color: #cbd5e1;
+		gap: 1px;
+		padding: 4px 3px;
+		border-radius: 0;
+		background: #d4d0c8;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
+		color: #000000;
 		font-family: inherit;
-		font-size: 10px;
+		font-size: 9.5px;
 		cursor: pointer;
 	}
 
 	.rim-seat.occupied {
-		border-color: #f59e0b;
-		color: #fef08a;
+		background: #fff8e1;
+		outline: 1px solid #d97706;
 	}
 
 	.rim-seat.ready {
-		background: rgba(6, 78, 59, 0.6);
-		border-color: #4ade80;
-		color: #bbf7d0;
+		background: #c8e6c9;
+		outline: 1px solid #16a34a;
 	}
 
 	.seat-name {
@@ -556,65 +571,69 @@
 	}
 
 	.seat-open {
-		color: #64748b;
+		color: #4b5563;
 	}
 
 	.craps-actions {
 		display: flex;
-		gap: 8px;
+		gap: 6px;
 	}
 
 	.craps-btn {
 		flex: 1;
-		padding: 12px 12px;
-		border-radius: 10px;
-		border: 2px solid transparent;
+		padding: 8px 10px;
+		border-radius: 0;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
 		font-family: inherit;
-		font-size: 12.5px;
+		font-size: 11.5px;
 		font-weight: 900;
 		cursor: pointer;
 	}
 
+	.craps-btn:active:not(:disabled) {
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+	}
+
 	.craps-btn.throw {
-		background: linear-gradient(135deg, #16a34a, #22c55e);
-		border-color: #bbf7d0;
-		color: #052e16;
+		background: #16a34a;
+		color: #ffffff;
 	}
 
 	.craps-btn.solo {
-		background: linear-gradient(135deg, #d97706, #eab308);
-		border-color: #fef08a;
+		background: #eab308;
 		color: #111827;
 	}
 
 	.craps-btn.pvp {
-		background: linear-gradient(135deg, #2563eb, #4f46e5);
-		border-color: #93c5fd;
+		background: #000080;
 		color: #ffffff;
 	}
 
 	.craps-btn.pvp.ready {
-		background: linear-gradient(135deg, #059669, #10b981);
-		border-color: #6ee7b7;
+		background: #15803d;
+		color: #ffff00;
 	}
 
 	.craps-btn.start-pvp {
-		background: linear-gradient(135deg, #9333ea, #c026d3);
-		border-color: #f5d0fe;
+		background: #7c3aed;
 		color: #ffffff;
 	}
 
 	.craps-btn.nudge {
 		flex: 0 0 auto;
-		background: rgba(245, 158, 11, 0.25);
-		border-color: #f59e0b;
-		color: #fde047;
+		background: #d97706;
+		color: #ffffff;
 	}
 
 	.craps-btn.wait {
-		background: rgba(15, 23, 42, 0.8);
-		border-color: rgba(255, 255, 255, 0.14);
-		color: #94a3b8;
+		background: #d4d0c8;
+		color: #4b5563;
 		cursor: not-allowed;
 	}
 </style>

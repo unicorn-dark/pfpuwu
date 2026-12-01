@@ -114,14 +114,21 @@
 
 <div class="bj-stage">
 	<div class="felt-table">
-		<!-- Top Row: Unicorn Dealer + Shoe -->
+		<!-- Compact Top Strip: Unicorn Dealer + Pot + Shoe -->
 		<div class="dealer-row">
 			<div class="dealer-medallion">
 				<img src={dealerAvatarSrc || '/unicorn.png'} alt="Unicorn Dealer" class="dealer-img" />
 				<div class="dealer-bubble">
-					<strong>🦄 UNICORN HOUSE DEALER</strong>
+					<strong>🦄 HOUSE DEALER</strong>
 					<span>{message}</span>
 				</div>
+			</div>
+
+			<div class="bet-circle {phase !== 'betting' ? 'active' : ''}">
+				<span class="bet-circle-label">POT:</span>
+				<strong class="bet-circle-val">
+					{(phase === 'betting' ? selectedWager : currentBet).toLocaleString()} $UWU
+				</strong>
 			</div>
 
 			<div class="card-shoe" title="6-Deck Casino Shoe">
@@ -158,7 +165,6 @@
 							style="animation-delay: {idx * 90}ms;"
 						>
 							<div class="playing-card-inner">
-								<!-- Front Face -->
 								<div class="card-face front {isRedSuit(card.suit) ? 'red' : 'black'}">
 									<div class="corner tl">
 										<span>{card.rank}</span>
@@ -170,7 +176,6 @@
 										<span>{card.suit}</span>
 									</div>
 								</div>
-								<!-- Gold-Foil Back -->
 								<div class="card-face back">
 									<div class="back-filigree">🦄</div>
 								</div>
@@ -181,16 +186,8 @@
 			</div>
 		</div>
 
-		<!-- Curved Printed Felt Arc & Center Bet Pot -->
-		<div class="felt-arc-band">
-			<span class="arc-copy">BLACKJACK PAYS 2.2× &nbsp;•&nbsp; DEALER STANDS ON ALL 17s</span>
-			<div class="bet-circle {phase !== 'betting' ? 'active' : ''}">
-				<span class="bet-circle-label">POT</span>
-				<strong class="bet-circle-val">
-					{(phase === 'betting' ? selectedWager : currentBet).toLocaleString()} $UWU
-				</strong>
-			</div>
-		</div>
+		<!-- Slim Printed Felt Rule Divider -->
+		<div class="felt-rule-line">BLACKJACK PAYS 2.2× &nbsp;•&nbsp; DEALER STANDS ON ALL 17s</div>
 
 		<!-- Player Hand Zone -->
 		<div class="hand-zone">
@@ -245,7 +242,7 @@
 		</div>
 	</div>
 
-	<!-- Oversized Action Strip -->
+	<!-- Classic Win98 Casino Action Strip -->
 	<div class="bj-controls">
 		{#if phase === 'betting' || phase === 'done'}
 			<button type="button" class="bj-btn deal" onclick={onDeal}>
@@ -269,87 +266,124 @@
 	.bj-stage {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: 6px;
 	}
 
 	.felt-table {
 		position: relative;
-		background: radial-gradient(ellipse at 50% 30%, #0f6844 0%, #063d27 65%, #032215 100%);
-		border: 4px solid #78350f;
-		box-shadow:
-			inset 0 0 0 2px rgba(250, 204, 21, 0.35),
-			inset 0 0 42px rgba(0, 0, 0, 0.7),
-			0 8px 24px rgba(0, 0, 0, 0.6);
-		border-radius: 22px;
-		padding: 12px 16px;
+		background: radial-gradient(ellipse at 50% 35%, #0f6844 0%, #063d27 70%, #032215 100%);
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
+		box-shadow: inset 0 0 0 2px rgba(250, 204, 21, 0.35), inset 0 0 28px rgba(0, 0, 0, 0.72);
+		border-radius: 0;
+		padding: 7px 10px;
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: 6px;
 	}
 
 	.dealer-row {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 10px;
+		gap: 8px;
 	}
 
 	.dealer-medallion {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		background: rgba(2, 6, 23, 0.58);
-		border: 1px solid rgba(250, 204, 21, 0.45);
-		border-radius: 12px;
-		padding: 6px 12px 6px 8px;
+		gap: 8px;
+		background: rgba(2, 6, 23, 0.72);
+		border-top: 1px solid #404040;
+		border-left: 1px solid #404040;
+		border-right: 1px solid #9ca3af;
+		border-bottom: 1px solid #9ca3af;
+		border-radius: 0;
+		padding: 3px 8px 3px 5px;
 		flex: 1;
+		min-width: 0;
 	}
 
 	.dealer-img {
-		width: 44px;
-		height: 44px;
+		width: 32px;
+		height: 32px;
 		object-fit: contain;
 		image-rendering: pixelated;
-		filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.7));
+		filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.7));
+		flex-shrink: 0;
 	}
 
 	.dealer-bubble {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		gap: 1px;
+		min-width: 0;
 	}
 
 	.dealer-bubble strong {
-		font-size: 10px;
-		letter-spacing: 0.06em;
-		color: #fde047;
+		font-size: 9px;
+		letter-spacing: 0.05em;
+		color: #ffd700;
 	}
 
 	.dealer-bubble span {
-		font-size: 12px;
+		font-size: 11px;
 		font-weight: 700;
 		color: #f8fafc;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.bet-circle {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 4px 10px;
+		border-radius: 0;
+		border: 2px dashed rgba(253, 224, 71, 0.55);
+		background: rgba(0, 0, 0, 0.45);
+		flex-shrink: 0;
+	}
+
+	.bet-circle.active {
+		border-style: solid;
+		border-color: #ffd700;
+	}
+
+	.bet-circle-label {
+		font-size: 9px;
+		font-weight: bold;
+		color: #cbd5e1;
+	}
+
+	.bet-circle-val {
+		font-family: 'Courier New', monospace;
+		font-size: 11.5px;
+		color: #ffd700;
 	}
 
 	.card-shoe {
 		display: flex;
-		flex-direction: column;
 		align-items: center;
-		gap: 3px;
-		background: rgba(15, 23, 42, 0.75);
-		border: 1.5px solid rgba(250, 204, 21, 0.4);
-		border-radius: 8px;
-		padding: 6px 10px;
+		gap: 5px;
+		background: rgba(15, 23, 42, 0.85);
+		border: 1.5px solid rgba(250, 204, 21, 0.45);
+		border-radius: 0;
+		padding: 4px 7px;
 		font-size: 8.5px;
 		font-weight: 900;
 		color: #fde047;
-		letter-spacing: 0.08em;
+		letter-spacing: 0.06em;
+		flex-shrink: 0;
 	}
 
 	.shoe-deck {
-		width: 28px;
-		height: 18px;
-		border-radius: 3px;
+		width: 22px;
+		height: 14px;
+		border-radius: 0;
 		background: repeating-linear-gradient(
 			90deg,
 			#7f1d1d 0px,
@@ -364,30 +398,30 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		gap: 6px;
+		gap: 4px;
 	}
 
 	.zone-header {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 7px;
 	}
 
 	.zone-title {
-		font-size: 10px;
+		font-size: 9.5px;
 		font-weight: 900;
-		letter-spacing: 0.1em;
-		color: rgba(254, 240, 138, 0.75);
+		letter-spacing: 0.08em;
+		color: rgba(254, 240, 138, 0.82);
 	}
 
 	.score-pill {
 		font-family: 'Courier New', monospace;
-		font-size: 12px;
+		font-size: 11px;
 		font-weight: 900;
-		padding: 2px 9px;
-		border-radius: 999px;
-		background: rgba(2, 6, 23, 0.75);
-		border: 1px solid rgba(255, 255, 255, 0.25);
+		padding: 1px 7px;
+		border-radius: 0;
+		background: #060b19;
+		border: 1px solid rgba(255, 255, 255, 0.35);
 		color: #f8fafc;
 	}
 
@@ -397,7 +431,7 @@
 	}
 
 	.score-pill.bj {
-		background: linear-gradient(135deg, #ca8a04, #eab308);
+		background: #eab308;
 		border-color: #fef08a;
 		color: #111827;
 	}
@@ -412,37 +446,37 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		gap: 10px;
-		min-height: 98px;
+		gap: 8px;
+		min-height: 78px;
 		flex-wrap: wrap;
 	}
 
 	.card-ghost {
-		width: 68px;
-		height: 96px;
-		border-radius: 9px;
-		border: 2px dashed rgba(254, 240, 138, 0.24);
+		width: 54px;
+		height: 76px;
+		border-radius: 3px;
+		border: 1.5px dashed rgba(254, 240, 138, 0.28);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		font-size: 10px;
+		font-size: 9px;
 		font-weight: 900;
-		letter-spacing: 0.08em;
-		color: rgba(254, 240, 138, 0.28);
+		letter-spacing: 0.06em;
+		color: rgba(254, 240, 138, 0.32);
 	}
 
-	/* 3D Playing Cards */
+	/* 3D Playing Cards — Crisp Compact Casino Ratio */
 	.playing-card-wrap {
-		width: 68px;
-		height: 96px;
+		width: 54px;
+		height: 76px;
 		perspective: 700px;
-		animation: cardSlideIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+		animation: cardSlideIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 	}
 
 	@keyframes cardSlideIn {
 		from {
 			opacity: 0;
-			transform: translate(32px, -26px) scale(0.72) rotate(8deg);
+			transform: translate(26px, -20px) scale(0.75) rotate(8deg);
 		}
 		to {
 			opacity: 1;
@@ -455,7 +489,7 @@
 		width: 100%;
 		height: 100%;
 		transform-style: preserve-3d;
-		transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+		transition: transform 400ms cubic-bezier(0.22, 1, 0.36, 1);
 	}
 
 	.playing-card-wrap.flipped-back .playing-card-inner {
@@ -466,17 +500,17 @@
 		position: absolute;
 		inset: 0;
 		backface-visibility: hidden;
-		border-radius: 9px;
-		box-shadow: 0 6px 14px rgba(0, 0, 0, 0.55);
+		border-radius: 3px;
+		box-shadow: 2px 3px 6px rgba(0, 0, 0, 0.65);
 	}
 
 	.card-face.front {
 		background: linear-gradient(160deg, #ffffff 0%, #f1f5f9 100%);
-		border: 1.5px solid #cbd5e1;
+		border: 1.5px solid #334155;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 5px;
+		padding: 3px;
 	}
 
 	.card-face.front.red {
@@ -492,24 +526,24 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		line-height: 0.95;
-		font-size: 12px;
+		line-height: 0.92;
+		font-size: 10.5px;
 		font-weight: 900;
 	}
 
 	.corner.tl {
-		top: 5px;
-		left: 6px;
+		top: 3px;
+		left: 4px;
 	}
 
 	.corner.br {
-		bottom: 5px;
-		right: 6px;
+		bottom: 3px;
+		right: 4px;
 		transform: rotate(180deg);
 	}
 
 	.center-pip {
-		font-size: 30px;
+		font-size: 22px;
 		line-height: 1;
 	}
 
@@ -517,95 +551,64 @@
 		transform: rotateY(180deg);
 		background: repeating-linear-gradient(
 			45deg,
-			#312e81 0px,
-			#312e81 6px,
-			#4338ca 6px,
-			#4338ca 12px
+			#000080 0px,
+			#000080 5px,
+			#1e40af 5px,
+			#1e40af 10px
 		);
-		border: 2.5px solid #fde047;
+		border: 2px solid #ffd700;
 		display: flex;
 		align-items: center;
 		justify-content: center;
 	}
 
 	.back-filigree {
-		width: 40px;
-		height: 54px;
-		border: 1.5px solid rgba(254, 240, 138, 0.65);
-		border-radius: 6px;
+		width: 30px;
+		height: 42px;
+		border: 1px solid rgba(254, 240, 138, 0.7);
 		background: rgba(15, 23, 42, 0.65);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		font-size: 22px;
+		font-size: 16px;
 	}
 
-	.felt-arc-band {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-		border-top: 1px solid rgba(253, 224, 71, 0.25);
-		border-bottom: 1px solid rgba(253, 224, 71, 0.25);
-		padding: 5px 10px;
-	}
-
-	.arc-copy {
-		font-size: 10px;
-		font-weight: 900;
-		letter-spacing: 0.1em;
-		color: rgba(254, 240, 138, 0.72);
-	}
-
-	.bet-circle {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		padding: 3px 12px;
-		border-radius: 999px;
-		border: 2px dashed rgba(253, 224, 71, 0.55);
-		background: rgba(0, 0, 0, 0.35);
-	}
-
-	.bet-circle.active {
-		border-style: solid;
-		border-color: #fde047;
-		box-shadow: 0 0 14px rgba(250, 204, 21, 0.35);
-	}
-
-	.bet-circle-label {
+	.felt-rule-line {
+		text-align: center;
 		font-size: 9px;
 		font-weight: 900;
-		color: #94a3b8;
-	}
-
-	.bet-circle-val {
-		font-family: 'Courier New', monospace;
-		font-size: 12px;
-		color: #fde047;
+		letter-spacing: 0.12em;
+		color: rgba(254, 240, 138, 0.72);
+		border-top: 1px solid rgba(253, 224, 71, 0.25);
+		border-bottom: 1px solid rgba(253, 224, 71, 0.25);
+		padding: 2px 0;
 	}
 
 	.bj-controls {
 		display: flex;
-		gap: 10px;
+		gap: 6px;
 	}
 
 	.bj-btn {
 		flex: 1;
-		padding: 13px 14px;
-		border-radius: 10px;
-		border: 2px solid transparent;
+		padding: 8px 10px;
+		border-radius: 0;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
 		font-family: inherit;
-		font-size: 13.5px;
+		font-size: 12px;
 		font-weight: 900;
-		letter-spacing: 0.04em;
+		letter-spacing: 0.03em;
 		cursor: pointer;
-		transition: transform 100ms ease, filter 100ms ease;
 	}
 
-	.bj-btn:hover:not(:disabled) {
-		transform: translateY(-1px);
-		filter: brightness(1.08);
+	.bj-btn:active:not(:disabled) {
+		border-top: 2px solid #404040;
+		border-left: 2px solid #404040;
+		border-right: 2px solid #ffffff;
+		border-bottom: 2px solid #ffffff;
 	}
 
 	.bj-btn:disabled {
@@ -614,32 +617,27 @@
 	}
 
 	.bj-btn.deal {
-		background: linear-gradient(135deg, #d97706, #eab308);
-		border-color: #fef08a;
+		background: linear-gradient(135deg, #ca8a04, #eab308);
 		color: #111827;
 	}
 
 	.bj-btn.hit {
-		background: linear-gradient(135deg, #0284c7, #0ea5e9);
-		border-color: #bae6fd;
+		background: #0284c7;
 		color: #ffffff;
 	}
 
 	.bj-btn.stand {
-		background: linear-gradient(135deg, #16a34a, #22c55e);
-		border-color: #bbf7d0;
-		color: #052e16;
+		background: #16a34a;
+		color: #ffffff;
 	}
 
 	.bj-btn.double {
-		background: linear-gradient(135deg, #9333ea, #c026d3);
-		border-color: #f5d0fe;
+		background: #7c3aed;
 		color: #ffffff;
 	}
 
 	.bj-btn.dealer-wait {
-		background: rgba(15, 23, 42, 0.85);
-		border-color: rgba(250, 204, 21, 0.4);
-		color: #fde047;
+		background: #d4d0c8;
+		color: #000080;
 	}
 </style>
