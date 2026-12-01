@@ -82,6 +82,8 @@
     } from "$lib/game/isometric/avatarSprite";
     import { WorldNetworkManager } from "$lib/game/network/worldNetwork";
     import { ProximityVoiceManager } from "$lib/game/audio/proximityVoice";
+    import { casinoAudio } from "$lib/game/audio/casinoAudio";
+    import type { CasinoGameId } from "./casino/casinoTypes";
     import {
         RetroSynthesizer,
         DiceDuelManager,
@@ -141,6 +143,42 @@
             MuseumStudioModalComp = mod.default;
         } finally {
             isLoadingMuseumModal = false;
+        }
+    }
+
+    // Lazy-loaded First-Person Casino Suite Modal & 6 Game Stages
+    let CasinoStageModalComp = $state<any>(null);
+    let RocketCrashStageComp = $state<any>(null);
+    let GoldenSlotsStageComp = $state<any>(null);
+    let MemeRouletteStageComp = $state<any>(null);
+    let BlackjackStageComp = $state<any>(null);
+    let CyberMinesStageComp = $state<any>(null);
+    let CrapsDuelStageComp = $state<any>(null);
+    let isLoadingCasinoSuite = $state(false);
+
+    async function ensureCasinoSuiteLoaded() {
+        if (CasinoStageModalComp || isLoadingCasinoSuite) return;
+        isLoadingCasinoSuite = true;
+        try {
+            const [modalMod, crashMod, slotsMod, rouletteMod, bjMod, minesMod, crapsMod] =
+                await Promise.all([
+                    import("./casino/CasinoStageModal.svelte"),
+                    import("./casino/RocketCrashStage.svelte"),
+                    import("./casino/GoldenSlotsStage.svelte"),
+                    import("./casino/MemeRouletteStage.svelte"),
+                    import("./casino/BlackjackStage.svelte"),
+                    import("./casino/CyberMinesStage.svelte"),
+                    import("./casino/CrapsDuelStage.svelte")
+                ]);
+            CasinoStageModalComp = modalMod.default;
+            RocketCrashStageComp = crashMod.default;
+            GoldenSlotsStageComp = slotsMod.default;
+            MemeRouletteStageComp = rouletteMod.default;
+            BlackjackStageComp = bjMod.default;
+            CyberMinesStageComp = minesMod.default;
+            CrapsDuelStageComp = crapsMod.default;
+        } finally {
+            isLoadingCasinoSuite = false;
         }
     }
 
@@ -324,6 +362,14 @@
     let rouletteHistoryState = $state<RouletteSector[]>([]);
     let rouletteAngleState = $state(0);
     let rouletteLastWinner = $state<RouletteSector | null>(null);
+    let rouletteOutcomeSeq = 0;
+    let rouletteLastOutcome = $state<{
+        seq: number;
+        hadBet: boolean;
+        won: boolean;
+        payout: number;
+        winner: RouletteSector;
+    } | null>(null);
 
     // --- CYBER BLACKJACK 21 STATE ---
     interface PlayingCard {
@@ -336,6 +382,8 @@
     let bjDealerHand = $state<PlayingCard[]>([]);
     let bjMessage = $state("Place your wager and deal!");
     let bjCurrentBet = $state(100);
+    let bjRoundSeq = 0;
+    let bjDealerTimers: number[] = [];
 
     // --- GOLDEN UWU SLOTS STATE ---
     const SLOT_REEL_STRIP = [
@@ -349,6 +397,10 @@
     let slotReels = $state<[string, string, string]>(["🍒", "🐸", "🚀"]);
     let isSlotSpinning = $state(false);
     let slotMessage = $state("Pull the lever to spin!");
+    let slotSpinSeq = 0;
+    let settledSlotSpinSeq = 0;
+    let slotFallbackTimer: number | null = null;
+    let activeSlotSpin = $state<{ seq: number; bet: number; reels: [string, string, string] } | null>(null);
 
     // --- ROCKET CRASH MULTIPLIER STATE ---
     let crashPhase = $state<"idle" | "flying" | "crashed" | "cashed_out">("idle");
@@ -359,6 +411,47 @@
     let crashTimerId: number | null = null;
     let crashHistory = $state<number[]>([1.42, 2.85, 1.0, 4.12, 1.18]);
     let crashLastAudioMs = 0;
+    let casinoAutoCashout = $state<number | null>(null);
+
+    // First-Person Casino Stage Modal State
+    const CASINO_STATION_SET = new Set<string>(["dice", "roulette", "blackjack", "slots", "crash", "mines"]);
+    let openCasinoTable = $state<CasinoGameId | null>(null);
+    let casinoSpaceTrigger = $state(0);
+
+    function isCasinoStationId(st: string): st is CasinoGameId {
+        return CASINO_STATION_SET.has(st);
+    }
+
+    const isCasinoRoundLocked = $derived.by(() => {
+        if (openCasinoTable === "crash") return crashPhase === "flying";
+        if (openCasinoTable === "slots") return isSlotSpinning;
+        if (openCasinoTable === "roulette") return rouletteSpinningState;
+        if (openCasinoTable === "blackjack") return bjPhase === "player" || bjPhase === "dealer";
+        if (openCasinoTable === "mines") return minesPhase === "playing";
+        if (openCasinoTable === "dice") return dicePhaseState !== "idle" && dicePhaseState !== "finished";
+        return false;
+    });
+
+    function openCasinoSeat(game: CasinoGameId) {
+        if (!dealerAvatarSrc) dealerAvatarSrc = getTransparentDealerDataUrl();
+        ensureCasinoSuiteLoaded();
+        openCasinoTable = game;
+        activeWaypoints = [];
+        for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+        casinoAudio.playChipClack(1);
+    }
+
+    function closeCasinoSeat() {
+        if (openCasinoTable === "crash" && crashPhase === "flying") {
+            showToast("🚀 Cash out your rocket before standing up!", 2400);
+            return;
+        }
+        if (openCasinoTable === "slots" && isSlotSpinning) {
+            showToast("🎰 Wait for the reels to finish locking!", 1800);
+            return;
+        }
+        openCasinoTable = null;
+    }
 
     // --- CYBER MINES 5x5 STATE ---
     let minesBombCount = $state<5 | 8 | 12>(5);
@@ -638,7 +731,7 @@
 
         if (winnerIds.includes(myId)) {
             triggerConfettiCelebration();
-            synth.playWinFanfare();
+            if (openCasinoTable !== "dice") synth.playWinFanfare();
             hasHighRollerCrown = true;
             const pot = diceManager.potAmount || Math.round(activeDiceWager * 1.8);
             const share = Math.round(pot / Math.max(1, winnerIds.length));
@@ -1217,7 +1310,7 @@
 
         // Local Dice & Roulette Manager Callbacks
         diceManager.onRoundRoll = (round, scores) => {
-            synth.playDiceRollSfx();
+            if (openCasinoTable !== "dice") synth.playDiceRollSfx();
             diceTick++;
             syncDiceReactiveState();
             triggerDiceShakeAnim();
@@ -1233,7 +1326,7 @@
         };
 
         rouletteManager.onSpinStarted = () => {
-            synth.playChipSfx();
+            casinoAudio.playChipClack(1);
             rouletteTick++;
             syncRouletteReactiveState();
         };
@@ -1252,9 +1345,15 @@
 
                 if (winner.id === betId && winner.multiplier > 0) {
                     const winAmount = wagerAmt * winner.multiplier;
+                    rouletteLastOutcome = {
+                        seq: ++rouletteOutcomeSeq,
+                        hadBet: true,
+                        won: true,
+                        payout: winAmount,
+                        winner
+                    };
                     recordGameOutcome(winAmount, "win", winAmount - wagerAmt);
                     triggerConfettiCelebration();
-                    synth.playWinFanfare();
                     hasHighRollerCrown = true;
                     networkManager?.broadcastCasinoJackpot(myUsername, "Meme Roulette", winAmount);
                     showToast(
@@ -1262,6 +1361,13 @@
                         7500
                     );
                 } else {
+                    rouletteLastOutcome = {
+                        seq: ++rouletteOutcomeSeq,
+                        hadBet: true,
+                        won: false,
+                        payout: 0,
+                        winner
+                    };
                     recordGameOutcome(0, "loss", 0);
                     showToast(
                         `🎡 Landed on ${winner.icon} ${winner.name} (${winner.multiplier}x).`,
@@ -1269,6 +1375,13 @@
                     );
                 }
             } else {
+                rouletteLastOutcome = {
+                    seq: ++rouletteOutcomeSeq,
+                    hadBet: false,
+                    won: false,
+                    payout: 0,
+                    winner
+                };
                 showToast(`🎡 Roulette landed on ${winner.icon} ${winner.name} (${winner.multiplier}x)!`, 3500);
             }
         };
@@ -1284,7 +1397,10 @@
         resizeObserver?.disconnect();
         if (noticeTimeout) clearTimeout(noticeTimeout);
         if (dailyClockInterval) clearInterval(dailyClockInterval);
-        if (crashTimerId) clearInterval(crashTimerId);
+        if (crashTimerId) cancelAnimationFrame(crashTimerId);
+        if (slotFallbackTimer) clearTimeout(slotFallbackTimer);
+        for (const t of bjDealerTimers) clearTimeout(t);
+        bjDealerTimers = [];
         if (graffitiSaveTimeout) clearTimeout(graffitiSaveTimeout);
         if (fishingHookTimer) clearTimeout(fishingHookTimer);
         stopAllArcadeTimers();
@@ -1416,6 +1532,19 @@
             return;
         }
 
+        // If First-Person Casino Stage Modal is open, route ESC to Stand Up and SPACE to primary table action
+        if (openCasinoTable !== null) {
+            for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+            if (e.code === "Escape") {
+                e.preventDefault();
+                closeCasinoSeat();
+            } else if (e.code === "Space" && !e.repeat) {
+                e.preventDefault();
+                casinoSpaceTrigger++;
+            }
+            return;
+        }
+
         voiceManager?.unlockAudio();
 
         if (e.code === "Space" && !e.repeat) {
@@ -1504,6 +1633,7 @@
         activeWaypoints = [];
         pendingInteractionTarget = null;
         activeStation = "none";
+        openCasinoTable = null;
 
         const cam = gridToScreen(myX, myY, 0, 0, 0, canvasWidth, canvasHeight);
         cameraX = cam.x - canvasWidth / 2;
@@ -1581,6 +1711,10 @@
             }
             if (gridDistance(myX, myY, 27.5, 15.5) <= 3.5) {
                 openGraffitiModal();
+                return;
+            }
+            if (openCasinoTable === null && isCasinoStationId(activeStation)) {
+                openCasinoSeat(activeStation);
                 return;
             }
             if (activeStation === "dice") {
@@ -2044,12 +2178,19 @@
         return sum;
     }
 
+    function clearBlackjackTimers() {
+        for (const t of bjDealerTimers) clearTimeout(t);
+        bjDealerTimers = [];
+    }
+
     function dealBlackjackHand() {
         if (!ensureEnoughChips(selectedWager)) return;
+        clearBlackjackTimers();
+        bjRoundSeq++;
         dealerAvatarSrc = getTransparentDealerDataUrl();
         bjCurrentBet = selectedWager;
         recordGameOutcome(-bjCurrentBet, "neutral", 0);
-        synth.playCardSfx();
+        casinoAudio.playCardDeal();
 
         bjPlayerHand = [drawRandomCard(), drawRandomCard()];
         bjDealerHand = [drawRandomCard(), drawRandomCard()];
@@ -2065,7 +2206,7 @@
 
     function blackjackHit() {
         if (bjPhase !== "player") return;
-        synth.playCardSfx();
+        casinoAudio.playCardDeal();
         bjPlayerHand = [...bjPlayerHand, drawRandomCard()];
         const total = calculateHandTotal(bjPlayerHand);
         if (total > 21) {
@@ -2085,7 +2226,7 @@
             recordGameOutcome(-bjCurrentBet, "neutral", 0);
             bjCurrentBet *= 2;
         }
-        synth.playCardSfx();
+        casinoAudio.playCardDeal();
         bjPlayerHand = [...bjPlayerHand, drawRandomCard()];
         const total = calculateHandTotal(bjPlayerHand);
         if (total > 21) {
@@ -2099,11 +2240,35 @@
 
     function blackjackStand() {
         if (bjPhase !== "player") return;
+        clearBlackjackTimers();
+        const mySeq = ++bjRoundSeq;
         bjPhase = "dealer";
-        while (calculateHandTotal(bjDealerHand) < 17) {
-            bjDealerHand = [...bjDealerHand, drawRandomCard()];
-        }
-        finishBlackjackHand(false);
+        bjMessage = "🃏 Dealer flips hole card...";
+        casinoAudio.playCardFlip();
+
+        const stepDealerDraw = () => {
+            if (mySeq !== bjRoundSeq || bjPhase !== "dealer") return;
+            const curTotal = calculateHandTotal(bjDealerHand);
+            if (curTotal < 17) {
+                casinoAudio.playCardDeal();
+                bjDealerHand = [...bjDealerHand, drawRandomCard()];
+                const nextTotal = calculateHandTotal(bjDealerHand);
+                bjMessage =
+                    nextTotal > 21
+                        ? `💥 Dealer busts with ${nextTotal}!`
+                        : `🦄 Dealer draws to ${nextTotal}...`;
+                bjDealerTimers.push(window.setTimeout(stepDealerDraw, 550));
+            } else {
+                bjDealerTimers.push(
+                    window.setTimeout(() => {
+                        if (mySeq !== bjRoundSeq || bjPhase !== "dealer") return;
+                        finishBlackjackHand(false);
+                    }, 360)
+                );
+            }
+        };
+
+        bjDealerTimers.push(window.setTimeout(stepDealerDraw, 520));
     }
 
     function finishBlackjackHand(isNaturalBlackjack: boolean) {
@@ -2114,7 +2279,6 @@
         if (isNaturalBlackjack && dTotal !== 21) {
             const win = Math.round(bjCurrentBet * 2.2); // 6:5 Vegas Blackjack payout
             recordGameOutcome(win, "win", win - bjCurrentBet);
-            synth.playWinFanfare();
             triggerConfettiCelebration();
             hasHighRollerCrown = true;
             bjMessage = `🃏 BLACKJACK 21! You won +${win} $UWU (2.2x)!`;
@@ -2122,11 +2286,9 @@
         } else if (dTotal > 21 || pTotal > dTotal) {
             const win = Math.round(bjCurrentBet * 1.9); // 5% House commission
             recordGameOutcome(win, "win", win - bjCurrentBet);
-            synth.playWinFanfare();
             bjMessage = `🏆 YOU WIN! (${pTotal} vs Dealer ${dTotal}) — Payout: +${win} $UWU!`;
         } else if (pTotal === dTotal && pTotal >= 19) {
             recordGameOutcome(bjCurrentBet, "neutral", 0);
-            synth.playChipSfx();
             bjMessage = `🤝 PUSH (${pTotal} vs ${dTotal}) — Your ${bjCurrentBet} $UWU bet is returned.`;
         } else {
             recordGameOutcome(0, "loss", 0);
@@ -2139,51 +2301,60 @@
         return SLOT_REEL_STRIP[Math.floor(Math.random() * SLOT_REEL_STRIP.length)];
     }
 
+    function settleSlotSpin(seq: number) {
+        if (seq <= settledSlotSpinSeq || !activeSlotSpin || activeSlotSpin.seq !== seq) return;
+        settledSlotSpinSeq = seq;
+        if (slotFallbackTimer) {
+            clearTimeout(slotFallbackTimer);
+            slotFallbackTimer = null;
+        }
+        const { bet, reels } = activeSlotSpin;
+        slotReels = reels;
+        isSlotSpinning = false;
+        const [r1, r2, r3] = reels;
+
+        if (r1 !== "💀" && r1 === r2 && r2 === r3) {
+            const multMap: Record<string, number> = { "🍒": 4, "🐸": 8, "🚀": 15, "💎": 30, "🦄": 60 };
+            const mult = multMap[r1] || 5;
+            const win = bet * mult;
+            recordGameOutcome(win, "win", win - bet);
+            triggerConfettiCelebration();
+            hasHighRollerCrown = true;
+            slotMessage = `🎉 TRIPLE ${r1} JACKPOT! Won +${win} $UWU (${mult}x)!`;
+            networkManager?.broadcastCasinoJackpot(myUsername, "Golden UwU Slots", win);
+        } else if (r1 !== "💀" && r1 === r2) {
+            // Only first 2 reels matching non-skull pays 1.6x (keeps overall RTP ~91%)
+            const win = Math.round(bet * 1.6);
+            recordGameOutcome(win, "win", win - bet);
+            slotMessage = `✨ Front Pair [${r1} ${r2}]! Payout: +${win} $UWU (1.6x)!`;
+        } else {
+            recordGameOutcome(0, "loss", 0);
+            slotMessage = `No payline match [${r1} ${r2} ${r3}]. House takes ${bet} $UWU!`;
+        }
+    }
+
     function spinSlotMachine() {
         if (isSlotSpinning) return;
         if (!ensureEnoughChips(selectedWager)) return;
         const bet = selectedWager;
         recordGameOutcome(-bet, "neutral", 0);
+        const targetReels: [string, string, string] = [
+            drawWeightedSlotSymbol(),
+            drawWeightedSlotSymbol(),
+            drawWeightedSlotSymbol()
+        ];
+        const seq = ++slotSpinSeq;
+        activeSlotSpin = { seq, bet, reels: targetReels };
         isSlotSpinning = true;
-        slotMessage = "🎰 Spinning the Golden UwU Reels...";
+        slotMessage = "🎰 Pulling Chrome Lever — Locking Reels...";
 
-        let ticks = 0;
-        const maxTicks = 12;
-        const interval = window.setInterval(() => {
-            ticks++;
-            synth.playSlotTickSfx(320 + ticks * 25);
-            slotReels = [drawWeightedSlotSymbol(), drawWeightedSlotSymbol(), drawWeightedSlotSymbol()];
-
-            if (ticks >= maxTicks) {
-                clearInterval(interval);
-                isSlotSpinning = false;
-                const [r1, r2, r3] = slotReels;
-
-                if (r1 !== "💀" && r1 === r2 && r2 === r3) {
-                    const multMap: Record<string, number> = { "🍒": 4, "🐸": 8, "🚀": 15, "💎": 30, "🦄": 60 };
-                    const mult = multMap[r1] || 5;
-                    const win = bet * mult;
-                    recordGameOutcome(win, "win", win - bet);
-                    synth.playWinFanfare();
-                    triggerConfettiCelebration();
-                    hasHighRollerCrown = true;
-                    slotMessage = `🎉 TRIPLE ${r1} JACKPOT! Won +${win} $UWU (${mult}x)!`;
-                    networkManager?.broadcastCasinoJackpot(myUsername, "Golden UwU Slots", win);
-                } else if (r1 !== "💀" && r1 === r2) {
-                    // Only first 2 reels matching non-skull pays 1.6x (keeps overall RTP ~91%)
-                    const win = Math.round(bet * 1.6);
-                    recordGameOutcome(win, "win", win - bet);
-                    synth.playChipSfx();
-                    slotMessage = `✨ Front Pair [${r1} ${r2}]! Payout: +${win} $UWU (1.6x)!`;
-                } else {
-                    recordGameOutcome(0, "loss", 0);
-                    slotMessage = `No payline match [${r1} ${r2} ${r3}]. House takes ${bet} $UWU!`;
-                }
-            }
-        }, 85);
+        if (slotFallbackTimer) clearTimeout(slotFallbackTimer);
+        slotFallbackTimer = window.setTimeout(() => {
+            settleSlotSpin(seq);
+        }, 3300);
     }
 
-    // --- 5. NEW GAME: ROCKET CRASH (8% House Edge Pareto Crash Curve) ---
+    // --- 5. NEW GAME: ROCKET CRASH (8% House Edge Pareto Crash Curve, 60FPS RAF) ---
     function generateCrashPoint(): number {
         const r = Math.random();
         // 8% chance of immediate 1.00x launchpad explosion (House Edge!)
@@ -2201,51 +2372,61 @@
         crashTargetPoint = generateCrashPoint();
         crashMultiplier = 1.0;
         crashPhase = "flying";
-        crashMessage = "🚀 ROCKET CLIMBING! Cash out before it explodes!";
+        crashMessage = "🚀 ROCKET CLIMBING! Press SPACE or CASH OUT before explosion!";
         crashLastAudioMs = performance.now();
-        synth.playCrashClimbSfx(1.0);
+        casinoAudio.playRocketIgnition();
 
-        if (crashTimerId) clearInterval(crashTimerId);
+        if (crashTimerId) cancelAnimationFrame(crashTimerId);
         const startTs = performance.now();
 
-        crashTimerId = window.setInterval(() => {
-            const nowMs = performance.now();
-            const elapsedSec = (nowMs - startTs) / 1000;
+        const stepFlight = (nowMs: number) => {
+            if (crashPhase !== "flying") return;
+            const elapsedSec = Math.max(0, (nowMs - startTs) / 1000);
             const nextMult = Math.floor(Math.pow(1.085, elapsedSec * 10) * 100) / 100;
 
+            if (casinoAutoCashout !== null && nextMult >= casinoAutoCashout && casinoAutoCashout <= crashTargetPoint) {
+                crashMultiplier = casinoAutoCashout;
+                cashOutRocketCrash();
+                return;
+            }
+
             if (nextMult >= crashTargetPoint) {
-                if (crashTimerId) clearInterval(crashTimerId);
                 crashTimerId = null;
                 crashMultiplier = crashTargetPoint;
                 crashPhase = "crashed";
-                crashHistory = [crashTargetPoint, ...crashHistory.slice(0, 5)];
-                synth.playCrashExplosionSfx();
+                crashHistory = [crashTargetPoint, ...crashHistory.slice(0, 9)];
+                casinoAudio.playRocketExplosion();
                 recordGameOutcome(0, "loss", 0);
                 crashMessage = `💥 EXPLODED at ${crashTargetPoint.toFixed(2)}x!`;
             } else {
                 crashMultiplier = nextMult;
-                // Dramatic accelerating Shepard-tone synth riser as multiplier climbs
-                const pulseIntervalMs = Math.max(85, 310 - Math.min(220, (nextMult - 1) * 42));
+                const pulseIntervalMs = Math.max(95, 300 - Math.min(200, (nextMult - 1) * 40));
                 if (nowMs - crashLastAudioMs >= pulseIntervalMs) {
                     crashLastAudioMs = nowMs;
-                    synth.playCrashClimbSfx(nextMult);
+                    casinoAudio.playRocketClimbPulse(nextMult);
                 }
+                crashTimerId = requestAnimationFrame(stepFlight);
             }
-        }, 50);
+        };
+
+        crashTimerId = requestAnimationFrame(stepFlight);
     }
 
     function cashOutRocketCrash() {
         if (crashPhase !== "flying") return;
         if (crashTimerId) {
-            clearInterval(crashTimerId);
+            cancelAnimationFrame(crashTimerId);
             crashTimerId = null;
         }
         crashPhase = "cashed_out";
         const win = Math.round(crashBetAmount * crashMultiplier);
-        crashHistory = [crashTargetPoint, ...crashHistory.slice(0, 5)];
+        crashHistory = [crashTargetPoint, ...crashHistory.slice(0, 9)];
         recordGameOutcome(win, "win", win - crashBetAmount);
-        synth.playWinFanfare();
-        if (crashMultiplier >= 2.5) triggerConfettiCelebration();
+        casinoAudio.playCashoutChime();
+        if (crashMultiplier >= 2.5) {
+            casinoAudio.playWinFanfare(crashMultiplier >= 5 ? "jackpot" : "big");
+            triggerConfettiCelebration();
+        }
         crashMessage = `💰 CASHED OUT at ${crashMultiplier.toFixed(2)}x! Won +${win} $UWU! (Crashed at ${crashTargetPoint.toFixed(2)}x)`;
     }
 
@@ -2274,7 +2455,7 @@
 
         minesBetAmount = selectedWager;
         recordGameOutcome(-minesBetAmount, "neutral", 0);
-        synth.playChipSfx();
+        casinoAudio.playChipClack(2);
 
         // Generate unique random bomb positions on the 25-tile grid
         const indices = Array.from({ length: 25 }, (_, i) => i);
@@ -2301,14 +2482,12 @@
             }
             minesRevealed = nextGrid;
             minesPhase = "exploded";
-            synth.playDiceRollSfx();
             recordGameOutcome(0, "loss", 0);
             minesMessage = `💥 BOOM! Hit a Cyber Mine on tile #${idx + 1}. House takes ${minesBetAmount} $UWU!`;
         } else {
             nextGrid[idx] = "gem";
             minesRevealed = nextGrid;
             minesSafeClicks++;
-            synth.playSlotTickSfx(460 + minesSafeClicks * 45);
             const curMult = computeMinesMultiplier(minesBombCount, minesSafeClicks);
             const maxSafe = 25 - minesBombCount;
             if (minesSafeClicks >= maxSafe) {
@@ -2336,7 +2515,6 @@
         if ( payout - minesBetAmount > arcadeBestScores.mines ) {
             arcadeBestScores = { ...arcadeBestScores, mines: payout - minesBetAmount };
         }
-        synth.playWinFanfare();
         if (mult >= 2.2) {
             triggerConfettiCelebration();
             hasHighRollerCrown = true;
@@ -3198,6 +3376,8 @@
         if (!canvasElement || e.target !== canvasElement) return;
 
         closeAllHudPopovers();
+        if (openCasinoTable !== null) return;
+
         voiceManager?.unlockAudio();
 
         if (isChatFocused || document.activeElement === chatInputEl) {
@@ -3219,10 +3399,15 @@
         const gy = Math.floor(gridPos.y);
 
         if (currentZone === "casino") {
-            // 1. Direct click on Roulette Betting Mats
+            // 1. Direct click on Roulette Betting Mats or Wheel
             const clickedSector = BETTABLE_ROULETTE_SECTORS.find((s) => s.tile.x === gx && s.tile.y === gy);
             if (clickedSector) {
                 selectRouletteSector(clickedSector.id, true);
+                if (gridDistance(myX, myY, 19.5, 14.0) <= 3.0) {
+                    openCasinoSeat("roulette");
+                } else {
+                    pendingInteractionTarget = "roulette";
+                }
                 return;
             }
 
@@ -3230,6 +3415,7 @@
             const clickedSeatIdx = diceManager.seats.findIndex((s) => s.tile.x === gx && s.tile.y === gy);
             if (clickedSeatIdx !== -1) {
                 sitAtDiceSeat(clickedSeatIdx);
+                openCasinoSeat("dice");
                 return;
             }
 
@@ -3248,7 +3434,35 @@
                 }
                 pendingInteractionTarget = "arcade";
             } else if ((gx === 27 || gx === 28) && gy === 19) {
+                if (gridDistance(myX, myY, 27.5, 19.5) <= 3.0) {
+                    openCasinoSeat("mines");
+                    return;
+                }
                 pendingInteractionTarget = "mines";
+            } else if ((gx === 15 || gx === 16) && gy === 12) {
+                if (gridDistance(myX, myY, 15.5, 12.5) <= 2.8) {
+                    openCasinoSeat("crash");
+                    return;
+                }
+                pendingInteractionTarget = "crash";
+            } else if ((gx === 20 || gx === 21) && gy === 19) {
+                if (gridDistance(myX, myY, 21.0, 19.5) <= 2.8) {
+                    openCasinoSeat("slots");
+                    return;
+                }
+                pendingInteractionTarget = "slots";
+            } else if ((gx === 11 || gx === 12) && gy === 19) {
+                if (gridDistance(myX, myY, 11.5, 19.5) <= 2.8) {
+                    openCasinoSeat("blackjack");
+                    return;
+                }
+                pendingInteractionTarget = "blackjack";
+            } else if (gx === 19 && gy === 12) {
+                if (gridDistance(myX, myY, 19.5, 14.0) <= 3.0) {
+                    openCasinoSeat("roulette");
+                    return;
+                }
+                pendingInteractionTarget = "roulette";
             } else if ((gx === 15 || gx === 16) && gy === 2) {
                 if (gridDistance(myX, myY, 16.0, 2.5) <= 3.5) {
                     showDJModal = true;
@@ -3581,6 +3795,7 @@
                     if (pendingInteractionTarget === "graffiti") openGraffitiModal();
                     else if (pendingInteractionTarget === "arcade") openArcadeModal("brick");
                     else if (pendingInteractionTarget === "dj") showDJModal = true;
+                    else if (isCasinoStationId(pendingInteractionTarget)) openCasinoSeat(pendingInteractionTarget);
                     else if (pendingInteractionTarget === "catch_firefly") openFireflyCatcher(activeWildFireflyId);
                     else if (pendingInteractionTarget === "lantern_shrine") openLanternSanctuary();
                     else if (pendingInteractionTarget.startsWith("museum_spot_")) {
@@ -4943,12 +5158,12 @@
 
     const nearbyPrompt = $derived.by(() => {
         if (currentZone === "casino") {
-            if (activeStation === "dice") return "🎲 Roll Craps Duel";
-            if (activeStation === "roulette") return "🎡 Spin Meme Roulette";
-            if (activeStation === "blackjack") return "🃏 Deal Blackjack 21";
-            if (activeStation === "slots") return "🎰 Pull Golden Slots";
-            if (activeStation === "crash") return crashPhase === "flying" ? "🚀 Cash Out Rocket!" : "🚀 Launch Rocket Crash";
-            if (activeStation === "mines") return minesPhase === "playing" ? "💣 Cash Out Mines" : "💣 Play Cyber Mines";
+            if (activeStation === "dice") return "Sit at 🎲 Craps Duel";
+            if (activeStation === "roulette") return "Sit at 🎡 Meme Roulette";
+            if (activeStation === "blackjack") return "Sit at 🃏 Blackjack 21";
+            if (activeStation === "slots") return "Sit at 🎰 Golden Slots";
+            if (activeStation === "crash") return "Sit at 🚀 Rocket Crash";
+            if (activeStation === "mines") return "Sit at 💣 Cyber Mines";
             if (gridDistance(myX, myY, 27.5, 12.5) <= 3.5) return "🕹️ Open Retro Arcade";
             if (gridDistance(myX, myY, 16.0, 2.5) <= 3.2) return "🪩 Open DJ Turntable";
             if (gridDistance(myX, myY, 27.5, 15.5) <= 3.2) return "🎨 Paint Graffiti Wall";
@@ -5297,7 +5512,7 @@
             </div>
         {/if}
 
-        {#if nearbyPrompt && activeStation === "none"}
+        {#if nearbyPrompt && openCasinoTable === null}
             <button
                 type="button"
                 class="contextual-e-pill"
@@ -5311,675 +5526,124 @@
             </button>
         {/if}
 
-        <!-- 1. CRAPS / DICE DUEL HUD (Turn-by-Turn 2-4 Party Arena & Solo vs House) -->
-        {#if activeStation === "dice"}
-            {@const isDiceRolling = dicePhaseState !== "idle" && dicePhaseState !== "finished"}
-            {@const seatedCount = diceSeatsState.filter((s) => s.occupant !== null).length}
-            {@const readyCount = diceSeatsState.filter((s) => s.occupant !== null && s.isReady).length}
-            {@const activeRoller = diceScoresState.find((s) => s.id === diceActiveRollerIdState) || null}
-            {@const isMyTurnToRoll = isDiceRolling && diceActiveRollerIdState === myId}
-            {@const arenaParties =
-                diceScoresState.length > 0
-                    ? diceScoresState
-                    : seatedCount >= 2
-                    ? diceSeatsState
-                          .filter((s) => s.occupant !== null)
-                          .map((s) => ({
-                              id: s.occupant!.id,
-                              username: s.occupant!.username,
-                              avatarUrl: s.occupant!.avatarUrl,
-                              roundRolls: [] as number[],
-                              roundDicePairs: [] as Array<[number, number]>,
-                              currentDice: [6, 6] as [number, number],
-                              totalSum: 0,
-                              isDealer: false
-                          }))
-                    : [
-                          {
-                              id: myId,
-                              username: myUsername || "You",
-                              avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
-                              roundRolls: [] as number[],
-                              roundDicePairs: [] as Array<[number, number]>,
-                              currentDice: [6, 6] as [number, number],
-                              totalSum: 0,
-                              isDealer: false
-                          },
-                          {
-                              id: "house_dealer",
-                              username: "🦄 House Dealer",
-                              avatarUrl: "dealer_unicorn",
-                              roundRolls: [] as number[],
-                              roundDicePairs: [] as Array<[number, number]>,
-                              currentDice: [5, 5] as [number, number],
-                              totalSum: 0,
-                              isDealer: true
-                          }
-                      ]}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🎲 Craps Dice Duel ({arenaParties.length} Parties)</span>
-                    <span class="hud-payout-tag">
-                        {isDiceRolling ? `Pot: ${dicePotAmountState} $UWU` : `${readyCount}/${Math.max(2, seatedCount)} Ready`}
-                    </span>
-                </div>
-                <div class="hud-body">
-                    <div class="wager-selector">
-                        <span>Wager:</span>
-                        {#each WAGER_OPTIONS as w}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedWager === w}
-                                disabled={isDiceRolling || amIReady}
-                                onclick={() => (selectedWager = w)}
-                            >
-                                {w}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <!-- Round Progress Steps -->
-                    <div class="round-steps-row">
-                        <span class="r-pill" class:active={diceRoundState === 1} class:done={diceRoundState > 1 || dicePhaseState === "finished"}>
-                            Round 1
-                        </span>
-                        <span class="r-pill" class:active={diceRoundState === 2} class:done={diceRoundState > 2 || dicePhaseState === "finished"}>
-                            Round 2
-                        </span>
-                        <span class="r-pill" class:active={diceRoundState === 3 && dicePhaseState !== "finished"} class:done={dicePhaseState === "finished"}>
-                            Round 3
-                        </span>
-                        <span class="r-pill" class:active={dicePhaseState === "finished"}>👑 Winner</span>
-                    </div>
-
-                    <!-- Live Turn & Roll Commentary Banner -->
-                    <div
-                        class="dice-turn-banner"
-                        class:my-turn={isMyTurnToRoll}
-                        class:finished={dicePhaseState === "finished"}
-                    >
-                        {#if isMyTurnToRoll}
-                            🎯 <strong>YOUR TURN!</strong> Click <em>"ROLL YOUR DICE"</em> below for Round {diceRoundState} of 3!
-                        {:else if isDiceRolling && diceActiveRollerIdState === "house_dealer"}
-                            🦄 <strong>House Dealer</strong> is rolling for Round {diceRoundState} of 3...
-                        {:else if isDiceRolling && activeRoller}
-                            ⏳ <strong>Round {diceRoundState}/3:</strong> Waiting for <strong>@{activeRoller.username}</strong> to roll their dice...
-                        {:else}
-                            {diceLastSummaryState}
-                        {/if}
-                    </div>
-
-                    <!-- Multi-Party 3D Visual Dice Arena Grid (Supports 2, 3, or 4 Parties!) -->
-                    <div class="dice-arena-box" class:multi-party={arenaParties.length >= 3}>
-                        {#each arenaParties as party, pIdx}
-                            {@const isPartyShaking = isDiceShaking && (diceLastRollerIdState === party.id || (!diceLastRollerIdState && pIdx === 0))}
-                            {@const die1 = isPartyShaking ? rollingAnimDice[pIdx % 2 === 0 ? 0 : 2] : party.currentDice?.[0] || 6}
-                            {@const die2 = isPartyShaking ? rollingAnimDice[pIdx % 2 === 0 ? 1 : 3] : party.currentDice?.[1] || 6}
-                            {@const isPartyActiveTurn = isDiceRolling && diceActiveRollerIdState === party.id}
-                            {@const isPartyWinner =
-                                dicePhaseState === "finished" &&
-                                (diceWinnerIdsState.includes(party.id) || diceWinnerIdState === party.id)}
-                            {@const hasRolledThisRound =
-                                isDiceRolling && party.roundRolls.length >= diceRoundState}
-                            <div
-                                class="dice-fighter-card"
-                                class:dealer-card={party.isDealer}
-                                class:active-turn-glow={isPartyActiveTurn}
-                                class:winner-glow={isPartyWinner}
-                            >
-                                <div class="fighter-header">
-                                    <span class="fighter-name">
-                                        #{pIdx + 1} {party.id === myId ? `🧑 @${party.username} (YOU)` : party.isDealer ? party.username : `⚔️ @${party.username}`}
-                                    </span>
-                                    <span class="fighter-sum" title="3-Round Total Sum">
-                                        Σ {party.totalSum}
-                                    </span>
-                                </div>
-
-                                <div class="party-turn-pill-row">
-                                    {#if isPartyWinner}
-                                        <span class="party-state-tag win">👑 WINNER</span>
-                                    {:else if isPartyActiveTurn}
-                                        <span class="party-state-tag active">🎲 ROLLING NOW</span>
-                                    {:else if hasRolledThisRound}
-                                        <span class="party-state-tag done">✓ Rolled R{diceRoundState}: {party.roundRolls[diceRoundState - 1]}</span>
-                                    {:else if isDiceRolling}
-                                        <span class="party-state-tag wait">⏳ Waiting R{diceRoundState}</span>
-                                    {:else}
-                                        {@const seatInfo = diceSeatsState.find((s) => s.occupant?.id === party.id)}
-                                        <span class="party-state-tag" class:done={seatInfo?.isReady}>
-                                            {party.isDealer ? "House Dealer" : seatInfo?.isReady ? "✅ READY" : "Seated"}
-                                        </span>
-                                    {/if}
-                                </div>
-
-                                <div class="dice-pair-row">
-                                    {#each [die1, die2] as dieVal}
-                                        <div
-                                            class="visual-die-3d"
-                                            class:player-die={!party.isDealer}
-                                            class:dealer-die={party.isDealer}
-                                            class:shaking={isPartyShaking}
-                                        >
-                                            {#each Array(9) as _, cellIdx}
-                                                <span
-                                                    class="die-pip"
-                                                    class:pip-on={(DICE_DOT_PATTERNS[dieVal] || []).includes(cellIdx)}
-                                                ></span>
-                                            {/each}
-                                        </div>
-                                    {/each}
-                                </div>
-
-                                <div class="fighter-rounds">
-                                    {#each [0, 1, 2] as rIdx}
-                                        <span
-                                            class="mini-r-chip"
-                                            class:filled={party.roundRolls[rIdx] !== undefined}
-                                            class:current={isDiceRolling && diceRoundState === rIdx + 1 && party.roundRolls[rIdx] === undefined}
-                                        >
-                                            R{rIdx + 1}: {party.roundRolls[rIdx] ?? "–"}
-                                        </span>
-                                    {/each}
-                                </div>
-                            </div>
-                        {/each}
-                    </div>
-
-                    {#if dicePhaseState === "finished"}
-                        <div
-                            class="dice-result-banner"
-                            class:win={diceWinnerIdsState.includes(myId) || diceWinnerIdState === myId}
-                        >
-                            {#if diceWinnerIdsState.includes(myId) || diceWinnerIdState === myId}
-                                👑 YOU WON +{Math.round(dicePotAmountState / Math.max(1, diceWinnerIdsState.length))} $UWU! ({diceScoresState.map((s) => `${s.id === myId ? "You" : s.username}: ${s.totalSum}`).join(" · ")})
-                            {:else}
-                                🎲 {diceWinnerNameState} Wins! ({diceScoresState.map((s) => `${s.id === myId ? "You" : s.username}: ${s.totalSum}`).join(" · ")})
-                            {/if}
-                        </div>
-                    {/if}
-
-                    <!-- 4 Party Seats around the Table (2-4 Player Multiplayer PvP) -->
-                    <div class="dice-seats-row">
-                        {#each diceSeatsState as seat, sIdx}
-                            <button
-                                class="seat-badge"
-                                class:occupied={seat.occupant !== null}
-                                class:ready={seat.isReady}
-                                disabled={isDiceRolling}
-                                onclick={() => sitAtDiceSeat(sIdx)}
-                            >
-                                <span class="seat-title">{seat.label}</span>
-                                {#if seat.occupant}
-                                    <span class="seat-user">@{seat.occupant.username}</span>
-                                    <span class="seat-status">{seat.isReady ? "✅ READY" : "⏳ Sit"}</span>
-                                {:else}
-                                    <span class="seat-empty">+ Join Seat</span>
-                                {/if}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <!-- Turn-Based Action Controls -->
-                    <div class="hud-actions-col">
-                        {#if isDiceRolling}
-                            {#if isMyTurnToRoll}
-                                <button
-                                    class="win98-btn primary-start-btn roll-my-turn-btn"
-                                    onclick={() => rollMyDiceTurn(false)}
-                                >
-                                    🎲 ROLL YOUR DICE! (Round {diceRoundState} of 3)
-                                </button>
-                            {:else if diceActiveRollerIdState === "house_dealer"}
-                                <button class="win98-btn primary-start-btn" disabled>
-                                    🦄 House Dealer Rolling Round {diceRoundState} / 3...
-                                </button>
-                            {:else}
-                                <button class="win98-btn primary-start-btn" disabled>
-                                    ⏳ Waiting for @{activeRoller?.username || "Player"} to Roll (R{diceRoundState}/3)...
-                                </button>
-                                <button
-                                    class="win98-btn bot-test-btn"
-                                    onclick={() => rollMyDiceTurn(true)}
-                                    title="Use if the other player disconnected or is AFK"
-                                >
-                                    ⚡ Nudge / Auto-Roll for AFK @{activeRoller?.username || "Player"}
-                                </button>
-                            {/if}
-                        {:else}
-                            <div class="dice-lobby-btns">
-                                <button
-                                    class="win98-btn primary-start-btn pvp-ready-btn"
-                                    class:is-ready={amIReady}
-                                    onclick={toggleDicePvPReady}
-                                >
-                                    {#if amIReady}
-                                        ✅ READY ({readyCount}/{Math.max(2, seatedCount)} Parties) — Click to Cancel
-                                    {:else}
-                                        ⚔️ Ready Up for Party Duel ({selectedWager} $UWU)
-                                    {/if}
-                                </button>
-
-                                {#if readyCount >= 2 && readyCount < seatedCount}
-                                    <button
-                                        class="win98-btn primary-start-btn start-ready-now-btn"
-                                        onclick={startManualPvPDuel}
-                                    >
-                                        🚀 Start {readyCount}-Party Duel Now!
-                                    </button>
-                                {/if}
-
-                                <button
-                                    class="win98-btn bot-test-btn"
-                                    onclick={startInstantSoloDiceDuel}
-                                >
-                                    🦄 {dicePhaseState === "finished" && diceModeState === "solo_dealer" ? "Rematch" : "Solo Duel"} vs House Dealer ({selectedWager} $UWU)
-                                </button>
-                            </div>
-                        {/if}
-                    </div>
-                </div>
-            </div>
+        <!-- FIRST-PERSON CASINO STAGE OVERLAY (z-index: 45 above top HUD) -->
+        {#if openCasinoTable !== null && CasinoStageModalComp}
+            <CasinoStageModalComp
+                activeGame={openCasinoTable}
+                {chips}
+                {selectedWager}
+                roundLocked={isCasinoRoundLocked}
+                onSelectWager={(w: number) => (selectedWager = w)}
+                onSwitchGame={(nextGame: CasinoGameId) => openCasinoSeat(nextGame)}
+                onClose={closeCasinoSeat}
+            >
+                {#if openCasinoTable === "crash" && RocketCrashStageComp}
+                    <RocketCrashStageComp
+                        phase={crashPhase}
+                        multiplier={crashMultiplier}
+                        betAmount={crashBetAmount}
+                        {selectedWager}
+                        history={crashHistory}
+                        message={crashMessage}
+                        autoCashoutTarget={casinoAutoCashout}
+                        spaceTrigger={casinoSpaceTrigger}
+                        onChangeAutoCashout={(v: number | null) => (casinoAutoCashout = v)}
+                        onStart={startRocketCrash}
+                        onCashOut={cashOutRocketCrash}
+                    />
+                {:else if openCasinoTable === "slots" && GoldenSlotsStageComp}
+                    <GoldenSlotsStageComp
+                        displayReels={slotReels}
+                        isSpinning={isSlotSpinning}
+                        {selectedWager}
+                        message={slotMessage}
+                        activeSpin={activeSlotSpin}
+                        spaceTrigger={casinoSpaceTrigger}
+                        onRequestSpin={spinSlotMachine}
+                        onResolveSpin={settleSlotSpin}
+                    />
+                {:else if openCasinoTable === "roulette" && MemeRouletteStageComp}
+                    <MemeRouletteStageComp
+                        currentAngle={rouletteAngleState}
+                        isSpinning={rouletteSpinningState}
+                        countdownSeconds={rouletteCountdownState}
+                        activeBetId={activeRouletteBet}
+                        lockedBetId={lockedRouletteBetId}
+                        lockedWager={lockedRouletteWager}
+                        {selectedWager}
+                        history={rouletteHistoryState}
+                        lastWinner={rouletteLastWinner}
+                        lastOutcome={rouletteLastOutcome}
+                        spaceTrigger={casinoSpaceTrigger}
+                        onSelectSector={(id: string) => selectRouletteSector(id, false)}
+                        onSpin={spinRouletteWithBet}
+                    />
+                {:else if openCasinoTable === "blackjack" && BlackjackStageComp}
+                    <BlackjackStageComp
+                        phase={bjPhase}
+                        playerHand={bjPlayerHand}
+                        dealerHand={bjDealerHand}
+                        currentBet={bjCurrentBet}
+                        {selectedWager}
+                        {chips}
+                        message={bjMessage}
+                        {dealerAvatarSrc}
+                        spaceTrigger={casinoSpaceTrigger}
+                        onDeal={dealBlackjackHand}
+                        onHit={blackjackHit}
+                        onStand={blackjackStand}
+                        onDoubleDown={blackjackDoubleDown}
+                    />
+                {:else if openCasinoTable === "mines" && CyberMinesStageComp}
+                    <CyberMinesStageComp
+                        bombCount={minesBombCount}
+                        phase={minesPhase}
+                        betAmount={minesBetAmount}
+                        {selectedWager}
+                        revealed={minesRevealed}
+                        safeClicks={minesSafeClicks}
+                        currentMultiplier={minesCurrentMultiplier}
+                        nextMultiplier={minesNextMultiplier}
+                        message={minesMessage}
+                        spaceTrigger={casinoSpaceTrigger}
+                        onSelectBombs={(c: 5 | 8 | 12) => (minesBombCount = c)}
+                        onStart={startCyberMines}
+                        onRevealTile={clickMinesTile}
+                        onCashOut={cashOutCyberMines}
+                    />
+                {:else if openCasinoTable === "dice" && CrapsDuelStageComp}
+                    <CrapsDuelStageComp
+                        phase={dicePhaseState}
+                        mode={diceModeState}
+                        round={diceRoundState}
+                        activeRollerId={diceActiveRollerIdState}
+                        lastRollerId={diceLastRollerIdState}
+                        lastSummary={diceLastSummaryState}
+                        potAmount={dicePotAmountState}
+                        scores={diceScoresState}
+                        winnerId={diceWinnerIdState}
+                        winnerIds={diceWinnerIdsState}
+                        winnerName={diceWinnerNameState}
+                        seats={diceSeatsState}
+                        isShaking={isDiceShaking}
+                        animDice={rollingAnimDice}
+                        {myId}
+                        {myUsername}
+                        myAvatarUrl={$userProfile?.avatar_url || "/unicorn.png"}
+                        {amIReady}
+                        {selectedWager}
+                        spaceTrigger={casinoSpaceTrigger}
+                        onSitSeat={sitAtDiceSeat}
+                        onToggleReady={toggleDicePvPReady}
+                        onStartManualPvP={startManualPvPDuel}
+                        onStartSolo={startInstantSoloDiceDuel}
+                        onRollTurn={rollMyDiceTurn}
+                    />
+                {/if}
+            </CasinoStageModalComp>
         {/if}
 
-        <!-- 2. MEME ROULETTE HUD -->
-        {#if activeStation === "roulette"}
-            {@const selectedSectorObj = BETTABLE_ROULETTE_SECTORS.find((s) => s.id === activeRouletteBet)}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🎡 Meme Roulette</span>
-                    <span class="hud-payout-tag">
-                        {rouletteSpinningState ? "🌀 Spinning..." : `⏱️ ${rouletteCountdownState}s`}
-                    </span>
-                </div>
-                <div class="hud-body">
-                    <!-- Visual Spinning Wheel Header -->
-                    <div class="roulette-wheel-banner">
-                        <div class="wheel-disc-wrap">
-                            <div
-                                class="wheel-disc"
-                                style="transform: rotate({(rouletteAngleState * 180) / Math.PI}deg)"
-                            >
-                                🎡
-                            </div>
-                        </div>
-                        <div class="wheel-info-col">
-                            <div class="wheel-result-line">
-                                {#if rouletteSpinningState}
-                                    <span class="spinning-badge">🌀 Wheel in motion...</span>
-                                {:else if rouletteLastWinner}
-                                    <span>
-                                        Landed: <strong>{rouletteLastWinner.icon} {rouletteLastWinner.name}</strong>
-                                        ({rouletteLastWinner.multiplier}x)
-                                    </span>
-                                {:else}
-                                    <span>Pick an emoji below & spin!</span>
-                                {/if}
-                            </div>
-                            {#if rouletteHistoryState.length > 0}
-                                <div class="wheel-history-row">
-                                    <span>History:</span>
-                                    {#each rouletteHistoryState.slice(0, 6) as h}
-                                        <span class="hist-pip" title="{h.name} ({h.multiplier}x)">{h.icon}</span>
-                                    {/each}
-                                </div>
-                            {/if}
-                        </div>
-                    </div>
-
-                    <div class="wager-selector">
-                        <span>Wager:</span>
-                        {#each WAGER_OPTIONS as w}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedWager === w}
-                                disabled={rouletteSpinningState}
-                                onclick={() => (selectedWager = w)}
-                            >
-                                {w}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <div class="roulette-grid">
-                        {#each BETTABLE_ROULETTE_SECTORS as sector}
-                            <button
-                                type="button"
-                                class="win98-btn meme-tile-btn"
-                                class:active-bet={activeRouletteBet === sector.id}
-                                onclick={() => selectRouletteSector(sector.id, false)}
-                            >
-                                <span class="meme-icon">{sector.icon}</span>
-                                <span class="meme-title">{sector.name}</span>
-                                <span class="meme-multiplier" style="color: {sector.color}">
-                                    {sector.multiplier}x
-                                </span>
-                            </button>
-                        {/each}
-                    </div>
-
-                    <button
-                        class="win98-btn primary-start-btn"
-                        disabled={rouletteSpinningState}
-                        onclick={spinRouletteWithBet}
-                    >
-                        {rouletteSpinningState
-                            ? "🎡 SPINNING..."
-                            : `🎰 SPIN ON ${selectedSectorObj?.icon || "🐸"} ${selectedSectorObj?.name || "Pepe"} (${selectedWager} $UWU)`}
-                    </button>
-                </div>
-            </div>
-        {/if}
-
-        <!-- 3. CYBER BLACKJACK 21 HUD -->
-        {#if activeStation === "blackjack"}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🃏 Blackjack 21</span>
-                    <span class="hud-payout-tag">2.2x Natural</span>
-                </div>
-                <div class="hud-body">
-                    <div class="wager-selector">
-                        <span>Wager:</span>
-                        {#each WAGER_OPTIONS as w}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedWager === w}
-                                disabled={bjPhase === "player"}
-                                onclick={() => (selectedWager = w)}
-                            >
-                                {w}
-                            </button>
-                        {/each}
-                    </div>
-
-                    {#if bjPlayerHand.length > 0}
-                        <div class="bj-table-box">
-                            <div class="bj-hand-row">
-                                <span class="bj-label">
-                                    🦄 Dealer ({bjPhase === "player" ? "?" : calculateHandTotal(bjDealerHand)}):
-                                </span>
-                                <div class="bj-cards">
-                                    {#each bjDealerHand as card, idx}
-                                        <span class="playing-card" class:red-suit={card.suit === "♥" || card.suit === "♦"}>
-                                            {bjPhase === "player" && idx === 1 ? "🂠" : `${card.rank}${card.suit}`}
-                                        </span>
-                                    {/each}
-                                </div>
-                            </div>
-
-                            <div class="bj-hand-row">
-                                <span class="bj-label">🧑 You ({calculateHandTotal(bjPlayerHand)}):</span>
-                                <div class="bj-cards">
-                                    {#each bjPlayerHand as card}
-                                        <span class="playing-card" class:red-suit={card.suit === "♥" || card.suit === "♦"}>
-                                            {card.rank}{card.suit}
-                                        </span>
-                                    {/each}
-                                </div>
-                            </div>
-                        </div>
-                    {/if}
-
-                    <div class="bj-status-msg">{bjMessage}</div>
-
-                    <div class="bj-actions-row">
-                        {#if bjPhase === "betting" || bjPhase === "done"}
-                            <button class="win98-btn primary-start-btn" onclick={dealBlackjackHand}>
-                                🃏 DEAL HAND ({selectedWager} $UWU)
-                            </button>
-                        {:else}
-                            <button class="win98-btn bj-btn" onclick={blackjackHit}>👆 HIT</button>
-                            <button class="win98-btn bj-btn" onclick={blackjackStand}>✋ STAND</button>
-                            {#if bjPlayerHand.length === 2}
-                                <button class="win98-btn bj-btn" onclick={blackjackDoubleDown}>⚡ 2x DOUBLE</button>
-                            {/if}
-                        {/if}
-                    </div>
-                </div>
-            </div>
-        {/if}
-
-        <!-- 4. GOLDEN UWU SLOTS HUD -->
-        {#if activeStation === "slots"}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🎰 Golden UwU Slots</span>
-                    <span class="hud-payout-tag">Up to 60x</span>
-                </div>
-                <div class="hud-body">
-                    <div class="wager-selector">
-                        <span>Bet:</span>
-                        {#each WAGER_OPTIONS as w}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedWager === w}
-                                disabled={isSlotSpinning}
-                                onclick={() => (selectedWager = w)}
-                            >
-                                {w}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <div class="slot-reels-display">
-                        {#each slotReels as sym}
-                            <div class="slot-reel-cell" class:spinning={isSlotSpinning}>{sym}</div>
-                        {/each}
-                    </div>
-
-                    <div class="slot-paytable-strip">
-                        <span>🍒 4x</span>
-                        <span>🐸 8x</span>
-                        <span>🚀 15x</span>
-                        <span>💎 30x</span>
-                        <span>🦄 60x</span>
-                    </div>
-
-                    <div class="bj-status-msg">{slotMessage}</div>
-
-                    <button
-                        class="win98-btn primary-start-btn"
-                        disabled={isSlotSpinning}
-                        onclick={spinSlotMachine}
-                    >
-                        {isSlotSpinning ? "🎰 SPINNING..." : `🎰 PULL LEVER (${selectedWager} $UWU)`}
-                    </button>
-                </div>
-            </div>
-        {/if}
-
-        <!-- 5. ROCKET CRASH HUD (Animated LSD Trip Space Trajectory & Explosion) -->
-        {#if activeStation === "crash"}
-            {@const crashProgress = Math.min(1, Math.log10(Math.max(1, crashMultiplier)) / Math.log10(12))}
-            {@const lsdIntensity = crashPhase === "flying" ? Math.min(1, (crashMultiplier - 1) / 3.5) : 0}
-            {@const lsdHue = crashPhase === "flying" ? Math.round((crashMultiplier - 1) * 185) % 360 : 0}
-            {@const rocketX = 12 + crashProgress * 74}
-            {@const rocketY = 82 - Math.pow(crashProgress, 0.85) * 66}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🚀 Rocket Crash</span>
-                    <div class="crash-history-pills">
-                        {#each crashHistory.slice(0, 4) as ch}
-                            <span class="ch-tag" class:high={ch >= 2.0}>{ch.toFixed(2)}x</span>
-                        {/each}
-                    </div>
-                </div>
-                <div class="hud-body">
-                    <div class="wager-selector">
-                        <span>Wager:</span>
-                        {#each WAGER_OPTIONS as w}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedWager === w}
-                                disabled={crashPhase === "flying"}
-                                onclick={() => (selectedWager = w)}
-                            >
-                                {w}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <!-- Animated LSD Trip Rocket Trajectory Stage -->
-                    <div
-                        class="crash-lsd-stage"
-                        class:flying={crashPhase === "flying"}
-                        class:tripping={crashPhase === "flying" && crashMultiplier >= 1.35}
-                        class:crashed={crashPhase === "crashed"}
-                        style="
-                            --lsd-hue: {lsdHue}deg;
-                            --lsd-sat: {(1 + lsdIntensity * 2.6).toFixed(2)};
-                            --shake-px: {crashPhase === 'flying' ? Math.min(5, Math.max(0, (crashMultiplier - 1.5) * 1.4)).toFixed(1) : 0}px;
-                        "
-                    >
-                        <div class="lsd-kaleidoscope-bg"></div>
-
-                        <!-- Glowing Trajectory Curve SVG -->
-                        <svg class="crash-trajectory-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                            {#if crashPhase !== "idle"}
-                                <path
-                                    d="M 12 82 Q {12 + (rocketX - 12) * 0.55} 82, {rocketX} {rocketY}"
-                                    fill="none"
-                                    stroke={crashPhase === "crashed" ? "#ff1744" : "#00ffcc"}
-                                    stroke-width="2.8"
-                                    stroke-linecap="round"
-                                />
-                            {/if}
-                        </svg>
-
-                        <!-- Flying Rocket or Explosion Shockwave -->
-                        {#if crashPhase === "crashed"}
-                            <div class="crash-explosion-node" style="left: {rocketX}%; top: {rocketY}%;">
-                                <span class="explosion-ring"></span>
-                                <span class="explosion-emoji">💥</span>
-                            </div>
-                        {:else}
-                            <div
-                                class="crash-rocket-node"
-                                class:boosting={crashPhase === "flying"}
-                                style="left: {rocketX}%; top: {rocketY}%;"
-                            >
-                                {#if crashPhase === "flying"}
-                                    <span class="rocket-flame">🔥</span>
-                                {/if}
-                                <span class="rocket-emoji">🚀</span>
-                            </div>
-                        {/if}
-
-                        <!-- Center Multiplier Overlay -->
-                        <div class="crash-hud-readout">
-                            <span
-                                class="crash-mult"
-                                style="transform: scale({(1 + lsdIntensity * 0.28).toFixed(2)})"
-                            >
-                                {crashMultiplier.toFixed(2)}x
-                            </span>
-                            <span class="crash-sub">
-                                {#if crashPhase === "flying"}
-                                    +{Math.round(crashBetAmount * crashMultiplier)} $UWU
-                                {:else if crashPhase === "crashed"}
-                                    💥 EXPLODED!
-                                {:else if crashPhase === "cashed_out"}
-                                    💰 CASHED OUT!
-                                {:else}
-                                    READY FOR LAUNCH
-                                {/if}
-                            </span>
-                        </div>
-                    </div>
-
-                    {#if crashPhase === "flying"}
-                        <button class="win98-btn cashout-btn" onclick={cashOutRocketCrash}>
-                            💰 CASH OUT (+{Math.round(crashBetAmount * crashMultiplier)} $UWU)
-                        </button>
-                    {:else}
-                        <button class="win98-btn primary-start-btn" onclick={startRocketCrash}>
-                            🚀 LAUNCH ROCKET ({selectedWager} $UWU)
-                        </button>
-                    {/if}
-                </div>
-            </div>
-        {/if}
-
-        <!-- 5B. CYBER MINES 5x5 HUD -->
-        {#if activeStation === "mines"}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">💣 Cyber Mines</span>
-                    <button class="win98-btn" style="padding:1px 6px; font-size:10px;" onclick={() => openArcadeModal("mines")}>
-                        🕹️ Arcade View
-                    </button>
-                </div>
-                <div class="hud-body">
-                    <div class="wager-selector">
-                        <span>Bet:</span>
-                        {#each WAGER_OPTIONS as w}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedWager === w}
-                                disabled={minesPhase === "playing"}
-                                onclick={() => (selectedWager = w)}
-                            >
-                                {w}
-                            </button>
-                        {/each}
-                        <span style="margin-left:auto;">💣</span>
-                        {#each [5, 8, 12] as bCount}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={minesBombCount === bCount}
-                                disabled={minesPhase === "playing"}
-                                onclick={() => (minesBombCount = bCount as 5 | 8 | 12)}
-                            >
-                                {bCount}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <div class="roulette-status-bar">
-                        <span>Now: <strong>{minesCurrentMultiplier.toFixed(2)}x</strong></span>
-                        <span>Next: <strong style="color:#007a3d;">{minesNextMultiplier.toFixed(2)}x</strong></span>
-                        <span>💎 <strong>{minesSafeClicks}/{25 - minesBombCount}</strong></span>
-                    </div>
-
-                    <div class="mines-grid-5x5">
-                        {#each minesRevealed as tileState, idx}
-                            <button
-                                class="win98-btn mines-cell-btn"
-                                class:revealed-gem={tileState === "gem"}
-                                class:revealed-bomb={tileState === "bomb"}
-                                disabled={minesPhase !== "playing" || tileState !== "hidden"}
-                                onclick={() => clickMinesTile(idx)}
-                            >
-                                {#if tileState === "gem"}
-                                    💎
-                                {:else if tileState === "bomb"}
-                                    💣
-                                {:else}
-                                    ·
-                                {/if}
-                            </button>
-                        {/each}
-                    </div>
-
-                    {#if minesPhase === "playing"}
-                        <button
-                            class="win98-btn cashout-btn"
-                            disabled={minesSafeClicks === 0}
-                            onclick={cashOutCyberMines}
-                        >
-                            {minesSafeClicks > 0
-                                ? `💰 CASH OUT +${Math.round(minesBetAmount * minesCurrentMultiplier)} $UWU (${minesCurrentMultiplier.toFixed(2)}x)`
-                                : "💎 Pick a tile to Cash Out"}
-                        </button>
-                    {:else}
-                        <button class="win98-btn primary-start-btn" onclick={startCyberMines}>
-                            💣 START MINES ({selectedWager} $UWU)
-                        </button>
-                    {/if}
-                </div>
-            </div>
-        {/if}
+        <!-- Casino HUDs replaced by lazy-loaded First-Person CasinoStageModalComp -->
 
         <!-- 6. WHISPERING WOODS: CAMPFIRE STORY & TRIVIA CIRCLE HUD -->
         {#if activeStation === "campfire"}
@@ -7985,7 +7649,7 @@
 
     .status-notice {
         position: absolute;
-        top: 12px;
+        top: 58px;
         left: 50%;
         transform: translateX(-50%);
         background: #000080;
@@ -7996,18 +7660,18 @@
         font-weight: bold;
         box-shadow: 3px 3px 0px #000000;
         pointer-events: none;
-        z-index: 15;
+        z-index: 26;
         white-space: nowrap;
     }
 
-    /* Interactive Game HUD Overlay */
+    /* Interactive Game HUD Overlay (Whispering Woods social stations clear floating top bar) */
     .game-hud {
         position: absolute;
-        top: 10px;
-        left: 10px;
+        top: 58px;
+        left: 12px;
         width: 355px;
         max-width: calc(100vw - 24px);
-        z-index: 10;
+        z-index: 25;
         box-shadow: 4px 4px 12px rgba(0, 0, 0, 0.85);
     }
 
@@ -9459,15 +9123,6 @@
         background: transparent;
     }
 
-    .player-die .die-pip.pip-on {
-        background: #111111;
-        box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.3);
-    }
-
-    .dealer-die .die-pip.pip-on {
-        background: #b71c1c;
-    }
-
     .fighter-rounds {
         display: flex;
         gap: 3px;
@@ -9647,150 +9302,6 @@
         100% {
             transform: translate(var(--shake-px, 0px), calc(var(--shake-px, 0px) * -0.5));
         }
-    }
-
-    .lsd-kaleidoscope-bg {
-        position: absolute;
-        inset: -30%;
-        background: conic-gradient(
-            from 0deg,
-            rgba(255, 0, 128, 0.18),
-            rgba(0, 255, 255, 0.18),
-            rgba(255, 235, 59, 0.18),
-            rgba(118, 255, 3, 0.18),
-            rgba(213, 0, 249, 0.18),
-            rgba(255, 0, 128, 0.18)
-        );
-        opacity: 0.22;
-        pointer-events: none;
-    }
-
-    .crash-lsd-stage.tripping .lsd-kaleidoscope-bg {
-        opacity: 0.78;
-        animation: spinKaleidoscope 2.2s linear infinite;
-    }
-
-    @keyframes spinKaleidoscope {
-        from {
-            transform: rotate(0deg) scale(1.1);
-        }
-        to {
-            transform: rotate(360deg) scale(1.35);
-        }
-    }
-
-    .crash-trajectory-svg {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-        pointer-events: none;
-    }
-
-    .crash-rocket-node {
-        position: absolute;
-        transform: translate(-50%, -50%) rotate(-32deg);
-        display: flex;
-        align-items: center;
-        pointer-events: none;
-        transition: left 0.05s linear, top 0.05s linear;
-        z-index: 3;
-    }
-
-    .crash-rocket-node.boosting {
-        filter: drop-shadow(0 0 8px #00ffff);
-    }
-
-    .rocket-emoji {
-        font-size: 24px;
-        line-height: 1;
-    }
-
-    .rocket-flame {
-        font-size: 16px;
-        margin-right: -4px;
-        transform: rotate(180deg);
-        animation: flamePulse 0.09s infinite alternate;
-    }
-
-    @keyframes flamePulse {
-        from {
-            transform: rotate(180deg) scale(0.85);
-        }
-        to {
-            transform: rotate(180deg) scale(1.3);
-        }
-    }
-
-    .crash-explosion-node {
-        position: absolute;
-        transform: translate(-50%, -50%);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        z-index: 4;
-    }
-
-    .explosion-emoji {
-        font-size: 38px;
-        animation: boomPop 0.35s ease-out;
-    }
-
-    .explosion-ring {
-        position: absolute;
-        width: 58px;
-        height: 58px;
-        border-radius: 50%;
-        border: 3px solid #ffeb3b;
-        box-shadow: 0 0 18px #ff1744;
-        animation: shockwaveExpand 0.6s ease-out infinite;
-    }
-
-    @keyframes boomPop {
-        0% {
-            transform: scale(0.4);
-        }
-        60% {
-            transform: scale(1.35);
-        }
-        100% {
-            transform: scale(1);
-        }
-    }
-
-    @keyframes shockwaveExpand {
-        0% {
-            transform: scale(0.4);
-            opacity: 1;
-        }
-        100% {
-            transform: scale(1.9);
-            opacity: 0;
-        }
-    }
-
-    .crash-hud-readout {
-        position: absolute;
-        inset: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        pointer-events: none;
-        z-index: 2;
-        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9);
-    }
-
-    .crash-lsd-stage .crash-mult {
-        font-size: 28px;
-        font-weight: bold;
-        font-family: monospace;
-        color: #00ff88;
-        transition: transform 0.08s linear;
-    }
-
-    .crash-lsd-stage.crashed .crash-mult {
-        color: #ff5252;
     }
 
     /* --- CYBER MINES 5x5 & 90s RETRO ARCADE CENTER STYLES --- */
