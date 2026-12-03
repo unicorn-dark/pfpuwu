@@ -80,7 +80,7 @@
         type PlayerAvatarState,
         type DanceMoveType
     } from "$lib/game/isometric/avatarSprite";
-    import { WorldNetworkManager } from "$lib/game/network/worldNetwork";
+    import { WorldNetworkManager, type DojoPvPEvent, type DojoPvPLobby } from "$lib/game/network/worldNetwork";
     import { ProximityVoiceManager } from "$lib/game/audio/proximityVoice";
     import { casinoAudio } from "$lib/game/audio/casinoAudio";
     import type { CasinoGameId } from "./casino/casinoTypes";
@@ -509,6 +509,20 @@
     let dojoWinStreak = $state(0);
     let lastPaperWishAtMs = $state(0);
     let parkClockNowMs = $state(Date.now());
+    let openDojoPvpTables = $state<DojoPvPLobby[]>([]);
+    let incomingDojoPvpEvent = $state<{ seq: number; event: DojoPvPEvent } | null>(null);
+    let dojoPvpSeq = 0;
+    let onlineWorldPlayers = $state<Array<{ id: string; username: string; avatarUrl: string; zone?: string }>>([]);
+
+    function refreshOnlineWorldPlayers() {
+        const list = networkManager?.getRemotePlayers() || [];
+        onlineWorldPlayers = list.map((p) => ({
+            id: p.id,
+            username: p.username,
+            avatarUrl: p.avatarUrl,
+            zone: p.zone
+        }));
+    }
 
     const paperCooldownRemainingSec = $derived.by(() => {
         const remMs = lastPaperWishAtMs + PAPER_WISH_COOLDOWN_MS - parkClockNowMs;
@@ -536,6 +550,9 @@
         } else if (station === "debates") {
             loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
         } else if (station === "dojo") {
+            refreshOnlineWorldPlayers();
+            const cutoff = Date.now() - 18000;
+            openDojoPvpTables = openDojoPvpTables.filter((t) => t.ts >= cutoff);
             loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
         } else if (station === "derby") {
             loadKoiDerbyRecords().then((r) => (derbyRecords = r));
@@ -1141,9 +1158,11 @@
         networkManager = new WorldNetworkManager(myId, initialAvatar);
         networkManager.onOnlineCountChanged = (count) => {
             onlineCount = count;
+            refreshOnlineWorldPlayers();
         };
         networkManager.onPeerJoined = (peerId, isNewArrival) => {
             voiceManager?.connectToPeer(peerId, true);
+            refreshOnlineWorldPlayers();
             if (isNewArrival) {
                 broadcastAuthoritativeGraffitiIfReady();
             }
@@ -1153,6 +1172,12 @@
         };
         networkManager.onPeerLeft = (peerId) => {
             voiceManager?.removePeer(peerId);
+            refreshOnlineWorldPlayers();
+            openDojoPvpTables = openDojoPvpTables.filter((t) => t.hostId !== peerId);
+            incomingDojoPvpEvent = {
+                seq: ++dojoPvpSeq,
+                event: { kind: "pvp_forfeit", matchId: "*", quitterId: peerId }
+            };
         };
         networkManager.onChatReceived = (_senderId, senderName, text) => {
             recentChatLog = [...recentChatLog.slice(-14), { user: senderName, text, ts: Date.now() }];
@@ -1277,6 +1302,44 @@
                     }
                 }
             }
+        };
+        networkManager.onDojoPvPReceived = (payload) => {
+            if (!payload) return;
+            const now = Date.now();
+            if (payload.kind === "pvp_lobby_open") {
+                const alreadyKnown = openDojoPvpTables.some((t) => t.matchId === payload.matchId);
+                const fresh = openDojoPvpTables.filter(
+                    (t) => t.matchId !== payload.matchId && now - t.ts < 18000
+                );
+                openDojoPvpTables = [
+                    {
+                        matchId: payload.matchId,
+                        hostId: payload.hostId,
+                        hostUsername: payload.hostUsername,
+                        hostAvatarUrl: payload.hostAvatarUrl,
+                        wager: payload.wager,
+                        targetUserId: payload.targetUserId,
+                        ts: now
+                    },
+                    ...fresh
+                ];
+                if (!alreadyKnown && payload.hostId !== myId) {
+                    if (payload.targetUserId === myId) {
+                        showToast(
+                            `🔫 @${payload.hostUsername} challenged YOU to a ${payload.wager} $UWU Shotgun Duel in Sakura Park!`,
+                            5500
+                        );
+                    } else if (!payload.targetUserId) {
+                        showToast(
+                            `🔫 @${payload.hostUsername} opened a ${payload.wager} $UWU PvP Shotgun Table in Sakura Park!`,
+                            4200
+                        );
+                    }
+                }
+            } else if (payload.kind === "pvp_lobby_cancel" || payload.kind === "pvp_start") {
+                openDojoPvpTables = openDojoPvpTables.filter((t) => t.matchId !== payload.matchId);
+            }
+            incomingDojoPvpEvent = { seq: ++dojoPvpSeq, event: payload };
         };
         networkManager.onMuseumEventReceived = (payload) => {
             if (!payload) return;
@@ -3690,6 +3753,10 @@
         recordGameOutcome(0, "loss", 0);
     }
 
+    async function handleSettlePvPWin(payout: number, wager: number, opponentUsername: string) {
+        await handleSettleDojoWin("revolver", payout, wager, `PvP Duel vs @${opponentUsername}`);
+    }
+
     async function handleSettleRace(
         won: boolean,
         payout: number,
@@ -6088,11 +6155,18 @@
                         {chips}
                         {myId}
                         {myUsername}
+                        myAvatarUrl={toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits)}
+                        onlinePlayers={onlineWorldPlayers}
+                        openPvpTables={openDojoPvpTables}
+                        incomingPvpEvent={incomingDojoPvpEvent}
                         {dojoLeaderboard}
                         spaceTrigger={parkSpaceTrigger}
                         onDeductWager={handleParkDeductWager}
                         onSettleDojoWin={handleSettleDojoWin}
+                        onSettlePvPWin={handleSettlePvPWin}
                         onSettleDojoLoss={handleSettleDojoLoss}
+                        onBroadcastPvP={(ev: DojoPvPEvent) => networkManager?.broadcastDojoPvP(ev)}
+                        onRoundLockChange={(locked: boolean) => (parkRoundLocked = locked)}
                     />
                 {:else if openParkStation === "derby" && KoiDerbyStageComp}
                     <KoiDerbyStageComp
@@ -7845,11 +7919,6 @@
         flex-direction: column;
         font-size: 10px;
         line-height: 1.3;
-    }
-
-    .bj-dealer-info strong {
-        color: #ffd700;
-        font-size: 11px;
     }
 
     .wager-selector {
@@ -9944,11 +10013,6 @@
 
     .jar-status-badge.has-firefly {
         color: #ccff66;
-    }
-
-    .jar-status-badge small {
-        font-size: 10px;
-        color: #a5d6a7;
     }
 
     .lantern-color-row {

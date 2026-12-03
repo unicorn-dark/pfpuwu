@@ -491,6 +491,28 @@ export class CasinoAudioEngine {
 			this.tone(ctx, out, t + idx * 0.085, 0.24, 'triangle', f * 2, f * 2, 0.04);
 		});
 	}
+
+	/** 26. Shotgun Slide Pump ("CHICK-CHACK") */
+	public playShotgunPump() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.noiseBurst(ctx, out, t, 0.032, 'bandpass', 2400, 4.2, 0.28);
+		this.tone(ctx, out, t, 0.03, 'triangle', 680, 410, 0.12);
+		this.noiseBurst(ctx, out, t + 0.115, 0.036, 'bandpass', 2800, 4.5, 0.32);
+		this.tone(ctx, out, t + 0.115, 0.035, 'triangle', 840, 490, 0.14);
+	}
+
+	/** 27. First-Person Iron-Sight Aim Lock Click */
+	public playAimLock() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.noiseBurst(ctx, out, t, 0.014, 'highpass', 3800, 3.0, 0.08);
+		this.tone(ctx, out, t, 0.022, 'sine', 1400, 900, 0.05);
+	}
 }
 
 export const casinoAudio = new CasinoAudioEngine();

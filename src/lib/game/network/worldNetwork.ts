@@ -27,6 +27,86 @@ export interface RemotePlayer extends PlayerAvatarState {
     zone: 'casino' | 'forest' | 'museum';
 }
 
+export type DojoPvPItem = 'peek' | 'sake';
+
+export interface DojoPvPLobby {
+    matchId: string;
+    hostId: string;
+    hostUsername: string;
+    hostAvatarUrl: string;
+    wager: number;
+    targetUserId?: string | null;
+    ts: number;
+}
+
+export type DojoPvPEvent =
+    | (DojoPvPLobby & { kind: 'pvp_lobby_open' })
+    | { kind: 'pvp_lobby_cancel'; matchId: string; hostId: string }
+    | {
+          kind: 'pvp_accept';
+          matchId: string;
+          hostId: string;
+          guestId: string;
+          guestUsername: string;
+          guestAvatarUrl: string;
+          wager: number;
+      }
+    | {
+          kind: 'pvp_start';
+          matchId: string;
+          host: { id: string; username: string; avatarUrl: string };
+          guest: { id: string; username: string; avatarUrl: string };
+          wager: number;
+          pot: number;
+          hostHp: number;
+          guestHp: number;
+          turn: 'host' | 'guest';
+          liveCount: number;
+          blankCount: number;
+          totalShells: number;
+          hostItems: DojoPvPItem[];
+          guestItems: DojoPvPItem[];
+      }
+    | {
+          kind: 'pvp_aim';
+          matchId: string;
+          shooterId: string;
+          aim: 'opponent' | 'self' | 'none';
+      }
+    | {
+          kind: 'pvp_action';
+          matchId: string;
+          actorId: string;
+          action: 'fire' | 'peek' | 'sake';
+          target?: 'host' | 'guest';
+      }
+    | {
+          kind: 'pvp_peek_result';
+          matchId: string;
+          recipientId: string;
+          isLive: boolean;
+      }
+    | {
+          kind: 'pvp_state_update';
+          matchId: string;
+          event: 'shot' | 'reload' | 'sake' | 'peek' | 'end';
+          shooterId?: string;
+          targetId?: string;
+          isLive?: boolean;
+          keepTurn?: boolean;
+          hostHp: number;
+          guestHp: number;
+          turn: 'host' | 'guest';
+          liveCount: number;
+          blankCount: number;
+          shellsRemaining: number;
+          hostItems: DojoPvPItem[];
+          guestItems: DojoPvPItem[];
+          winnerId?: string;
+          reason?: string;
+      }
+    | { kind: 'pvp_forfeit'; matchId: string; quitterId: string };
+
 export class WorldNetworkManager {
     private channel: any = null;
     private dbChannel: any = null;
@@ -54,6 +134,7 @@ export class WorldNetworkManager {
     public onCasinoJackpot: (username: string, game: string, amount: number) => void = () => {};
     public onForestEventReceived: (payload: any) => void = () => {};
     public onMuseumEventReceived: (payload: any) => void = () => {};
+    public onDojoPvPReceived: (payload: DojoPvPEvent) => void = () => {};
 
     // Economy & P2P Transfer Callbacks
     public onStatsUpdated: (stats: PlayerEconomyStats) => void = () => {};
@@ -243,6 +324,10 @@ export class WorldNetworkManager {
             .on('broadcast', { event: 'museum_event' }, ({ payload }: any) => {
                 if (!payload) return;
                 this.onMuseumEventReceived(payload);
+            })
+            .on('broadcast', { event: 'dojo_pvp' }, ({ payload }: any) => {
+                if (!payload) return;
+                this.onDojoPvPReceived(payload as DojoPvPEvent);
             })
             .on('broadcast', { event: 'dice_state_sync' }, ({ payload }: any) => {
                 if (!payload || !payload.snapshot) return;
@@ -529,6 +614,15 @@ export class WorldNetworkManager {
             type: 'broadcast',
             event: 'casino_jackpot',
             payload: { username, game, amount }
+        });
+    }
+
+    public broadcastDojoPvP(payload: DojoPvPEvent) {
+        if (!this.channel) return;
+        this.channel.send({
+            type: 'broadcast',
+            event: 'dojo_pvp',
+            payload
         });
     }
 

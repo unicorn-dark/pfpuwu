@@ -2,39 +2,46 @@
 	import { getContext, onDestroy } from 'svelte';
 	import { casinoAudio } from '$lib/game/audio/casinoAudio';
 	import type { DojoLeaderboardEntry } from '$lib/game/economy/worldEconomy';
+	import type { DojoPvPEvent, DojoPvPLobby } from '$lib/game/network/worldNetwork';
 	import { PARK_FX_CONTEXT_KEY, type ParkFxContext } from './parkTypes';
+	import ShotgunPovArena from './ShotgunPovArena.svelte';
 
 	type DojoTab = 'revolver' | 'gomoku' | 'ranks';
-	type RelicKind = 'peek' | 'spin' | 'sake';
-
-	export interface PvPInvite {
-		id: string;
-		hostId: string;
-		hostUsername: string;
-		wager: number;
-		createdAt: number;
-	}
 
 	interface Props {
 		chips: number;
 		myId: string;
 		myUsername: string;
+		myAvatarUrl: string;
+		onlinePlayers: Array<{ id: string; username: string; avatarUrl: string; zone?: string }>;
+		openPvpTables: DojoPvPLobby[];
+		incomingPvpEvent: { seq: number; event: DojoPvPEvent } | null;
 		dojoLeaderboard: DojoLeaderboardEntry[];
 		spaceTrigger?: number;
 		onDeductWager: (wager: number) => boolean;
 		onSettleDojoWin: (game: 'revolver' | 'gomoku', payout: number, wager: number, headline: string) => void;
+		onSettlePvPWin: (payout: number, wager: number, opponentUsername: string) => void;
 		onSettleDojoLoss: () => void;
+		onBroadcastPvP: (payload: DojoPvPEvent) => void;
+		onRoundLockChange?: (locked: boolean) => void;
 	}
 
 	let {
 		chips,
 		myId,
 		myUsername,
+		myAvatarUrl,
+		onlinePlayers,
+		openPvpTables,
+		incomingPvpEvent,
 		dojoLeaderboard,
 		spaceTrigger = 0,
 		onDeductWager,
 		onSettleDojoWin,
-		onSettleDojoLoss
+		onSettlePvPWin,
+		onSettleDojoLoss,
+		onBroadcastPvP,
+		onRoundLockChange
 	}: Props = $props();
 
 	const fx = getContext<ParkFxContext | undefined>(PARK_FX_CONTEXT_KEY);
@@ -42,280 +49,11 @@
 	let activeSubTab = $state<DojoTab>('revolver');
 	let wager = $state(100);
 	let lastHandledSpace = 0;
+	let shotgunLocked = $state(false);
 
-	// =========================================================================
-	// 1. SAMURAI REVOLVER ENGINE (Buckshot-Style Psychological Duel)
-	// =========================================================================
-	let revPhase = $state<'idle' | 'loading' | 'player_turn' | 'ai_turn' | 'ended'>('idle');
-	let revRoundSeq = 0;
-	let revTimers: number[] = [];
-
-	let playerHp = $state(3);
-	let aiHp = $state(3);
-	let potMult = $state(1.8);
-	let currentStake = $state(100);
-	let cylinder = $state<boolean[]>([]); // true = LIVE, false = BLANK
-	let chamberIdx = $state(0);
-	let cylinderAngle = $state(0);
-	let isCylinderSpinning = $state(false);
-	let flashKind = $state<'none' | 'blast' | 'dry'>('none');
-	let peekedNext = $state<boolean | null>(null);
-	let loadPreviewText = $state('');
-	let revStatus = $state('6-chamber iron revolver. Survive Blanks on self for +0.5× Pot!');
-
-	let playerRelics = $state<RelicKind[]>([]);
-	let aiRelics = $state<RelicKind[]>([]);
-	let aiKnownNext: boolean | null = null;
-
-	const RELIC_META: Record<RelicKind, { icon: string; name: string; tip: string }> = {
-		peek: { icon: '🔍', name: 'Peek', tip: 'Reveal current chamber (Live/Blank)' },
-		spin: { icon: '🔄', name: 'Spin', tip: 'Re-shuffle remaining shells' },
-		sake: { icon: '🍶', name: 'Sake', tip: 'Drink to restore +1 ❤️ HP' }
-	};
-
-	const liveRemaining = $derived(cylinder.slice(chamberIdx).filter(Boolean).length);
-	const blankRemaining = $derived(cylinder.slice(chamberIdx).filter((s) => !s).length);
-	const currentPotentialPayout = $derived(Math.round(currentStake * potMult));
-
-	function clearRevTimers() {
-		for (const t of revTimers) clearTimeout(t);
-		revTimers = [];
-	}
-
-	function randomRelics(count: number): RelicKind[] {
-		const pool: RelicKind[] = ['peek', 'spin', 'sake'];
-		return Array.from({ length: count }, () => pool[Math.floor(Math.random() * pool.length)]);
-	}
-
-	function shuffleArray<T>(arr: T[]): T[] {
-		const copy = [...arr];
-		for (let i = copy.length - 1; i > 0; i--) {
-			const j = Math.floor(Math.random() * (i + 1));
-			[copy[i], copy[j]] = [copy[j], copy[i]];
-		}
-		return copy;
-	}
-
-	function reloadCylinder(seq: number, nextTurn: 'player_turn' | 'ai_turn') {
-		const liveCount = Math.random() < 0.5 ? 2 : 3;
-		const blankCount = 6 - liveCount;
-		const shells = shuffleArray([
-			...Array(liveCount).fill(true),
-			...Array(blankCount).fill(false)
-		]);
-
-		cylinder = shells;
-		chamberIdx = 0;
-		peekedNext = null;
-		aiKnownNext = null;
-		playerRelics = Array.from(new Set([...playerRelics, ...randomRelics(2)])).slice(0, 3);
-		if (playerRelics.length < 2) {
-			playerRelics = [...playerRelics, ...randomRelics(2 - playerRelics.length)].slice(0, 3);
-		}
-		aiRelics = [...aiRelics, ...randomRelics(1)].slice(0, 3);
-
-		revPhase = 'loading';
-		isCylinderSpinning = true;
-		cylinderAngle += 720;
-		loadPreviewText = `LOADED: ${liveCount} LIVE 🔴 / ${blankCount} BLANK ⚪`;
-		revStatus = `🔄 Reloading 6 chambers (${liveCount} LIVE, ${blankCount} BLANK) — Spinning cylinder...`;
-		casinoAudio.playRevolverSpin();
-
-		revTimers.push(
-			window.setTimeout(() => {
-				if (seq !== revRoundSeq) return;
-				isCylinderSpinning = false;
-				loadPreviewText = '';
-				revPhase = nextTurn;
-				fx?.setMood(nextTurn === 'player_turn' ? 'tension' : 'active');
-				if (nextTurn === 'player_turn') {
-					revStatus = `Your move! 🔴 ${liveCount} LIVE / ⚪ ${blankCount} BLANK left.`;
-				} else {
-					revStatus = `👺 Shogun eyes the cylinder...`;
-					scheduleAiTurn(seq);
-				}
-			}, 950)
-		);
-	}
-
-	function startRevolverDuel() {
-		if (revPhase === 'loading' || revPhase === 'player_turn' || revPhase === 'ai_turn') return;
-		if (!onDeductWager(wager)) return;
-
-		clearRevTimers();
-		const seq = ++revRoundSeq;
-		currentStake = wager;
-		playerHp = 3;
-		aiHp = 3;
-		potMult = 1.8;
-		playerRelics = [];
-		aiRelics = randomRelics(1);
-		flashKind = 'none';
-		reloadCylinder(seq, 'player_turn');
-	}
-
-	function triggerShotFlash(kind: 'blast' | 'dry') {
-		flashKind = kind;
-		revTimers.push(
-			window.setTimeout(() => {
-				flashKind = 'none';
-			}, 380)
-		);
-	}
-
-	function useRelic(idx: number) {
-		if (revPhase !== 'player_turn') return;
-		const relic = playerRelics[idx];
-		if (!relic) return;
-
-		const next = [...playerRelics];
-		next.splice(idx, 1);
-		playerRelics = next;
-
-		if (relic === 'peek') {
-			const isLive = cylinder[chamberIdx];
-			peekedNext = isLive;
-			casinoAudio.playRevolverRelic();
-			revStatus = isLive
-				? '🔍 PEEK REVEALS: 🔴 LIVE SHELL IN CURRENT CHAMBER!'
-				: '🔍 PEEK REVEALS: ⚪ BLANK SHELL IN CURRENT CHAMBER!';
-		} else if (relic === 'spin') {
-			const rem = shuffleArray(cylinder.slice(chamberIdx));
-			cylinder = [...cylinder.slice(0, chamberIdx), ...rem];
-			peekedNext = null;
-			aiKnownNext = null;
-			cylinderAngle += 540;
-			isCylinderSpinning = true;
-			casinoAudio.playRevolverSpin();
-			revStatus = '🔄 Spun remaining chambers — order randomized!';
-			const seq = revRoundSeq;
-			revTimers.push(
-				window.setTimeout(() => {
-					if (seq === revRoundSeq) isCylinderSpinning = false;
-				}, 420)
-			);
-		} else if (relic === 'sake') {
-			if (playerHp < 3) playerHp++;
-			casinoAudio.playRevolverRelic();
-			fx?.triggerSakuraPetals(12);
-			revStatus = `🍶 Drank Kyoto Sake — Restored HP to ${playerHp}/3 ❤️!`;
-		}
-	}
-
-	function resolveShot(shooter: 'player' | 'ai', target: 'player' | 'ai') {
-		const seq = revRoundSeq;
-		const isLive = cylinder[chamberIdx];
-		chamberIdx++;
-		cylinderAngle += 60;
-		peekedNext = null;
-		aiKnownNext = null;
-
-		if (isLive) {
-			casinoAudio.playRevolverBlast();
-			fx?.triggerShake(10);
-			triggerShotFlash('blast');
-			if (target === 'ai') {
-				aiHp = Math.max(0, aiHp - 1);
-				fx?.triggerSakuraPetals(20);
-			} else {
-				playerHp = Math.max(0, playerHp - 1);
-			}
-		} else {
-			casinoAudio.playRevolverDryFire();
-			triggerShotFlash('dry');
-		}
-
-		// Check Victory / Defeat
-		if (aiHp <= 0) {
-			revPhase = 'ended';
-			const payout = Math.round(currentStake * potMult);
-			casinoAudio.playWinFanfare(potMult >= 2.5 ? 'jackpot' : 'big');
-			fx?.triggerWinFx(potMult >= 2.5 ? 'jackpot' : 'big', payout, 'SHOGUN DEFEATED!');
-			revStatus = `🏆 SHOGUN DOWN! You claimed +${payout.toLocaleString()} $UWU (${potMult.toFixed(1)}×)!`;
-			onSettleDojoWin('revolver', payout, currentStake, `Defeated Shogun (${potMult.toFixed(1)}×)`);
-			return;
-		}
-		if (playerHp <= 0) {
-			revPhase = 'ended';
-			casinoAudio.playLossThud();
-			fx?.triggerLossFx('SHOGUN CLAIMS THE POT');
-			revStatus = `💀 Shot fatal! Shogun collects ${currentStake.toLocaleString()} $UWU.`;
-			onSettleDojoLoss();
-			return;
-		}
-
-		// Determine next turn (Shooting SELF with a BLANK keeps turn & boosts pot +0.5x!)
-		let nextTurn: 'player_turn' | 'ai_turn' = shooter === 'player' ? 'ai_turn' : 'player_turn';
-		if (shooter === target && !isLive) {
-			nextTurn = shooter === 'player' ? 'player_turn' : 'ai_turn';
-			if (shooter === 'player') {
-				potMult = Math.min(3.5, Number((potMult + 0.5).toFixed(1)));
-				fx?.triggerSakuraPetals(16);
-				revStatus = `😤 NERVES OF STEEL! *CLICK* BLANK — Keep turn & Pot is now ${potMult.toFixed(1)}×!`;
-			} else {
-				revStatus = `👺 Shogun risked self-fire and drew a BLANK — goes again!`;
-			}
-		} else if (shooter === 'player') {
-			revStatus = isLive
-				? `💥 BANG! Direct hit on Shogun (-1 ❤️)! Shogun's turn...`
-				: `*CLICK* Blank chamber! Shogun's turn...`;
-		} else {
-			revStatus = isLive
-				? `💥 BANG! Shogun hit ${target === 'player' ? 'YOU (-1 ❤️)' : 'HIMSELF (-1 ❤️)'}! Your turn.`
-				: `*CLICK* Blank chamber! Your turn!`;
-		}
-
-		// Check if cylinder empty -> reload
-		if (chamberIdx >= cylinder.length) {
-			revTimers.push(
-				window.setTimeout(() => {
-					if (seq !== revRoundSeq) return;
-					reloadCylinder(seq, nextTurn);
-				}, 700)
-			);
-			return;
-		}
-
-		revPhase = nextTurn;
-		if (nextTurn === 'ai_turn') {
-			scheduleAiTurn(seq);
-		}
-	}
-
-	function scheduleAiTurn(seq: number) {
-		revTimers.push(
-			window.setTimeout(() => {
-				if (seq !== revRoundSeq || revPhase !== 'ai_turn') return;
-
-				// AI relic usage
-				if (aiHp === 1 && aiRelics.includes('sake')) {
-					aiRelics = aiRelics.filter((r, i) => i !== aiRelics.indexOf('sake'));
-					aiHp = Math.min(3, aiHp + 1);
-					casinoAudio.playRevolverRelic();
-					revStatus = `👺 Shogun drinks 🍶 Sake (+1 ❤️)!`;
-					scheduleAiTurn(seq);
-					return;
-				}
-				if (aiKnownNext === null && aiRelics.includes('peek') && liveRemaining > 0 && blankRemaining > 0) {
-					aiRelics = aiRelics.filter((r, i) => i !== aiRelics.indexOf('peek'));
-					aiKnownNext = cylinder[chamberIdx];
-					casinoAudio.playRevolverRelic();
-					revStatus = `👺 Shogun uses 🔍 Peek...`;
-					scheduleAiTurn(seq);
-					return;
-				}
-
-				const totalRem = Math.max(1, liveRemaining + blankRemaining);
-				const pLive = liveRemaining / totalRem;
-				let shootSelf = false;
-				if (aiKnownNext === false) shootSelf = true;
-				else if (aiKnownNext === true) shootSelf = false;
-				else if (pLive < 0.34) shootSelf = true;
-
-				resolveShot('ai', shootSelf ? 'ai' : 'player');
-			}, 900)
-		);
-	}
+	$effect(() => {
+		onRoundLockChange?.(shotgunLocked || gomokuPhase === 'playing');
+	});
 
 	// =========================================================================
 	// 2. SPEED GOMOKU (11x11 Wooden Goban vs Smart AI)
@@ -496,16 +234,13 @@
 	$effect(() => {
 		if (spaceTrigger > lastHandledSpace) {
 			lastHandledSpace = spaceTrigger;
-			if (activeSubTab === 'revolver' && (revPhase === 'idle' || revPhase === 'ended')) {
-				startRevolverDuel();
-			} else if (activeSubTab === 'gomoku' && gomokuPhase !== 'playing') {
+			if (activeSubTab === 'gomoku' && gomokuPhase !== 'playing') {
 				startGomokuMatch();
 			}
 		}
 	});
 
 	onDestroy(() => {
-		clearRevTimers();
 		if (gomokuTimer) clearTimeout(gomokuTimer);
 	});
 </script>
@@ -522,11 +257,12 @@
 					activeSubTab = 'revolver';
 				}}
 			>
-				🔫 Samurai Revolver
+				🔫 Buckshot Duel
 			</button>
 			<button
 				type="button"
 				class="sub-btn {activeSubTab === 'gomoku' ? 'active' : ''}"
+				disabled={shotgunLocked}
 				onclick={() => {
 					casinoAudio.playChipClack(1);
 					activeSubTab = 'gomoku';
@@ -537,6 +273,7 @@
 			<button
 				type="button"
 				class="sub-btn {activeSubTab === 'ranks' ? 'active' : ''}"
+				disabled={shotgunLocked}
 				onclick={() => {
 					casinoAudio.playChipClack(1);
 					activeSubTab = 'ranks';
@@ -553,7 +290,7 @@
 					<button
 						type="button"
 						class="st-btn {wager === s ? 'active' : ''}"
-						disabled={revPhase === 'loading' || revPhase === 'player_turn' || revPhase === 'ai_turn' || gomokuPhase === 'playing'}
+						disabled={shotgunLocked || gomokuPhase === 'playing'}
 						onclick={() => {
 							casinoAudio.playChipClack(1);
 							wager = s;
@@ -566,139 +303,26 @@
 		{/if}
 	</div>
 
-	<!-- TAB 1: SAMURAI REVOLVER -->
+	<!-- TAB 1: FIRST-PERSON POV BUCKSHOT DUEL (SOLO & LIVE PVP) -->
 	{#if activeSubTab === 'revolver'}
-		<div class="revolver-arena flash-{flashKind}">
-			<!-- Fighters + Live Pot Row -->
-			<div class="duel-hud">
-				<div class="fighter-box me {revPhase === 'player_turn' ? 'turn' : ''}">
-					<span class="f-name">🥷 @{myUsername}</span>
-					<div class="hp-hearts">
-						{#each [0, 1, 2] as h}
-							<span class="heart {h < playerHp ? 'full' : 'empty'}">❤️</span>
-						{/each}
-					</div>
-				</div>
-
-				<div class="pot-banner">
-					<span class="pot-mult">{potMult.toFixed(1)}× POT</span>
-					<strong>+{currentPotentialPayout.toLocaleString()} $UWU</strong>
-				</div>
-
-				<div class="fighter-box ai {revPhase === 'ai_turn' ? 'turn' : ''}">
-					<span class="f-name">👺 SHOGUN AI</span>
-					<div class="hp-hearts">
-						{#each [0, 1, 2] as h}
-							<span class="heart {h < aiHp ? 'full' : 'empty'}">❤️</span>
-						{/each}
-					</div>
-				</div>
-			</div>
-
-			<!-- Centerpiece Iron 6-Chamber Cylinder + Shell Counter + Relics -->
-			<div class="cylinder-center">
-				<div class="cylinder-visual">
-					<svg
-						viewBox="0 0 100 100"
-						class="cyl-svg {isCylinderSpinning ? 'spinning' : ''}"
-						style="transform: rotate({cylinderAngle}deg);"
-					>
-						<circle cx="50" cy="50" r="46" fill="#1e293b" stroke="#94a3b8" stroke-width="3" />
-						<circle cx="50" cy="50" r="40" fill="#0f172a" stroke="#475569" stroke-width="1.5" />
-						{#each [0, 1, 2, 3, 4, 5] as ch}
-							{@const ang = (ch / 6) * Math.PI * 2 - Math.PI / 2}
-							{@const cx = 50 + Math.cos(ang) * 26}
-							{@const cy = 50 + Math.sin(ang) * 26}
-							{@const fired = revPhase !== 'idle' && ch < chamberIdx}
-							<circle
-								{cx}
-								{cy}
-								r="10"
-								fill={fired ? '#020617' : '#334155'}
-								stroke={fired ? '#1e293b' : '#cbd5e1'}
-								stroke-width="1.5"
-							/>
-							{#if !fired && revPhase !== 'idle'}
-								<circle {cx} {cy} r="4.5" fill="#d97706" />
-							{/if}
-						{/each}
-						<circle cx="50" cy="50" r="9" fill="#64748b" stroke="#e2e8f0" stroke-width="1.5" />
-					</svg>
-
-					<div class="shells-count-col">
-						<div class="shell-stat live">🔴 {revPhase === 'idle' ? '?' : liveRemaining} LIVE</div>
-						<div class="shell-stat blank">⚪ {revPhase === 'idle' ? '?' : blankRemaining} BLANK</div>
-						{#if peekedNext !== null}
-							<div class="peek-alert {peekedNext ? 'live' : 'blank'}">
-								NEXT: {peekedNext ? '🔴 LIVE!' : '⚪ BLANK!'}
-							</div>
-						{/if}
-					</div>
-				</div>
-
-				<!-- Tactical Dojo Relics -->
-				<div class="relics-panel">
-					<span class="relics-cap">DOJO RELICS</span>
-					<div class="relics-row">
-						{#if playerRelics.length === 0}
-							<span class="no-relics">Dealt on cylinder load</span>
-						{:else}
-							{#each playerRelics as rel, idx}
-								{@const meta = RELIC_META[rel]}
-								<button
-									type="button"
-									class="relic-btn"
-									disabled={revPhase !== 'player_turn'}
-									title={meta.tip}
-									onclick={() => useRelic(idx)}
-								>
-									<span>{meta.icon}</span>
-									<small>{meta.name}</small>
-								</button>
-							{/each}
-						{/if}
-					</div>
-					{#if loadPreviewText}
-						<div class="reload-flash">{loadPreviewText}</div>
-					{/if}
-				</div>
-			</div>
-
-			<!-- Trigger Action Strip -->
-			<div class="revolver-actions">
-				{#if revPhase === 'idle' || revPhase === 'ended'}
-					<button
-						type="button"
-						class="rev-btn draw"
-						disabled={chips < wager}
-						onclick={startRevolverDuel}
-					>
-						🔫 {revPhase === 'ended' ? 'REMATCH SHOGUN' : 'DRAW STEEL vs SHOGUN'} ({wager} $UWU) [SPACE]
-					</button>
-				{:else if revPhase === 'player_turn'}
-					<button
-						type="button"
-						class="rev-btn shoot-ai"
-						onclick={() => resolveShot('player', 'ai')}
-					>
-						🎯 SHOOT SHOGUN
-					</button>
-					<button
-						type="button"
-						class="rev-btn shoot-self"
-						onclick={() => resolveShot('player', 'player')}
-					>
-						😤 SHOOT SELF (+0.5× POT!)
-					</button>
-				{:else}
-					<button type="button" class="rev-btn wait" disabled>
-						{revPhase === 'loading' ? '🔄 SPINNING CYLINDER...' : '👺 SHOGUN AIMING...'}
-					</button>
-				{/if}
-			</div>
-
-			<div class="dojo-status">{revStatus}</div>
-		</div>
+		<ShotgunPovArena
+			{chips}
+			{wager}
+			{myId}
+			{myUsername}
+			{myAvatarUrl}
+			{onlinePlayers}
+			{openPvpTables}
+			{incomingPvpEvent}
+			{spaceTrigger}
+			{onDeductWager}
+			onSettleSoloWin={(payout, stake, headline) =>
+				onSettleDojoWin('revolver', payout, stake, headline)}
+			{onSettlePvPWin}
+			onSettleLoss={onSettleDojoLoss}
+			{onBroadcastPvP}
+			onLockChange={(locked) => (shotgunLocked = locked)}
+		/>
 
 	<!-- TAB 2: SPEED GOMOKU 11x11 -->
 	{:else if activeSubTab === 'gomoku'}
@@ -886,234 +510,6 @@
 		cursor: not-allowed;
 	}
 
-	/* SAMURAI REVOLVER ARENA */
-	.revolver-arena {
-		flex: 1;
-		min-height: 0;
-		background: radial-gradient(circle at 50% 45%, #2a1215, #0e0712 85%);
-		border-top: 2px solid #404040;
-		border-left: 2px solid #404040;
-		border-right: 2px solid #ffffff;
-		border-bottom: 2px solid #ffffff;
-		padding: 8px;
-		display: flex;
-		flex-direction: column;
-		justify-content: space-between;
-		gap: 6px;
-		color: #f8fafc;
-	}
-
-	.revolver-arena.flash-blast {
-		background: radial-gradient(circle at 50% 45%, #991b1b, #450a0a 80%);
-		box-shadow: inset 0 0 42px rgba(255, 255, 255, 0.45);
-	}
-
-	.revolver-arena.flash-dry {
-		box-shadow: inset 0 0 24px rgba(56, 189, 248, 0.35);
-	}
-
-	.duel-hud {
-		display: grid;
-		grid-template-columns: 1fr auto 1fr;
-		gap: 8px;
-		align-items: center;
-	}
-
-	.fighter-box {
-		background: rgba(2, 6, 23, 0.72);
-		border: 1.5px solid #334155;
-		padding: 5px 8px;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 6px;
-	}
-
-	.fighter-box.turn {
-		border-color: #fde047;
-		box-shadow: 0 0 12px rgba(250, 204, 21, 0.45);
-	}
-
-	.f-name {
-		font-size: 11px;
-		font-weight: 900;
-		color: #f8fafc;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.hp-hearts {
-		display: flex;
-		gap: 2px;
-		font-size: 13px;
-	}
-
-	.heart.empty {
-		opacity: 0.22;
-		filter: grayscale(1);
-	}
-
-	.pot-banner {
-		background: #060b19;
-		border: 1.5px solid #ffd700;
-		padding: 4px 12px;
-		text-align: center;
-		display: flex;
-		flex-direction: column;
-		line-height: 1.1;
-	}
-
-	.pot-mult {
-		font-size: 9px;
-		font-weight: 900;
-		color: #ffb7c5;
-	}
-
-	.pot-banner strong {
-		font-family: 'Courier New', monospace;
-		font-size: 12px;
-		color: #ffd700;
-	}
-
-	.cylinder-center {
-		display: grid;
-		grid-template-columns: 1.1fr 1fr;
-		gap: 10px;
-		align-items: center;
-	}
-
-	.cylinder-visual {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 12px;
-		background: rgba(2, 6, 23, 0.55);
-		border: 1px solid rgba(255, 255, 255, 0.14);
-		padding: 7px 10px;
-	}
-
-	.cyl-svg {
-		width: 96px;
-		height: 96px;
-		transition: transform 620ms cubic-bezier(0.22, 1, 0.36, 1);
-		filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.8));
-	}
-
-	.shells-count-col {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.shell-stat {
-		font-family: 'Courier New', monospace;
-		font-size: 11.5px;
-		font-weight: 900;
-		padding: 2px 7px;
-		border: 1px solid rgba(255, 255, 255, 0.2);
-	}
-
-	.shell-stat.live {
-		background: rgba(153, 27, 27, 0.55);
-		color: #fecaca;
-	}
-
-	.shell-stat.blank {
-		background: rgba(30, 41, 59, 0.85);
-		color: #e2e8f0;
-	}
-
-	.peek-alert {
-		font-size: 10px;
-		font-weight: 900;
-		padding: 2px 6px;
-		animation: pulseAlert 0.4s infinite alternate;
-	}
-
-	.peek-alert.live {
-		background: #dc2626;
-		color: #ffffff;
-	}
-
-	.peek-alert.blank {
-		background: #0284c7;
-		color: #ffffff;
-	}
-
-	@keyframes pulseAlert {
-		from {
-			opacity: 0.7;
-		}
-		to {
-			opacity: 1;
-		}
-	}
-
-	.relics-panel {
-		background: rgba(2, 6, 23, 0.65);
-		border: 1px solid rgba(255, 255, 255, 0.14);
-		padding: 8px;
-		display: flex;
-		flex-direction: column;
-		gap: 5px;
-		min-height: 96px;
-		justify-content: center;
-	}
-
-	.relics-cap {
-		font-size: 9px;
-		font-weight: 900;
-		color: #ffb7c5;
-		letter-spacing: 0.08em;
-	}
-
-	.relics-row {
-		display: flex;
-		gap: 5px;
-		flex-wrap: wrap;
-	}
-
-	.no-relics {
-		font-size: 10.5px;
-		color: #94a3b8;
-	}
-
-	.relic-btn {
-		flex: 1;
-		min-width: 68px;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 4px;
-		background: #d4d0c8;
-		color: #000000;
-		border-top: 2px solid #ffffff;
-		border-left: 2px solid #ffffff;
-		border-right: 2px solid #404040;
-		border-bottom: 2px solid #404040;
-		padding: 5px 7px;
-		font-family: inherit;
-		font-weight: bold;
-		cursor: pointer;
-	}
-
-	.relic-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
-	}
-
-	.reload-flash {
-		font-size: 10px;
-		font-weight: 900;
-		color: #fde047;
-	}
-
-	.revolver-actions {
-		display: flex;
-		gap: 8px;
-	}
-
 	.rev-btn {
 		flex: 1;
 		padding: 8px 10px;
@@ -1132,23 +528,7 @@
 		color: #fef08a;
 	}
 
-	.rev-btn.shoot-ai {
-		background: #dc2626;
-		color: #ffffff;
-	}
-
-	.rev-btn.shoot-self {
-		background: #ca8a04;
-		color: #111827;
-	}
-
-	.rev-btn.wait {
-		background: #334155;
-		color: #cbd5e1;
-		cursor: not-allowed;
-	}
-
-	.rev-btn:disabled:not(.wait) {
+	.rev-btn:disabled {
 		opacity: 0.5;
 		cursor: not-allowed;
 	}
@@ -1364,7 +744,6 @@
 	}
 
 	@media (max-width: 700px) {
-		.cylinder-center,
 		.gomoku-layout {
 			grid-template-columns: 1fr;
 		}

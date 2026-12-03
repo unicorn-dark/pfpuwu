@@ -59,6 +59,18 @@ const DEFAULT_UNICORN_TRAIT_LAYERS = [
     '/traits/horn/classic.png'
 ];
 
+const SHOGUN_TRAIT_LAYERS = [
+    '/traits/body/black.png',
+    '/traits/eyes/sharp.png',
+    '/traits/head/asian hat.png',
+    '/traits/costume/samura.png',
+    '/traits/accessory/katana.png',
+    '/traits/horn/fire.png'
+];
+
+const avatarDataUrlCache = new Map<string, string>();
+const avatarDataUrlInflight = new Map<string, Promise<string>>();
+
 function loadRawImage(src: string): Promise<HTMLImageElement | null> {
     return new Promise((resolve) => {
         const img = new Image();
@@ -176,6 +188,97 @@ export function getTransparentDealerDataUrl(): string {
         buildTransparentCompositeCanvas(DEALER_TRAIT_LAYERS, 'dealer_unicorn', true);
     }
     return cachedDealerDataUrl || '/traits/body/classic.png';
+}
+
+async function buildCompositeDataUrl(layerUrls: string[], cacheKey: string): Promise<string> {
+    const cached = avatarDataUrlCache.get(cacheKey);
+    if (cached) return cached;
+    if (typeof document === 'undefined') return '/traits/body/classic.png';
+
+    const existingPromise = avatarDataUrlInflight.get(cacheKey);
+    if (existingPromise) return existingPromise;
+
+    const work = (async () => {
+        try {
+            const loaded = await Promise.all(layerUrls.map(loadRawImage));
+            const valid = loaded.filter((i): i is HTMLImageElement => i !== null && i.naturalWidth > 0);
+            if (valid.length > 0) {
+                const c = document.createElement('canvas');
+                c.width = 128;
+                c.height = 128;
+                const ctx = c.getContext('2d');
+                if (ctx) {
+                    ctx.clearRect(0, 0, 128, 128);
+                    ctx.imageSmoothingEnabled = false;
+                    for (const img of valid) {
+                        ctx.drawImage(img, 0, 0, 128, 128);
+                    }
+                    const dataUrl = c.toDataURL('image/png');
+                    avatarDataUrlCache.set(cacheKey, dataUrl);
+                    avatarDrawableCache.set(cacheKey, c);
+                    return dataUrl;
+                }
+            }
+        } catch {}
+        return '/traits/body/classic.png';
+    })().finally(() => {
+        avatarDataUrlInflight.delete(cacheKey);
+    });
+
+    avatarDataUrlInflight.set(cacheKey, work);
+    return work;
+}
+
+export async function getTransparentShogunDataUrl(): Promise<string> {
+    return buildCompositeDataUrl(SHOGUN_TRAIT_LAYERS, 'shogun_unicorn');
+}
+
+export async function getTransparentAvatarDataUrl(url?: string | null): Promise<string> {
+    if (url === 'shogun_unicorn') {
+        return getTransparentShogunDataUrl();
+    }
+    if (url === 'dealer_unicorn') {
+        return buildCompositeDataUrl(DEALER_TRAIT_LAYERS, 'dealer_unicorn');
+    }
+    if (url) {
+        const decodedTraits = decodeAvatarTraitsUrl(url);
+        if (decodedTraits) {
+            const layerPaths = getTraitLayerPaths(decodedTraits);
+            return buildCompositeDataUrl(
+                layerPaths.length > 0 ? layerPaths : DEFAULT_UNICORN_TRAIT_LAYERS,
+                url
+            );
+        }
+    }
+    if (!url || url === '/unicorn.png' || url.includes('twimg.com')) {
+        return buildCompositeDataUrl(DEFAULT_UNICORN_TRAIT_LAYERS, 'default_unicorn');
+    }
+
+    const cached = avatarDataUrlCache.get(url);
+    if (cached) return cached;
+    if (typeof document === 'undefined') return '/traits/body/classic.png';
+
+    const existingPromise = avatarDataUrlInflight.get(url);
+    if (existingPromise) return existingPromise;
+
+    const work = (async () => {
+        const img = await loadRawImage(url);
+        if (img && img.naturalWidth > 0) {
+            try {
+                const clean = stripBackgroundAndRingToCanvas(img);
+                const dataUrl = clean.toDataURL('image/png');
+                avatarDataUrlCache.set(url, dataUrl);
+                avatarDrawableCache.set(url, clean);
+                return dataUrl;
+            } catch {}
+        }
+        return buildCompositeDataUrl(DEFAULT_UNICORN_TRAIT_LAYERS, 'default_unicorn');
+    })().finally(() => {
+        avatarDataUrlInflight.delete(url);
+    });
+
+    avatarDataUrlInflight.set(url, work);
+    return work;
 }
 
 export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImageElement | null {
