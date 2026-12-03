@@ -391,6 +391,106 @@ export class CasinoAudioEngine {
 		this.tone(ctx, out, t, 0.18, 'sine', 160, 72, 0.22);
 		this.tone(ctx, out, t + 0.08, 0.22, 'triangle', 120, 64, 0.12);
 	}
+
+	/** 19. Samurai Revolver: Metallic Cylinder Spin Ratchet */
+	public playRevolverSpin() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const base = ctx.currentTime;
+		let offset = 0;
+		for (let i = 0; i < 8; i++) {
+			const pitch = 2100 + (i % 2) * 350 - i * 45;
+			this.noiseBurst(ctx, out, base + offset, 0.022, 'bandpass', pitch, 5.5, 0.22 - i * 0.015);
+			this.tone(ctx, out, base + offset, 0.024, 'triangle', 760 - i * 30, 420, 0.08);
+			offset += 0.032 + i * 0.008;
+		}
+	}
+
+	/** 20. Samurai Revolver: Chilling Dry-Fire Metallic Hammer Click */
+	public playRevolverDryFire() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.noiseBurst(ctx, out, t, 0.025, 'highpass', 3200, 3.0, 0.28);
+		this.tone(ctx, out, t, 0.032, 'triangle', 1850, 820, 0.16);
+		this.tone(ctx, out, t + 0.025, 0.04, 'sine', 540, 260, 0.09);
+	}
+
+	/** 21. Samurai Revolver: Heavy Gunpowder Live Shot Blast */
+	public playRevolverBlast() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		// Punchy supersonic crack
+		this.noiseBurst(ctx, out, t, 0.055, 'highpass', 1800, 0.9, 0.52);
+		// Deep gunpowder boom & sub-drop
+		this.tone(ctx, out, t, 0.45, 'sine', 140, 26, 0.55);
+		this.tone(ctx, out, t, 0.24, 'sawtooth', 105, 34, 0.28);
+		this.noiseBurst(ctx, out, t + 0.01, 0.42, 'lowpass', 1350, 0.7, 0.44);
+	}
+
+	/** 22. Samurai Dojo Relic Chime (Peek / Spin / Sake) */
+	public playRevolverRelic() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.tone(ctx, out, t, 0.22, 'sine', 880, 880, 0.15);
+		this.tone(ctx, out, t + 0.06, 0.28, 'triangle', 1318.51, 1318.51, 0.12);
+	}
+
+	/** 23. Speed Gomoku: Crisp Wooden Goban Stone Clack */
+	public playGomokuStone() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		const jitter = 1 + (Math.random() - 0.5) * 0.08;
+		this.noiseBurst(ctx, out, t, 0.024, 'bandpass', 2400 * jitter, 4.0, 0.26);
+		this.tone(ctx, out, t, 0.055, 'sine', 380 * jitter, 145 * jitter, 0.22);
+		this.tone(ctx, out, t, 0.025, 'triangle', 1480 * jitter, 920 * jitter, 0.12);
+	}
+
+	/** 24. Koi Derby Start Gong & Water Splash */
+	public playDerbyGong() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.tone(ctx, out, t, 0.75, 'triangle', 220, 214, 0.24);
+		this.tone(ctx, out, t, 0.65, 'sine', 440, 434, 0.14);
+		this.tone(ctx, out, t, 0.5, 'sine', 659.25, 650, 0.08);
+	}
+
+	public playKoiSplash() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.noiseBurst(ctx, out, t, 0.14, 'bandpass', 1100, 1.5, 0.18);
+		this.tone(ctx, out, t + 0.02, 0.09, 'sine', 420, 680, 0.08);
+	}
+
+	/** 25. Sky Wish Lantern Koto / Chime Arpeggio */
+	public playLanternRelease(tier: 'paper' | 'gold' | 'aurora' = 'paper') {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		const scale =
+			tier === 'aurora'
+				? [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98]
+				: tier === 'gold'
+					? [523.25, 659.25, 783.99, 1046.5]
+					: [523.25, 659.25, 783.99];
+		scale.forEach((f, idx) => {
+			this.tone(ctx, out, t + idx * 0.085, 0.34, 'sine', f, f * 1.004, 0.14);
+			this.tone(ctx, out, t + idx * 0.085, 0.24, 'triangle', f * 2, f * 2, 0.04);
+		});
+	}
 }
 
 export const casinoAudio = new CasinoAudioEngine();

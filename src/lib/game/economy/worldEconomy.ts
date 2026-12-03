@@ -505,6 +505,7 @@ export async function executeUwuTransfer(
 // ============================================================================
 
 export type LanternColor = 'gold' | 'sakura' | 'cyan' | 'emerald' | 'violet';
+export type LanternTier = 'paper' | 'gold' | 'aurora';
 
 export interface WishLanternRecord {
     id: string;
@@ -512,6 +513,8 @@ export interface WishLanternRecord {
     username: string;
     wish: string;
     color: LanternColor;
+    tier?: LanternTier;
+    tips_total?: number;
     created_at: string;
     expires_at: string; // created_at + 24 hours
     likes: string[]; // @usernames who sent glow
@@ -520,6 +523,8 @@ export interface WishLanternRecord {
 export const WISH_LANTERN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const LOCAL_LANTERNS_KEY = 'pfpuwu_world_wish_lanterns_v1';
 const SUPABASE_LANTERNS_ROW_ID = 'wish_lanterns_v1';
+
+const TIER_RANK: Record<LanternTier, number> = { aurora: 3, gold: 2, paper: 1 };
 
 export function filterActiveLanterns(list: WishLanternRecord[]): WishLanternRecord[] {
     const now = Date.now();
@@ -532,6 +537,9 @@ export function filterActiveLanterns(list: WishLanternRecord[]): WishLanternReco
         const likes = Array.from(
             new Set([...(prev?.likes || []), ...(Array.isArray(item.likes) ? item.likes : [])])
         );
+        const rawTier = item.tier || prev?.tier || 'paper';
+        const tier: LanternTier = ['paper', 'gold', 'aurora'].includes(rawTier) ? rawTier : 'paper';
+        const tips_total = Math.max(Number(prev?.tips_total || 0), Number(item.tips_total || 0));
         byId.set(item.id, {
             id: String(item.id),
             user_id: String(item.user_id || item.username),
@@ -540,13 +548,19 @@ export function filterActiveLanterns(list: WishLanternRecord[]): WishLanternReco
             color: (['gold', 'sakura', 'cyan', 'emerald', 'violet'].includes(item.color)
                 ? item.color
                 : 'gold') as LanternColor,
+            tier,
+            tips_total,
             created_at: item.created_at,
             expires_at: item.expires_at,
             likes
         });
     }
     return Array.from(byId.values())
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+        .sort((a, b) => {
+            const trDiff = (TIER_RANK[b.tier || 'paper'] || 1) - (TIER_RANK[a.tier || 'paper'] || 1);
+            if (trDiff !== 0) return trDiff;
+            return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        })
         .slice(0, 50);
 }
 
@@ -830,4 +844,489 @@ export async function submitArcadeHighScore(
         isNewGlobalRecord,
         rank: rankIdx !== -1 ? rankIdx + 1 : null
     };
+}
+
+// ============================================================================
+// SAKURA PARK OVERHAUL PERSISTENCE (Tips, 24h Bonfire Debates, Dojo Ranks, Koi Derby)
+// Reuses `uwu_graffiti_wall` JSONB rows for zero-migration persistence
+// ============================================================================
+
+export async function recordWishLanternTip(
+    lanternId: string,
+    amount: number,
+    tipperUsername: string
+): Promise<WishLanternRecord[]> {
+    const cleanTipper = tipperUsername.replace(/^@/, '').toLowerCase() || 'anon';
+    const current = await loadActiveWishLanterns();
+    const updated = current.map((l) =>
+        l.id === lanternId ? { ...l, tips_total: (l.tips_total || 0) + Math.max(0, Math.round(amount)) } : l
+    );
+
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.setItem(LOCAL_LANTERNS_KEY, JSON.stringify(updated));
+        } catch {}
+    }
+
+    try {
+        await supabase.from('uwu_graffiti_wall').upsert(
+            {
+                id: SUPABASE_LANTERNS_ROW_ID,
+                pixels: { lanterns: updated },
+                updated_by: cleanTipper,
+                updated_at: new Date().toISOString()
+            },
+            { onConflict: 'id' }
+        );
+    } catch {}
+
+    return updated;
+}
+
+// --- 1. BONFIRE 24H HOT-TAKE DEBATES ---
+export interface DebateReply {
+    id: string;
+    username: string;
+    side: 'A' | 'B';
+    text: string;
+    created_at: string;
+    based: string[];
+    ratio: string[];
+}
+
+export interface BonfireDebateRecord {
+    id: string;
+    author: string;
+    prompt: string;
+    sideA: string;
+    sideB: string;
+    votesA: string[];
+    votesB: string[];
+    stakeA: number;
+    stakeB: number;
+    replies: DebateReply[];
+    created_at: string;
+    expires_at: string;
+}
+
+const LOCAL_DEBATES_KEY = 'pfpuwu_sakura_debates_v1';
+const SUPABASE_DEBATES_ROW_ID = 'sakura_debates_v1';
+
+function buildStarterDebates(): BonfireDebateRecord[] {
+    const now = Date.now();
+    const exp = new Date(now + WISH_LANTERN_TTL_MS).toISOString();
+    const ts = new Date(now).toISOString();
+    return [
+        {
+            id: 'starter_btc_150k',
+            author: 'shogun',
+            prompt: 'BTC hits $150K before ETH makes a new ATH?',
+            sideA: 'BTC FIRST',
+            sideB: 'ETH FLIPS',
+            votesA: ['shogun'],
+            votesB: [],
+            stakeA: 500,
+            stakeB: 250,
+            replies: [
+                {
+                    id: 'rep_1',
+                    username: 'shogun',
+                    side: 'A',
+                    text: 'Institutional flows only know one ticker.',
+                    created_at: ts,
+                    based: ['shogun'],
+                    ratio: []
+                }
+            ],
+            created_at: ts,
+            expires_at: exp
+        },
+        {
+            id: 'starter_leverage_grass',
+            author: 'ronin',
+            prompt: 'Win at the Casino → retire to the park, or 2x on Samurai Revolver?',
+            sideA: 'SPIN IT BACK',
+            sideB: 'LOCK GAINS',
+            votesA: ['ronin'],
+            votesB: [],
+            stakeA: 300,
+            stakeB: 100,
+            replies: [],
+            created_at: new Date(now - 60000).toISOString(),
+            expires_at: exp
+        }
+    ];
+}
+
+export function filterActiveDebates(list: BonfireDebateRecord[]): BonfireDebateRecord[] {
+    const now = Date.now();
+    const byId = new Map<string, BonfireDebateRecord>();
+    for (const item of list || []) {
+        if (!item || !item.id || !item.prompt || !item.sideA || !item.sideB) continue;
+        const exp = new Date(item.expires_at).getTime();
+        if (isNaN(exp) || exp <= now) continue;
+        const prev = byId.get(item.id);
+        const votesA = Array.from(new Set([...(prev?.votesA || []), ...(item.votesA || [])]));
+        const votesB = Array.from(new Set([...(prev?.votesB || []), ...(item.votesB || [])]));
+
+        const replyMap = new Map<string, DebateReply>();
+        for (const r of [...(prev?.replies || []), ...(item.replies || [])]) {
+            if (!r || !r.id || !r.text) continue;
+            replyMap.set(r.id, {
+                id: String(r.id),
+                username: String(r.username || 'anon').replace(/^@/, '').toLowerCase(),
+                side: r.side === 'B' ? 'B' : 'A',
+                text: String(r.text).slice(0, 140),
+                created_at: r.created_at || new Date().toISOString(),
+                based: Array.isArray(r.based) ? Array.from(new Set(r.based)) : [],
+                ratio: Array.isArray(r.ratio) ? Array.from(new Set(r.ratio)) : []
+            });
+        }
+
+        byId.set(item.id, {
+            id: String(item.id),
+            author: String(item.author || 'anon').replace(/^@/, '').toLowerCase(),
+            prompt: String(item.prompt).slice(0, 120),
+            sideA: String(item.sideA).slice(0, 24),
+            sideB: String(item.sideB).slice(0, 24),
+            votesA,
+            votesB,
+            stakeA: Math.max(Number(prev?.stakeA || 0), Number(item.stakeA || 0)),
+            stakeB: Math.max(Number(prev?.stakeB || 0), Number(item.stakeB || 0)),
+            replies: Array.from(replyMap.values())
+                .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+                .slice(0, 25),
+            created_at: item.created_at,
+            expires_at: item.expires_at
+        });
+    }
+    return Array.from(byId.values())
+        .sort((a, b) => b.stakeA + b.stakeB - (a.stakeA + a.stakeB))
+        .slice(0, 20);
+}
+
+async function persistDebates(debates: BonfireDebateRecord[], actor: string): Promise<BonfireDebateRecord[]> {
+    const clean = filterActiveDebates(debates);
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.setItem(LOCAL_DEBATES_KEY, JSON.stringify(clean));
+        } catch {}
+    }
+    try {
+        await supabase.from('uwu_graffiti_wall').upsert(
+            {
+                id: SUPABASE_DEBATES_ROW_ID,
+                pixels: { debates: clean },
+                updated_by: actor.replace(/^@/, '').toLowerCase() || 'shogun',
+                updated_at: new Date().toISOString()
+            },
+            { onConflict: 'id' }
+        );
+    } catch {}
+    return clean;
+}
+
+export async function loadActiveBonfireDebates(): Promise<BonfireDebateRecord[]> {
+    let localList: BonfireDebateRecord[] = [];
+    if (typeof window !== 'undefined') {
+        try {
+            const raw = localStorage.getItem(LOCAL_DEBATES_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) localList = filterActiveDebates(parsed);
+            }
+        } catch {}
+    }
+
+    try {
+        const { data, error } = await supabase
+            .from('uwu_graffiti_wall')
+            .select('id, pixels')
+            .eq('id', SUPABASE_DEBATES_ROW_ID)
+            .maybeSingle();
+
+        if (!error && data?.pixels) {
+            const p = data.pixels as any;
+            const remoteArr = Array.isArray(p?.debates) ? p.debates : [];
+            const merged = filterActiveDebates([...remoteArr, ...localList]);
+            if (merged.length > 0) {
+                if (typeof window !== 'undefined') {
+                    try {
+                        localStorage.setItem(LOCAL_DEBATES_KEY, JSON.stringify(merged));
+                    } catch {}
+                }
+                return merged;
+            }
+        }
+    } catch {}
+
+    if (localList.length > 0) return localList;
+    const starters = buildStarterDebates();
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.setItem(LOCAL_DEBATES_KEY, JSON.stringify(starters));
+        } catch {}
+    }
+    return starters;
+}
+
+export async function saveNewBonfireDebate(debate: BonfireDebateRecord): Promise<BonfireDebateRecord[]> {
+    const current = await loadActiveBonfireDebates();
+    return persistDebates([debate, ...current], debate.author);
+}
+
+export async function voteOrStakeBonfireDebate(
+    debateId: string,
+    username: string,
+    side: 'A' | 'B',
+    stakeAmount = 0
+): Promise<BonfireDebateRecord[]> {
+    const cleanUser = username.replace(/^@/, '').toLowerCase();
+    const current = await loadActiveBonfireDebates();
+    if (!cleanUser) return current;
+
+    const updated = current.map((d) => {
+        if (d.id !== debateId) return d;
+        const votesA = side === 'A' ? Array.from(new Set([...d.votesA, cleanUser])) : d.votesA.filter((u) => u !== cleanUser);
+        const votesB = side === 'B' ? Array.from(new Set([...d.votesB, cleanUser])) : d.votesB.filter((u) => u !== cleanUser);
+        const extra = Math.max(0, Math.round(stakeAmount));
+        return {
+            ...d,
+            votesA,
+            votesB,
+            stakeA: side === 'A' ? d.stakeA + extra : d.stakeA,
+            stakeB: side === 'B' ? d.stakeB + extra : d.stakeB
+        };
+    });
+    return persistDebates(updated, cleanUser);
+}
+
+export async function addBonfireDebateReply(
+    debateId: string,
+    reply: DebateReply
+): Promise<BonfireDebateRecord[]> {
+    const current = await loadActiveBonfireDebates();
+    const updated = current.map((d) =>
+        d.id === debateId ? { ...d, replies: [reply, ...d.replies].slice(0, 25) } : d
+    );
+    return persistDebates(updated, reply.username);
+}
+
+export async function toggleDebateReplyReaction(
+    debateId: string,
+    replyId: string,
+    username: string,
+    kind: 'based' | 'ratio'
+): Promise<BonfireDebateRecord[]> {
+    const cleanUser = username.replace(/^@/, '').toLowerCase();
+    const current = await loadActiveBonfireDebates();
+    if (!cleanUser) return current;
+
+    const updated = current.map((d) => {
+        if (d.id !== debateId) return d;
+        return {
+            ...d,
+            replies: d.replies.map((r) => {
+                if (r.id !== replyId) return r;
+                const list = r[kind];
+                const nextList = list.includes(cleanUser)
+                    ? list.filter((u) => u !== cleanUser)
+                    : [...list, cleanUser];
+                return { ...r, [kind]: nextList };
+            })
+        };
+    });
+    return persistDebates(updated, cleanUser);
+}
+
+// --- 2. SAKURA DOJO WIN-STREAK LEADERBOARD ---
+export interface DojoLeaderboardEntry {
+    username: string;
+    wins: number;
+    best_streak: number;
+    total_won_uwu: number;
+    favorite_game: 'revolver' | 'gomoku';
+    updated_at: string;
+}
+
+const LOCAL_DOJO_LB_KEY = 'pfpuwu_sakura_dojo_board_v1';
+const SUPABASE_DOJO_LB_ROW_ID = 'sakura_dojo_board_v1';
+
+function normalizeDojoBoard(list: DojoLeaderboardEntry[]): DojoLeaderboardEntry[] {
+    const byUser = new Map<string, DojoLeaderboardEntry>();
+    for (const item of list || []) {
+        if (!item || !item.username) continue;
+        const cleanUser = String(item.username).replace(/^@/, '').toLowerCase();
+        if (!cleanUser || /^anon\d*$/i.test(cleanUser)) continue;
+        const prev = byUser.get(cleanUser);
+        const wins = Math.max(prev?.wins || 0, Number(item.wins || 0));
+        const best_streak = Math.max(prev?.best_streak || 0, Number(item.best_streak || 0));
+        const total_won_uwu = Math.max(prev?.total_won_uwu || 0, Number(item.total_won_uwu || 0));
+        byUser.set(cleanUser, {
+            username: cleanUser,
+            wins,
+            best_streak,
+            total_won_uwu,
+            favorite_game: item.favorite_game === 'gomoku' ? 'gomoku' : 'revolver',
+            updated_at: item.updated_at || new Date().toISOString()
+        });
+    }
+    return Array.from(byUser.values())
+        .sort((a, b) => b.wins - a.wins || b.best_streak - a.best_streak || b.total_won_uwu - a.total_won_uwu)
+        .slice(0, 15);
+}
+
+export async function loadDojoLeaderboard(): Promise<DojoLeaderboardEntry[]> {
+    let localBoard: DojoLeaderboardEntry[] = [];
+    if (typeof window !== 'undefined') {
+        try {
+            const raw = localStorage.getItem(LOCAL_DOJO_LB_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) localBoard = normalizeDojoBoard(parsed);
+            }
+        } catch {}
+    }
+    try {
+        const { data, error } = await supabase
+            .from('uwu_graffiti_wall')
+            .select('id, pixels')
+            .eq('id', SUPABASE_DOJO_LB_ROW_ID)
+            .maybeSingle();
+        if (!error && data?.pixels) {
+            const p = data.pixels as any;
+            const merged = normalizeDojoBoard([...(Array.isArray(p?.entries) ? p.entries : []), ...localBoard]);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_DOJO_LB_KEY, JSON.stringify(merged));
+                } catch {}
+            }
+            return merged;
+        }
+    } catch {}
+    return localBoard;
+}
+
+export async function recordDojoVictory(
+    username: string,
+    game: 'revolver' | 'gomoku',
+    currentStreak: number,
+    netWon: number
+): Promise<DojoLeaderboardEntry[]> {
+    const cleanUser = username.replace(/^@/, '').toLowerCase();
+    const current = await loadDojoLeaderboard();
+    if (!cleanUser) return current;
+
+    const existing = current.find((e) => e.username === cleanUser);
+    const updatedEntry: DojoLeaderboardEntry = {
+        username: cleanUser,
+        wins: (existing?.wins || 0) + 1,
+        best_streak: Math.max(existing?.best_streak || 0, currentStreak),
+        total_won_uwu: (existing?.total_won_uwu || 0) + Math.max(0, Math.round(netWon)),
+        favorite_game: game,
+        updated_at: new Date().toISOString()
+    };
+
+    const nextBoard = normalizeDojoBoard([...current.filter((e) => e.username !== cleanUser), updatedEntry]);
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.setItem(LOCAL_DOJO_LB_KEY, JSON.stringify(nextBoard));
+        } catch {}
+    }
+    try {
+        await supabase.from('uwu_graffiti_wall').upsert(
+            {
+                id: SUPABASE_DOJO_LB_ROW_ID,
+                pixels: { entries: nextBoard },
+                updated_by: cleanUser,
+                updated_at: new Date().toISOString()
+            },
+            { onConflict: 'id' }
+        );
+    } catch {}
+    return nextBoard;
+}
+
+// --- 3. MIDNIGHT KOI DERBY RECORDS ---
+export interface KoiDerbyRecord {
+    id: string;
+    username: string;
+    koi_name: string;
+    multiplier: number;
+    payout: number;
+    created_at: string;
+}
+
+const LOCAL_DERBY_REC_KEY = 'pfpuwu_sakura_derby_records_v1';
+const SUPABASE_DERBY_REC_ROW_ID = 'sakura_derby_records_v1';
+
+function normalizeDerbyRecords(list: KoiDerbyRecord[]): KoiDerbyRecord[] {
+    const byId = new Map<string, KoiDerbyRecord>();
+    for (const item of list || []) {
+        if (!item || !item.id || !item.username) continue;
+        byId.set(item.id, {
+            id: String(item.id),
+            username: String(item.username).replace(/^@/, '').toLowerCase(),
+            koi_name: String(item.koi_name || 'Koi'),
+            multiplier: Number(item.multiplier || 1),
+            payout: Math.round(Number(item.payout || 0)),
+            created_at: item.created_at || new Date().toISOString()
+        });
+    }
+    return Array.from(byId.values())
+        .sort((a, b) => b.payout - a.payout || b.multiplier - a.multiplier)
+        .slice(0, 10);
+}
+
+export async function loadKoiDerbyRecords(): Promise<KoiDerbyRecord[]> {
+    let localRecs: KoiDerbyRecord[] = [];
+    if (typeof window !== 'undefined') {
+        try {
+            const raw = localStorage.getItem(LOCAL_DERBY_REC_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) localRecs = normalizeDerbyRecords(parsed);
+            }
+        } catch {}
+    }
+    try {
+        const { data, error } = await supabase
+            .from('uwu_graffiti_wall')
+            .select('id, pixels')
+            .eq('id', SUPABASE_DERBY_REC_ROW_ID)
+            .maybeSingle();
+        if (!error && data?.pixels) {
+            const p = data.pixels as any;
+            const merged = normalizeDerbyRecords([...(Array.isArray(p?.records) ? p.records : []), ...localRecs]);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_DERBY_REC_KEY, JSON.stringify(merged));
+                } catch {}
+            }
+            return merged;
+        }
+    } catch {}
+    return localRecs;
+}
+
+export async function saveKoiDerbyRecord(rec: KoiDerbyRecord): Promise<KoiDerbyRecord[]> {
+    const current = await loadKoiDerbyRecords();
+    const next = normalizeDerbyRecords([rec, ...current]);
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.setItem(LOCAL_DERBY_REC_KEY, JSON.stringify(next));
+        } catch {}
+    }
+    try {
+        await supabase.from('uwu_graffiti_wall').upsert(
+            {
+                id: SUPABASE_DERBY_REC_ROW_ID,
+                pixels: { records: next },
+                updated_by: rec.username.replace(/^@/, '').toLowerCase() || 'koi',
+                updated_at: new Date().toISOString()
+            },
+            { onConflict: 'id' }
+        );
+    } catch {}
+    return next;
 }

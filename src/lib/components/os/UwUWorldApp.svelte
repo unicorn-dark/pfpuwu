@@ -115,6 +115,16 @@
         loadActiveWishLanterns,
         saveNewWishLantern,
         toggleWishLanternGlow,
+        recordWishLanternTip,
+        loadActiveBonfireDebates,
+        saveNewBonfireDebate,
+        voteOrStakeBonfireDebate,
+        addBonfireDebateReply,
+        toggleDebateReplyReaction,
+        loadDojoLeaderboard,
+        recordDojoVictory,
+        loadKoiDerbyRecords,
+        saveKoiDerbyRecord,
         formatLanternTimeRemaining,
         WISH_LANTERN_TTL_MS,
         loadArcadeLeaderboards,
@@ -123,9 +133,15 @@
         type PlayerEconomyStats,
         type WishLanternRecord,
         type LanternColor,
+        type LanternTier,
+        type BonfireDebateRecord,
+        type DebateReply,
+        type DojoLeaderboardEntry,
+        type KoiDerbyRecord,
         type ArcadeScoreGameId,
         type ArcadeLeaderboardMap
     } from "$lib/game/economy/worldEconomy";
+    import type { ParkStationId } from "./park/parkTypes";
 
     let { isMinimized = false }: { isMinimized?: boolean } = $props();
 
@@ -179,6 +195,35 @@
             CrapsDuelStageComp = crapsMod.default;
         } finally {
             isLoadingCasinoSuite = false;
+        }
+    }
+
+    // Lazy-loaded Sakura Park Stage Suite Modal & 4 Adult-Arcade Stations
+    let ParkStageModalComp = $state<any>(null);
+    let WishShrineStageComp = $state<any>(null);
+    let BonfireDebatesStageComp = $state<any>(null);
+    let SakuraDojoStageComp = $state<any>(null);
+    let KoiDerbyStageComp = $state<any>(null);
+    let isLoadingParkSuite = $state(false);
+
+    async function ensureParkSuiteLoaded() {
+        if (ParkStageModalComp || isLoadingParkSuite) return;
+        isLoadingParkSuite = true;
+        try {
+            const [modalMod, wishesMod, debatesMod, dojoMod, derbyMod] = await Promise.all([
+                import("./park/ParkStageModal.svelte"),
+                import("./park/WishShrineStage.svelte"),
+                import("./park/BonfireDebatesStage.svelte"),
+                import("./park/SakuraDojoStage.svelte"),
+                import("./park/KoiDerbyStage.svelte")
+            ]);
+            ParkStageModalComp = modalMod.default;
+            WishShrineStageComp = wishesMod.default;
+            BonfireDebatesStageComp = debatesMod.default;
+            SakuraDojoStageComp = dojoMod.default;
+            KoiDerbyStageComp = derbyMod.default;
+        } finally {
+            isLoadingParkSuite = false;
         }
     }
 
@@ -451,6 +496,55 @@
             return;
         }
         openCasinoTable = null;
+    }
+
+    // --- SAKURA PARK STAGE MODAL STATE ---
+    const PAPER_WISH_COOLDOWN_MS = 20 * 60 * 1000;
+    let openParkStation = $state<ParkStationId | null>(null);
+    let parkSpaceTrigger = $state(0);
+    let parkRoundLocked = $state(false);
+    let sakuraDebates = $state<BonfireDebateRecord[]>([]);
+    let dojoLeaderboard = $state<DojoLeaderboardEntry[]>([]);
+    let derbyRecords = $state<KoiDerbyRecord[]>([]);
+    let dojoWinStreak = $state(0);
+    let lastPaperWishAtMs = $state(0);
+    let parkClockNowMs = $state(Date.now());
+
+    const paperCooldownRemainingSec = $derived.by(() => {
+        const remMs = lastPaperWishAtMs + PAPER_WISH_COOLDOWN_MS - parkClockNowMs;
+        return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+    });
+
+    $effect(() => {
+        if (openParkStation !== "wishes") return;
+        parkClockNowMs = Date.now();
+        const id = window.setInterval(() => {
+            parkClockNowMs = Date.now();
+        }, 1000);
+        return () => window.clearInterval(id);
+    });
+
+    function openParkSeat(station: ParkStationId) {
+        ensureParkSuiteLoaded();
+        openParkStation = station;
+        activeWaypoints = [];
+        for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+        casinoAudio.playChipClack(1);
+        if (station === "wishes") {
+            parkClockNowMs = Date.now();
+            loadActiveWishLanterns().then((l) => (wishLanterns = l));
+        } else if (station === "debates") {
+            loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
+        } else if (station === "dojo") {
+            loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
+        } else if (station === "derby") {
+            loadKoiDerbyRecords().then((r) => (derbyRecords = r));
+        }
+    }
+
+    function closeParkSeat() {
+        openParkStation = null;
+        parkRoundLocked = false;
     }
 
     // --- CYBER MINES 5x5 STATE ---
@@ -964,6 +1058,15 @@
         loadActiveWishLanterns().then((lanterns) => {
             wishLanterns = lanterns;
         });
+        loadActiveBonfireDebates().then((debates) => {
+            sakuraDebates = debates;
+        });
+        loadDojoLeaderboard().then((board) => {
+            dojoLeaderboard = board;
+        });
+        loadKoiDerbyRecords().then((recs) => {
+            derbyRecords = recs;
+        });
         loadMuseumState(username).then((mState) => {
             museumState = mState;
         });
@@ -999,6 +1102,10 @@
             const savedJar = localStorage.getItem(`pfpuwu_firefly_jar_${myUsername.toLowerCase()}`);
             if (savedJar !== null) {
                 fireflyJarCount = Math.max(0, parseInt(savedJar, 10) || 0);
+            }
+            const savedWishTs = localStorage.getItem(`pfpuwu_last_paper_wish_${myUsername.toLowerCase()}`);
+            if (savedWishTs !== null) {
+                lastPaperWishAtMs = Math.max(0, parseInt(savedWishTs, 10) || 0);
             }
         } catch {}
 
@@ -1115,7 +1222,12 @@
                         wishLanterns = [payload.lantern, ...wishLanterns].slice(0, 50);
                     }
                 }
-                showToast(`🏮 @${payload.user} released a 24h Sky Wish Lantern at the Shrine!`, 4500);
+                const tier = payload.lantern?.tier || "paper";
+                if (tier === "aurora") {
+                    showToast(`🌌 AURORA WISH by @${payload.user}: "${payload.wish}" ✨`, 6500);
+                } else {
+                    showToast(`🏮 @${payload.user} released a 24h Sky Wish Lantern at the Shrine!`, 4500);
+                }
             } else if (payload.kind === "lantern_glow") {
                 if (payload.lanternId && payload.user) {
                     const u = String(payload.user).replace(/^@/, "").toLowerCase();
@@ -1128,6 +1240,29 @@
                         };
                     });
                 }
+            } else if (payload.kind === "lantern_tip") {
+                if (payload.lanternId && payload.amount) {
+                    wishLanterns = wishLanterns.map((l) =>
+                        l.id === payload.lanternId
+                            ? { ...l, tips_total: (l.tips_total || 0) + Number(payload.amount || 0) }
+                            : l
+                    );
+                }
+            } else if (payload.kind === "debate_update") {
+                if (Array.isArray(payload.debates)) {
+                    sakuraDebates = payload.debates;
+                } else {
+                    loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
+                }
+                if (payload.notice) showToast(payload.notice, 4200);
+            } else if (payload.kind === "dojo_win") {
+                loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
+                if (payload.headline) {
+                    showToast(`⚔️ SAKURA DOJO: @${payload.user} — ${payload.headline}!`, 4500);
+                }
+            } else if (payload.kind === "koi_derby_win") {
+                loadKoiDerbyRecords().then((r) => (derbyRecords = r));
+                showToast(`🏁 KOI DERBY: @${payload.user} cashed ${Number(payload.payout || 0).toLocaleString()} $UWU on ${payload.koiName}!`, 4500);
             } else if (payload.kind === "arcade_highscore") {
                 if (payload.gameId && payload.entry) {
                     const gId = payload.gameId as ArcadeScoreGameId;
@@ -1545,6 +1680,19 @@
             return;
         }
 
+        // If Sakura Park Stage Modal is open, route ESC to Leave Station and SPACE to primary station action
+        if (openParkStation !== null) {
+            for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+            if (e.code === "Escape") {
+                e.preventDefault();
+                closeParkSeat();
+            } else if (e.code === "Space" && !e.repeat) {
+                e.preventDefault();
+                parkSpaceTrigger++;
+            }
+            return;
+        }
+
         voiceManager?.unlockAudio();
 
         if (e.code === "Space" && !e.repeat) {
@@ -1634,15 +1782,16 @@
         pendingInteractionTarget = null;
         activeStation = "none";
         openCasinoTable = null;
+        openParkStation = null;
 
         const cam = gridToScreen(myX, myY, 0, 0, 0, canvasWidth, canvasHeight);
         cameraX = cam.x - canvasWidth / 2;
         cameraY = cam.y - canvasHeight / 2;
 
         if (targetZone === "forest") {
-            currentTrackId = 11; // Whispering Woods Lullaby (Ambient)
+            currentTrackId = 11; // Sakura Park Night Courtyard (Ambient)
             if (isMusicPlaying) synth.playTrack(11);
-            showToast(notice || "🌲 Entered the Whispering Woods — Calm Acoustic Social Sanctuary!", 4500);
+            showToast(notice || "🌸 Entered Sakura Park — Sky Shrine, Hot Takes, Duel Dojo & Koi Derby!", 4500);
         } else if (targetZone === "museum") {
             currentTrackId = 9; // Nocturne in Cyber Minor (Classical Gallery Vibe)
             if (isMusicPlaying) synth.playTrack(9);
@@ -1752,16 +1901,20 @@
             openMuseumSpotInspector(activeMuseumSpot || 1, "studio");
             return;
         } else {
+            if (activeStation === "campfire") {
+                openParkSeat("debates");
+                return;
+            }
+            if (activeStation === "picnic") {
+                openParkSeat("dojo");
+                return;
+            }
             if (activeStation === "fishing") {
-                castFishingLine();
+                openParkSeat("derby");
                 return;
             }
             if (activeStation === "fireflies") {
-                if (fireflyJarCount > 0) {
-                    openLanternSanctuary();
-                } else {
-                    openFireflyCatcher(1);
-                }
+                openParkSeat("wishes");
                 return;
             }
         }
@@ -3289,29 +3442,50 @@
     }
 
     function openLanternSanctuary() {
-        showLanternModal = true;
-        loadActiveWishLanterns().then((lanterns) => {
-            wishLanterns = lanterns;
-        });
+        openParkSeat("wishes");
     }
 
-    async function releaseFireflyWish() {
+    async function handleReleaseParkWish(wishText: string, color: LanternColor, tier: LanternTier) {
         if (isReleasingLantern) return;
-        if (fireflyJarCount <= 0) {
-            showToast("🦋 You need 1 ✨ Captured Firefly in your Jar to light a Wish Lantern! Catch one in the Woods first.", 4500);
-            return;
-        }
-        const wish = fireflyWishInput.trim();
+        const wish = wishText.trim();
         if (!wish) {
             showToast("🏮 Write a message for your 24-hour Sky Wish Lantern first!", 3500);
             return;
         }
 
+        const tierCost = tier === "aurora" ? 1000 : tier === "gold" ? 250 : 0;
+        let usedFireflySkip = false;
+        if (tier === "paper") {
+            if (paperCooldownRemainingSec > 0) {
+                if (fireflyJarCount > 0) {
+                    persistFireflyJarCount(fireflyJarCount - 1);
+                    usedFireflySkip = true;
+                } else {
+                    showToast("⏳ Paper Wish on cooldown — catch a Firefly or light a Gold/Aurora Wish!", 4000);
+                    return;
+                }
+            }
+        } else if (chips < tierCost) {
+            showToast(`💸 Need ${tierCost.toLocaleString()} $UWU chips for a ${tier.toUpperCase()} Wish!`, 3500);
+            return;
+        }
+
         isReleasingLantern = true;
-        fireflyWishInput = "";
-        persistFireflyJarCount(fireflyJarCount - 1);
-        synth.playNatureChimeSfx();
-        triggerConfettiCelebration();
+        if (tierCost > 0) {
+            recordGameOutcome(-tierCost, "neutral", 0);
+        } else if (!usedFireflySkip) {
+            const nowTs = Date.now();
+            lastPaperWishAtMs = nowTs;
+            parkClockNowMs = nowTs;
+            if (typeof window !== "undefined" && myUsername) {
+                try {
+                    localStorage.setItem(`pfpuwu_last_paper_wish_${myUsername.toLowerCase()}`, String(nowTs));
+                } catch {}
+            }
+        }
+
+        casinoAudio.playLanternRelease(tier);
+        if (tier !== "paper") triggerConfettiCelebration();
 
         const nowMs = Date.now();
         const newLantern: WishLanternRecord = {
@@ -3319,7 +3493,9 @@
             user_id: myId || myUsername,
             username: myUsername.replace(/^@/, "").toLowerCase(),
             wish: wish.slice(0, 120),
-            color: selectedLanternColor,
+            color,
+            tier,
+            tips_total: 0,
             created_at: new Date(nowMs).toISOString(),
             expires_at: new Date(nowMs + WISH_LANTERN_TTL_MS).toISOString(),
             likes: []
@@ -3335,18 +3511,216 @@
             wish,
             lantern: newLantern
         });
-        showToast("🏮 Your Sky Wish Lantern has been released and will glow for 24 hours!", 5000);
+        showToast(
+            tier === "aurora"
+                ? "🌌 AURORA WISH broadcast across Sakura Park & the Casino!"
+                : tier === "gold"
+                  ? "🪙 Gold Imperial Wish pinned to the 24h Sky Shrine!"
+                  : usedFireflySkip
+                    ? "🦋 Used 1 Firefly to bypass cooldown — Paper Wish released!"
+                    : "🏮 Sky Wish Lantern released into the Sakura night!",
+            5000
+        );
     }
 
     async function handleGlowLantern(lanternId: string) {
         if (!myUsername) return;
-        synth.playNatureChimeSfx();
+        casinoAudio.playChipClack(1);
         wishLanterns = await toggleWishLanternGlow(lanternId, myUsername);
         networkManager?.broadcastForestEvent({
             kind: "lantern_glow",
             lanternId,
             user: myUsername
         });
+    }
+
+    async function handleTipLanternAuthor(lantern: WishLanternRecord, amount: number) {
+        const cleanMe = myUsername.replace(/^@/, "").toLowerCase();
+        if (!cleanMe || lantern.username === cleanMe) {
+            showToast("🏮 You cannot tip your own wish lantern!", 3000);
+            return;
+        }
+        if (chips < amount) {
+            showToast(`💸 Need ${amount.toLocaleString()} $UWU to tip @${lantern.username}!`, 3000);
+            return;
+        }
+
+        const snap = buildMyEconomySnapshot();
+        const res = await executeUwuTransfer(snap, lantern.username, amount, `🏮 Tip on wish`);
+        if (!res.ok) {
+            showToast(res.error || "Failed to send tip.", 3200);
+            return;
+        }
+
+        chips = res.newBalance;
+        const updatedSnap = buildMyEconomySnapshot();
+        syncPlayerStatsToSupabase(updatedSnap);
+        networkManager?.broadcastStats(updatedSnap);
+        if (res.record) networkManager?.broadcastUwuTransfer(res.record);
+
+        casinoAudio.playCashoutChime();
+        wishLanterns = await recordWishLanternTip(lantern.id, amount, myUsername);
+        networkManager?.broadcastForestEvent({
+            kind: "lantern_tip",
+            lanternId: lantern.id,
+            amount,
+            user: myUsername
+        });
+        showToast(`🪙 Tipped +${amount} $UWU to @${lantern.username}'s Sky Wish!`, 4200);
+    }
+
+    async function handleCreateDebate(prompt: string, sideA: string, sideB: string) {
+        const cleanPrompt = prompt.trim();
+        if (!cleanPrompt) return;
+        const CREATE_COST = 100;
+        if (chips < CREATE_COST) {
+            showToast(`💸 Need ${CREATE_COST} $UWU to ignite a new 24h Hot Take!`, 3500);
+            return;
+        }
+        recordGameOutcome(-CREATE_COST, "neutral", 0);
+        casinoAudio.playLanternRelease("gold");
+
+        const nowMs = Date.now();
+        const cleanUser = myUsername.replace(/^@/, "").toLowerCase() || "anon";
+        const newDebate: BonfireDebateRecord = {
+            id: `debate_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+            author: cleanUser,
+            prompt: cleanPrompt.slice(0, 120),
+            sideA: (sideA.trim() || "BASED").slice(0, 22).toUpperCase(),
+            sideB: (sideB.trim() || "COPE").slice(0, 22).toUpperCase(),
+            votesA: [cleanUser],
+            votesB: [],
+            stakeA: CREATE_COST,
+            stakeB: 0,
+            replies: [],
+            created_at: new Date(nowMs).toISOString(),
+            expires_at: new Date(nowMs + WISH_LANTERN_TTL_MS).toISOString()
+        };
+
+        sakuraDebates = await saveNewBonfireDebate(newDebate);
+        networkManager?.broadcastForestEvent({
+            kind: "debate_update",
+            debates: sakuraDebates,
+            notice: `🔥 @${myUsername} ignited a Bonfire Hot Take: "${newDebate.prompt}"`
+        });
+        showToast("🔥 Ignited new 24h Bonfire Hot Take!", 4000);
+    }
+
+    async function handleVoteOrStakeDebate(debateId: string, side: "A" | "B", stakeAmount: number) {
+        if (stakeAmount > 0) {
+            if (chips < stakeAmount) {
+                showToast(`💸 Need ${stakeAmount} $UWU to back Side ${side}!`, 3000);
+                return;
+            }
+            recordGameOutcome(-stakeAmount, "neutral", 0);
+            casinoAudio.playChipClack(2);
+        } else {
+            casinoAudio.playChipClack(1);
+        }
+        sakuraDebates = await voteOrStakeBonfireDebate(debateId, myUsername, side, stakeAmount);
+        networkManager?.broadcastForestEvent({
+            kind: "debate_update",
+            debates: sakuraDebates
+        });
+    }
+
+    async function handlePostDebateReply(debateId: string, side: "A" | "B", text: string) {
+        const cleanText = text.trim();
+        if (!cleanText) return;
+        casinoAudio.playGomokuStone();
+        const reply: DebateReply = {
+            id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            username: myUsername.replace(/^@/, "").toLowerCase() || "anon",
+            side,
+            text: cleanText.slice(0, 140),
+            created_at: new Date().toISOString(),
+            based: [],
+            ratio: []
+        };
+        sakuraDebates = await addBonfireDebateReply(debateId, reply);
+        speechBubble = { text: `🔥 ${cleanText.slice(0, 80)}`, expiresAt: Date.now() + 6000 };
+        networkManager?.broadcastForestEvent({
+            kind: "debate_update",
+            debates: sakuraDebates
+        });
+    }
+
+    async function handleReactDebateReply(debateId: string, replyId: string, kind: "based" | "ratio") {
+        casinoAudio.playChipClack(1);
+        sakuraDebates = await toggleDebateReplyReaction(debateId, replyId, myUsername, kind);
+        networkManager?.broadcastForestEvent({
+            kind: "debate_update",
+            debates: sakuraDebates
+        });
+    }
+
+    function handleParkDeductWager(wager: number): boolean {
+        if (wager <= 0 || chips < wager) {
+            showToast(`💸 Need ${wager.toLocaleString()} $UWU to enter this round!`, 3000);
+            return false;
+        }
+        recordGameOutcome(-wager, "neutral", 0);
+        return true;
+    }
+
+    async function handleSettleDojoWin(
+        game: "revolver" | "gomoku",
+        payout: number,
+        wager: number,
+        headline: string
+    ) {
+        const net = Math.max(0, Math.round(payout - wager));
+        recordGameOutcome(payout, "win", net);
+        dojoWinStreak += 1;
+        triggerConfettiCelebration();
+        if (myUsername) {
+            dojoLeaderboard = await recordDojoVictory(myUsername, game, dojoWinStreak, net);
+        }
+        networkManager?.broadcastForestEvent({
+            kind: "dojo_win",
+            user: myUsername,
+            game,
+            payout,
+            headline
+        });
+    }
+
+    function handleSettleDojoLoss() {
+        dojoWinStreak = 0;
+        recordGameOutcome(0, "loss", 0);
+    }
+
+    async function handleSettleRace(
+        won: boolean,
+        payout: number,
+        wager: number,
+        koiName: string,
+        mult: number
+    ) {
+        if (won && payout > 0) {
+            const net = Math.max(0, Math.round(payout - wager));
+            recordGameOutcome(payout, "win", net);
+            if (mult >= 5) triggerConfettiCelebration();
+            const rec: KoiDerbyRecord = {
+                id: `derby_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                username: myUsername.replace(/^@/, "").toLowerCase() || "anon",
+                koi_name: koiName,
+                multiplier: mult,
+                payout,
+                created_at: new Date().toISOString()
+            };
+            derbyRecords = await saveKoiDerbyRecord(rec);
+            if (payout >= 300) {
+                networkManager?.broadcastForestEvent({
+                    kind: "koi_derby_win",
+                    user: myUsername,
+                    koiName,
+                    payout
+                });
+            }
+        } else {
+            recordGameOutcome(0, "loss", 0);
+        }
     }
 
     // --- POINTER & PATHFINDING NAVIGATION ---
@@ -3376,7 +3750,7 @@
         if (!canvasElement || e.target !== canvasElement) return;
 
         closeAllHudPopovers();
-        if (openCasinoTable !== null) return;
+        if (openCasinoTable !== null || openParkStation !== null) return;
 
         voiceManager?.unlockAudio();
 
@@ -3492,13 +3866,36 @@
             }
         } else {
             pendingInteractionTarget = null;
-            if (gx >= 21 && gx <= 23 && gy >= 22 && gy <= 24) {
-                // Direct click on the Firefly Wish Lantern Shrine (22, 23)
-                if (gridDistance(myX, myY, 22.0, 23.0) <= 3.6) {
-                    openLanternSanctuary();
+            if (gx >= 14 && gx <= 17 && gy >= 14 && gy <= 17) {
+                if (gridDistance(myX, myY, 16.0, 16.0) <= 3.6) {
+                    openParkSeat("debates");
                     return;
                 }
-                pendingInteractionTarget = "lantern_shrine";
+                pendingInteractionTarget = "park_debates";
+            } else if (
+                (gx >= 9 && gx <= 11 && gy >= 8 && gy <= 10) ||
+                (gx >= 22 && gx <= 24 && gy >= 9 && gy <= 11)
+            ) {
+                if (
+                    gridDistance(myX, myY, 10.0, 9.0) <= 3.3 ||
+                    gridDistance(myX, myY, 23.0, 10.0) <= 3.3
+                ) {
+                    openParkSeat("dojo");
+                    return;
+                }
+                pendingInteractionTarget = "park_dojo";
+            } else if (gx >= 9 && gx <= 13 && gy >= 20 && gy <= 25) {
+                if (gridDistance(myX, myY, 11.0, 22.0) <= 3.5) {
+                    openParkSeat("derby");
+                    return;
+                }
+                pendingInteractionTarget = "park_derby";
+            } else if (gx >= 21 && gx <= 23 && gy >= 21 && gy <= 24) {
+                if (gridDistance(myX, myY, 22.0, 23.0) <= 3.6) {
+                    openParkSeat("wishes");
+                    return;
+                }
+                pendingInteractionTarget = "park_wishes";
             }
         }
 
@@ -3750,7 +4147,7 @@
             !showGuideModal &&
             !showLeaderboardModal &&
             !showFireflyCatcherModal &&
-            !showLanternModal &&
+            openParkStation === null &&
             !showMuseumModal
         ) {
             if (keysPressed["KeyW"] || keysPressed["ArrowUp"] || keysPressed["w"]) {
@@ -3797,7 +4194,11 @@
                     else if (pendingInteractionTarget === "dj") showDJModal = true;
                     else if (isCasinoStationId(pendingInteractionTarget)) openCasinoSeat(pendingInteractionTarget);
                     else if (pendingInteractionTarget === "catch_firefly") openFireflyCatcher(activeWildFireflyId);
-                    else if (pendingInteractionTarget === "lantern_shrine") openLanternSanctuary();
+                    else if (pendingInteractionTarget === "lantern_shrine" || pendingInteractionTarget === "park_wishes")
+                        openParkSeat("wishes");
+                    else if (pendingInteractionTarget === "park_debates") openParkSeat("debates");
+                    else if (pendingInteractionTarget === "park_dojo") openParkSeat("dojo");
+                    else if (pendingInteractionTarget === "park_derby") openParkSeat("derby");
                     else if (pendingInteractionTarget.startsWith("museum_spot_")) {
                         const sNum = parseInt(pendingInteractionTarget.replace("museum_spot_", ""), 10) || 1;
                         openMuseumSpotInspector(sNum, "inspect");
@@ -3976,7 +4377,7 @@
             currentZoneName = zone
                 ? zone.name
                 : currentZone === "forest"
-                  ? "🌲 Whispering Woods"
+                  ? "🌸 Sakura Park"
                   : currentZone === "museum"
                     ? "🏛️ Grand Art Museum"
                     : "🎲 Casino Lounge";
@@ -5179,8 +5580,10 @@
             }
             return "";
         }
-        if (activeStation === "fishing") return "🎣 Cast Koi Pond Line";
-        if (activeStation === "fireflies") return "🏮 Open Firefly Wish Shrine";
+        if (activeStation === "campfire") return "🔥 Enter Bonfire Hot Takes";
+        if (activeStation === "picnic") return "⚔️ Enter Sakura Duel Dojo";
+        if (activeStation === "fishing") return "🏁 Bet Midnight Koi Derby";
+        if (activeStation === "fireflies") return "🏮 Open Sky Wish Shrine";
         return "";
     });
 
@@ -5203,7 +5606,7 @@
                 if (sec) hoverLabel = `${sec.icon} ${sec.name} (${sec.multiplier}x)`;
             } else if ((hx === 15 || hx === 16) && hy === 2) hoverLabel = "🪩 DJ Booth";
             else if ((hx === 27 || hx === 28) && hy === 15) hoverLabel = "🎨 Graffiti Wall";
-            else if (hx >= 30 && hy >= 14 && hy <= 17) hoverLabel = "🌲 Whispering Woods";
+            else if (hx >= 30 && hy >= 14 && hy <= 17) hoverLabel = "🌸 Sakura Park";
             else if (hx <= 1 && hy >= 14 && hy <= 17) hoverLabel = "🏛️ Grand Art Museum";
         } else if (currentZone === "museum") {
             const ped = getNearestMuseumPedestal(hx + 0.5, hy + 0.5, 1.25);
@@ -5216,14 +5619,14 @@
                 hoverLabel = "🎲 Casino Lounge";
             }
         } else {
-            if (hx >= 14 && hx <= 17 && hy >= 14 && hy <= 17) hoverLabel = "🔥 Campfire Circle";
+            if (hx >= 14 && hx <= 17 && hy >= 14 && hy <= 17) hoverLabel = "🔥 Bonfire Hot-Take Arena";
             else if (
                 (hx >= 9 && hx <= 11 && hy >= 8 && hy <= 10) ||
                 (hx >= 22 && hx <= 24 && hy >= 9 && hy <= 11)
             )
-                hoverLabel = "🧺 Woodland Picnic";
-            else if (hx >= 9 && hx <= 13 && hy >= 20 && hy <= 25) hoverLabel = "🎣 Koi Pond";
-            else if (hx >= 21 && hx <= 23 && hy >= 21 && hy <= 24) hoverLabel = "✨ Firefly Shrine";
+                hoverLabel = "⚔️ Sakura Duel Dojo";
+            else if (hx >= 9 && hx <= 13 && hy >= 20 && hy <= 25) hoverLabel = "🏁 Midnight Koi Derby";
+            else if (hx >= 21 && hx <= 23 && hy >= 21 && hy <= 24) hoverLabel = "🏮 Sky Wish Shrine";
             else if (hx <= 1 && hy >= 14 && hy <= 17) hoverLabel = "🎲 Casino Lounge";
         }
 
@@ -5338,7 +5741,7 @@
                                 <div class="map-group-title">🏛️ Exhibitions & Sanctuary</div>
                                 <div class="map-group-grid">
                                     <button type="button" class="travel-item museum-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 15.5, "Grand Art Museum", "museum"); }}>🏛️ Grand Art Museum</button>
-                                    <button type="button" class="travel-item woods-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 16.0, "Whispering Woods", "forest"); }}>🌲 Whispering Woods</button>
+                                    <button type="button" class="travel-item woods-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 16.0, "Sakura Park", "forest"); }}>🌸 Sakura Park</button>
                                 </div>
                             </div>
                         </div>
@@ -5512,7 +5915,7 @@
             </div>
         {/if}
 
-        {#if nearbyPrompt && openCasinoTable === null}
+        {#if nearbyPrompt && openCasinoTable === null && openParkStation === null}
             <button
                 type="button"
                 class="contextual-e-pill"
@@ -5645,212 +6048,62 @@
 
         <!-- Casino HUDs replaced by lazy-loaded First-Person CasinoStageModalComp -->
 
-        <!-- 6. WHISPERING WOODS: CAMPFIRE STORY & TRIVIA CIRCLE HUD -->
-        {#if activeStation === "campfire"}
-            {@const currentTrivia = CAMPFIRE_TRIVIA_BANK[campfireQuestionIndex % CAMPFIRE_TRIVIA_BANK.length]}
-            {@const currentIcebreaker = CAMPFIRE_ICEBREAKER_BANK[campfireQuestionIndex % CAMPFIRE_ICEBREAKER_BANK.length]}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🔥 Campfire Circle</span>
-                </div>
-                <div class="hud-body">
-                    <div class="wager-selector">
-                        <button
-                            class="win98-btn wager-btn"
-                            class:active-wager={campfireMode === "trivia"}
-                            onclick={() => {
-                                campfireMode = "trivia";
-                                campfireRevealed = false;
-                            }}
-                        >
-                            🧠 Trivia
-                        </button>
-                        <button
-                            class="win98-btn wager-btn"
-                            class:active-wager={campfireMode === "icebreaker"}
-                            onclick={() => {
-                                campfireMode = "icebreaker";
-                                campfireRevealed = false;
-                            }}
-                        >
-                            💬 Icebreakers
-                        </button>
-                        <button class="win98-btn wager-btn" style="margin-left:auto" onclick={nextCampfirePrompt}>
-                            ⏭️ Next
-                        </button>
-                    </div>
-
-                    {#if campfireMode === "trivia"}
-                        <div class="hud-instructions">
-                            <strong>{currentTrivia.question}</strong>
-                        </div>
-                        <div class="hud-actions-col">
-                            {#each currentTrivia.options as opt, oIdx}
-                                {@const voters = campfireVotes[oIdx] || []}
-                                <button
-                                    class="win98-btn"
-                                    class:active-wager={myCampfireVote === oIdx}
-                                    onclick={() => voteCampfireOption(oIdx)}
-                                >
-                                    {campfireRevealed && oIdx === currentTrivia.correctIndex ? "✅ " : ""}{opt}
-                                    {#if voters.length > 0}
-                                        <small>({voters.join(", ")})</small>
-                                    {/if}
-                                </button>
-                            {/each}
-                        </div>
-                    {:else}
-                        <div class="hud-instructions">
-                            <strong>{currentIcebreaker.prompt}</strong>
-                        </div>
-                        <div class="hud-actions-col">
-                            {#each [currentIcebreaker.optionA, currentIcebreaker.optionB] as opt, oIdx}
-                                {@const voters = campfireVotes[oIdx] || []}
-                                <button
-                                    class="win98-btn"
-                                    class:active-wager={myCampfireVote === oIdx}
-                                    onclick={() => voteCampfireOption(oIdx)}
-                                >
-                                    {opt}
-                                    {#if voters.length > 0}
-                                        <small>({voters.join(", ")})</small>
-                                    {/if}
-                                </button>
-                            {/each}
-                        </div>
-                    {/if}
-
-                    <div class="scores-table" style="background:#101c16; padding:5px; border:1px solid #2e7d32;">
-                        {#each campfireStories.slice(-3) as st}
-                            <div class="player-score-row" style="color:#e8f5e9;">
-                                <span>🔥 <strong>@{st.user}:</strong> {st.text}</span>
-                            </div>
-                        {/each}
-                    </div>
-
-                    <div class="bj-actions-row">
-                        <input
-                            type="text"
-                            class="win98-input"
-                            style="flex:1; padding:4px 6px; font-size:11px;"
-                            placeholder="Share a campfire story..."
-                            bind:value={campfireCustomStory}
-                            maxlength="90"
-                        />
-                        <button class="win98-btn primary-start-btn" onclick={postCampfireStory}>Post</button>
-                    </div>
-                </div>
-            </div>
-        {/if}
-
-        <!-- 7. WHISPERING WOODS: WOODLAND PICNIC HUD -->
-        {#if activeStation === "picnic"}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🧺 Woodland Picnic</span>
-                    <span class="hud-payout-tag">Shared: {picnicComboCount}</span>
-                </div>
-                <div class="hud-body">
-                    <div class="roulette-grid" style="grid-template-columns: repeat(2, 1fr);">
-                        {#each PICNIC_TREATS as treat}
-                            <button class="win98-btn meme-tile-btn" onclick={() => sharePicnicTreat(treat)}>
-                                <span class="meme-icon">{treat.icon}</span>
-                                <span class="meme-title">{treat.name}</span>
-                                <span class="meme-multiplier" style="color:#1b5e20;">{treat.vibe}</span>
-                            </button>
-                        {/each}
-                    </div>
-
-                    <div class="scores-table" style="background:#1b2e22; padding:5px; border:1px solid #66bb6a;">
-                        {#each picnicRecentFeed.slice(0, 3) as item}
-                            <div class="player-score-row" style="color:#ffffff;">
-                                <span>{item}</span>
-                            </div>
-                        {/each}
-                    </div>
-                </div>
-            </div>
-        {/if}
-
-        <!-- 8. WHISPERING WOODS: KOI POND HUD -->
-        {#if activeStation === "fishing"}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🎣 Koi Pond</span>
-                    <span class="hud-payout-tag">{koiCollection.length}/{KOI_POND_SPECIMENS.length} Discovered</span>
-                </div>
-                <div class="hud-body">
-                    {#if caughtKoi}
-                        <div class="bj-dealer-banner" style="background: linear-gradient(90deg, #0a2e36, #144952);">
-                            <span style="font-size:28px;">{caughtKoi.icon}</span>
-                            <div class="bj-dealer-info">
-                                <strong>{caughtKoi.name} ({caughtKoi.rarity})</strong>
-                                <span>{caughtKoi.description}</span>
-                            </div>
-                        </div>
-                    {/if}
-
-                    <button
-                        class="win98-btn"
-                        class:cashout-btn={fishingState === "bite"}
-                        class:primary-start-btn={fishingState !== "bite"}
-                        disabled={fishingState === "waiting"}
-                        onclick={castFishingLine}
-                    >
-                        {#if fishingState === "waiting"}
-                            🌊 Watching the float...
-                        {:else if fishingState === "bite"}
-                            🐟 SPLASH! REEL IN NOW!
-                        {:else}
-                            🎣 Cast Bamboo Line
-                        {/if}
-                    </button>
-                </div>
-            </div>
-        {/if}
-
-        <!-- 9. WHISPERING WOODS: FIREFLY SHRINE & 24H WISH LANTERN HUD -->
-        {#if activeStation === "fireflies"}
-            <div class="game-hud win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🏮 Firefly Wish Shrine</span>
-                    <span class="hud-payout-tag">🫙 Jar: {fireflyJarCount} ✨</span>
-                </div>
-                <div class="hud-body">
-                    <div class="roulette-status-bar" style="background:#0d1f16; color:#ccff66; border-color:#2e7d32;">
-                        <span>🏮 Active (24h): <strong>{wishLanterns.length}</strong></span>
-                        <span>🫙 Caught: <strong>{fireflyJarCount}</strong></span>
-                    </div>
-
-                    <div class="scores-table" style="background:#102218; padding:5px; border:1px solid #69f0ae;">
-                        {#each wishLanterns.slice(0, 3) as w}
-                            <div class="player-score-row" style="color:#f0fff0; justify-content:space-between; gap:6px;">
-                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-                                    🏮 <strong>@{w.username}:</strong> {w.wish}
-                                </span>
-                                <small style="color:#a5d6a7; flex-shrink:0;">{formatLanternTimeRemaining(w.expires_at)}</small>
-                            </div>
-                        {/each}
-                    </div>
-
-                    <div class="bj-actions-row">
-                        <button
-                            class="win98-btn"
-                            style="flex:1; font-weight:bold; background:#1b5e20; color:#ccff66;"
-                            onclick={() => openFireflyCatcher()}
-                        >
-                            🦋 Catch Firefly
-                        </button>
-                        <button
-                            class="win98-btn primary-start-btn"
-                            style="flex:1.2;"
-                            onclick={openLanternSanctuary}
-                        >
-                            🏮 Sky Lanterns ({wishLanterns.length})
-                        </button>
-                    </div>
-                </div>
-            </div>
+        <!-- SAKURA PARK STAGE OVERLAY (z-index: 45, 4 Adult Arcade/Social Stations) -->
+        {#if openParkStation !== null && ParkStageModalComp}
+            <ParkStageModalComp
+                activeStation={openParkStation}
+                {chips}
+                roundLocked={parkRoundLocked}
+                onSwitchStation={(nextStation: ParkStationId) => openParkSeat(nextStation)}
+                onClose={closeParkSeat}
+            >
+                {#if openParkStation === "wishes" && WishShrineStageComp}
+                    <WishShrineStageComp
+                        {wishLanterns}
+                        {fireflyJarCount}
+                        {myUsername}
+                        {chips}
+                        isReleasing={isReleasingLantern}
+                        {paperCooldownRemainingSec}
+                        onReleaseWish={handleReleaseParkWish}
+                        onGlowLantern={handleGlowLantern}
+                        onTipLanternAuthor={handleTipLanternAuthor}
+                        onOpenFireflyHunt={() => {
+                            closeParkSeat();
+                            openFireflyCatcher();
+                        }}
+                    />
+                {:else if openParkStation === "debates" && BonfireDebatesStageComp}
+                    <BonfireDebatesStageComp
+                        debates={sakuraDebates}
+                        {myUsername}
+                        {chips}
+                        onCreateDebate={handleCreateDebate}
+                        onVoteOrStake={handleVoteOrStakeDebate}
+                        onPostReply={handlePostDebateReply}
+                        onReactReply={handleReactDebateReply}
+                    />
+                {:else if openParkStation === "dojo" && SakuraDojoStageComp}
+                    <SakuraDojoStageComp
+                        {chips}
+                        {myId}
+                        {myUsername}
+                        {dojoLeaderboard}
+                        spaceTrigger={parkSpaceTrigger}
+                        onDeductWager={handleParkDeductWager}
+                        onSettleDojoWin={handleSettleDojoWin}
+                        onSettleDojoLoss={handleSettleDojoLoss}
+                    />
+                {:else if openParkStation === "derby" && KoiDerbyStageComp}
+                    <KoiDerbyStageComp
+                        {chips}
+                        records={derbyRecords}
+                        spaceTrigger={parkSpaceTrigger}
+                        onDeductWager={handleParkDeductWager}
+                        onSettleRace={handleSettleRace}
+                    />
+                {/if}
+            </ParkStageModalComp>
         {/if}
 
         <!-- Mobile Touch Virtual Joystick -->
@@ -6248,9 +6501,9 @@
                             <button class="win98-btn" onclick={() => { showGuideModal = false; openArcadeModal("brick"); }}>Open Arcade</button>
                         </div>
                         <div class="guide-card">
-                            <div class="guide-card-title">🌲 Whispering Woods</div>
-                            <p>Lush forest hangout with Campfire Trivia, Picnic, Koi Pond & Fireflies.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(16.0, 16.0, "Whispering Woods", "forest")}>Teleport</button>
+                            <div class="guide-card-title">🌸 Sakura Park</div>
+                            <p>24h Sky Wish Shrine (tip authors!), Samurai Revolver & Speed Gomoku Dojo, Bonfire Hot-Takes & Koi Derby.</p>
+                            <button class="win98-btn" onclick={() => teleportTo(16.0, 16.0, "Sakura Park", "forest")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🏛️ Grand Art Museum</div>
@@ -6838,7 +7091,7 @@
         <div class="modal-overlay" onclick={closeFireflyCatcher}>
             <div class="win98-window firefly-catcher-window" onclick={(e) => e.stopPropagation()}>
                 <div class="win98-title-bar">
-                    <span class="win98-title">🦋 Whispering Woods — Firefly Net Catcher</span>
+                    <span class="win98-title">🦋 Sakura Park — Firefly Net Catcher</span>
                     <button class="win98-close" onclick={closeFireflyCatcher}>X</button>
                 </div>
                 <div class="win98-body arcade-body">
@@ -6930,131 +7183,6 @@
         </div>
     {/if}
 
-    <!-- Modal 6: 🏮 24-HOUR SKY WISH LANTERN SANCTUARY -->
-    {#if showLanternModal}
-        <div class="modal-overlay" onclick={() => (showLanternModal = false)}>
-            <div class="win98-window lantern-sanctuary-window" onclick={(e) => e.stopPropagation()}>
-                <div class="win98-title-bar">
-                    <span class="win98-title">🏮 Whispering Woods — 24-Hour Sky Wish Lantern Sanctuary</span>
-                    <button class="win98-close" onclick={() => (showLanternModal = false)}>X</button>
-                </div>
-                <div class="win98-body lantern-sanctuary-body">
-                    <!-- Top Firefly Jar & Compose Bar -->
-                    <div class="lantern-compose-card">
-                        <div class="lantern-compose-top">
-                            <div class="jar-status-badge" class:has-firefly={fireflyJarCount > 0}>
-                                <span>🫙 Firefly Jar: <strong>{fireflyJarCount} Caught ✨</strong></span>
-                                <small>(1 Captured Firefly lights 1 24-Hour Lantern)</small>
-                            </div>
-                            <button
-                                class="win98-btn"
-                                style="background:#1b5e20; color:#ccff66; font-weight:bold;"
-                                onclick={() => {
-                                    showLanternModal = false;
-                                    openFireflyCatcher();
-                                }}
-                            >
-                                🦋 Hunt Wild Firefly
-                            </button>
-                        </div>
-
-                        <div class="lantern-color-row">
-                            <span class="field-label">Lantern Glow:</span>
-                            <div class="lantern-color-pills">
-                                {#each LANTERN_COLOR_OPTIONS as cOpt}
-                                    <button
-                                        type="button"
-                                        class="win98-btn lantern-color-btn"
-                                        class:active-wager={selectedLanternColor === cOpt.id}
-                                        onclick={() => (selectedLanternColor = cOpt.id)}
-                                    >
-                                        <span class="color-dot" style="background:{cOpt.hex};"></span>
-                                        {cOpt.label}
-                                    </button>
-                                {/each}
-                            </div>
-                        </div>
-
-                        {#if fireflyJarCount > 0}
-                            <div class="lantern-input-row">
-                                <input
-                                    type="text"
-                                    class="win98-input"
-                                    style="flex:1; padding:6px 8px; font-size:12px;"
-                                    placeholder="Write a wish or message for the woods (stays in the sky for 24 hours)..."
-                                    bind:value={fireflyWishInput}
-                                    maxlength="120"
-                                    onkeydown={(e) => {
-                                        if (e.key === "Enter") releaseFireflyWish();
-                                    }}
-                                />
-                                <button
-                                    class="win98-btn primary-start-btn"
-                                    disabled={isReleasingLantern || !fireflyWishInput.trim()}
-                                    onclick={releaseFireflyWish}
-                                >
-                                    {isReleasingLantern ? "Releasing..." : "🏮 Light & Release (24h)"}
-                                </button>
-                            </div>
-                        {:else}
-                            <div class="lantern-need-firefly-notice">
-                                <span>🦋 Your Firefly Jar is empty! Catch a wild firefly flying in the Whispering Woods to light a 24-hour Wish Lantern.</span>
-                                <button
-                                    class="win98-btn primary-start-btn"
-                                    onclick={() => {
-                                        showLanternModal = false;
-                                        openFireflyCatcher();
-                                    }}
-                                >
-                                    🦋 Catch a Firefly Now
-                                </button>
-                            </div>
-                        {/if}
-                    </div>
-
-                    <!-- Starry Night Sky Gallery of Active 24-Hour Lanterns -->
-                    <div class="lantern-sky-header">
-                        <span>🌌 Active Sky Lanterns ({wishLanterns.length}) — Persists Globally for 24 Hours</span>
-                    </div>
-
-                    <div class="lantern-sky-grid">
-                        {#if wishLanterns.length === 0}
-                            <div class="lantern-sky-empty">
-                                No lanterns are floating right now. Catch a firefly and release the first wish into the night sky!
-                            </div>
-                        {:else}
-                            {#each wishLanterns as lantern (lantern.id)}
-                                {@const colorMeta = LANTERN_COLOR_OPTIONS.find((c) => c.id === lantern.color) || LANTERN_COLOR_OPTIONS[0]}
-                                {@const hasLiked = lantern.likes.some((u) => u.toLowerCase() === myUsername.replace(/^@/, "").toLowerCase())}
-                                <div class="sky-lantern-card" style="--lantern-accent: {colorMeta.hex};">
-                                    <div class="sky-lantern-card-head">
-                                        <span class="sky-lantern-author">
-                                            <span class="sky-lantern-ico">🏮</span>
-                                            <strong>@{lantern.username}</strong>
-                                        </span>
-                                        <span class="sky-lantern-ttl" title="Expires after 24 hours">
-                                            ⏳ {formatLanternTimeRemaining(lantern.expires_at)}
-                                        </span>
-                                    </div>
-                                    <p class="sky-lantern-wish">"{lantern.wish}"</p>
-                                    <div class="sky-lantern-card-foot">
-                                        <button
-                                            class="win98-btn lantern-glow-btn"
-                                            class:glowed={hasLiked}
-                                            onclick={() => handleGlowLantern(lantern.id)}
-                                        >
-                                            ✨ Glow {lantern.likes.length > 0 ? `(${lantern.likes.length})` : ""}
-                                        </button>
-                                    </div>
-                                </div>
-                            {/each}
-                        {/if}
-                    </div>
-                </div>
-            </div>
-        </div>
-    {/if}
-
     <!-- Modal 7: 🏛️ UWU GRAND ART MUSEUM — Lazy Loaded on Demand -->
     {#if showMuseumModal}
         {#if MuseumStudioModalComp}
@@ -7107,14 +7235,14 @@
                         <p class="gate-desc">⏳ Restoring your 𝕏 session...</p>
                     {:else}
                         <p class="gate-desc">
-                            Connect your 𝕏 account to join the live isometric Casino Lounge & Whispering Woods, track your <strong>$UWU</strong> chips on the Leaderboard, and paint on the persistent Graffiti Wall.
+                            Connect your 𝕏 account to join the live isometric Casino Lounge & Sakura Park, track your <strong>$UWU</strong> chips on the Leaderboard, and paint on the persistent Graffiti Wall.
                         </p>
 
                         <div class="gate-feature-pills">
                             <span class="gate-pill">🪙 2,500 Starting $UWU</span>
                             <span class="gate-pill">🎨 Global Graffiti</span>
                             <span class="gate-pill">🏆 Leaderboard</span>
-                            <span class="gate-pill">🌲 Whispering Woods</span>
+                            <span class="gate-pill">🌸 Sakura Park</span>
                         </div>
 
                         <div class="gate-actions">

@@ -671,7 +671,7 @@ for (let y = 0; y < MAP_SIZE; y++) {
 }
 
 export const FOREST_OBJECTS: WorldObject[] = [
-    // --- 3D ISOMETRIC FOREST ARCHWAYS / BILLBOARDS (SAME 3D ENGINE AS CASINO) ---
+    // --- 3D ISOMETRIC SAKURA PARK ARCHWAYS / BILLBOARDS ---
     {
         id: 'forest-banner-campfire',
         type: 'banner_sign',
@@ -680,8 +680,8 @@ export const FOREST_OBJECTS: WorldObject[] = [
         width: 4.5,
         height: 0.6,
         depthOffset: -120,
-        title: 'COZY CAMPFIRE CIRCLE',
-        subtitle: 'LIVE TRIVIA • ICEBREAKERS • CHILL MUSIC',
+        title: 'BONFIRE HOT-TAKE ARENA',
+        subtitle: '24H DEBATES • $UWU CONVICTION • ROASTS',
         badgeColor: '#ffaa00',
         solidTiles: []
     },
@@ -693,8 +693,8 @@ export const FOREST_OBJECTS: WorldObject[] = [
         width: 4.0,
         height: 0.6,
         depthOffset: -120,
-        title: 'MEADOW PICNIC GAMES',
-        subtitle: '1V1 GOMOKU (5-IN-A-ROW) • EMOJI RPS',
+        title: 'SAKURA DUEL DOJO',
+        subtitle: 'SAMURAI REVOLVER • 1V1 SPEED GOMOKU',
         badgeColor: '#ff66b2',
         solidTiles: []
     },
@@ -706,8 +706,8 @@ export const FOREST_OBJECTS: WorldObject[] = [
         width: 4.0,
         height: 0.6,
         depthOffset: -120,
-        title: 'CRYSTAL KOI POND',
-        subtitle: 'CAST LINE • CATCH RARE KOI & CRITTERS',
+        title: 'MIDNIGHT KOI DERBY',
+        subtitle: '6-KOI LIVE RACES • UP TO 20X ODDS',
         badgeColor: '#00ffff',
         solidTiles: []
     },
@@ -719,8 +719,8 @@ export const FOREST_OBJECTS: WorldObject[] = [
         width: 4.0,
         height: 0.6,
         depthOffset: -120,
-        title: 'STARLIGHT FIREFLY SHRINE',
-        subtitle: 'CO-OP SPIRIT LANTERNS • TRIGGER AURORA',
+        title: 'SKY WISH LANTERN SHRINE',
+        subtitle: '24H WISHES • IMPERIAL GOLD • TIP AUTHORS',
         badgeColor: '#00ff88',
         solidTiles: []
     },
@@ -912,7 +912,7 @@ export const ZONES: ZoneTrigger[] = [
 export const FOREST_ZONES: ZoneTrigger[] = [
     {
         id: 'forest-campfire',
-        name: '\u{1F525} Cozy Campfire Circle',
+        name: '\u{1F525} Bonfire Hot-Take Arena',
         minX: 12,
         maxX: 19,
         minY: 12,
@@ -921,7 +921,7 @@ export const FOREST_ZONES: ZoneTrigger[] = [
     },
     {
         id: 'forest-picnic-nw',
-        name: '\u{1F9FA} Wildflower Picnic Meadow',
+        name: '\u2694\uFE0F Sakura Duel Dojo',
         minX: 7,
         maxX: 26,
         minY: 6,
@@ -930,7 +930,7 @@ export const FOREST_ZONES: ZoneTrigger[] = [
     },
     {
         id: 'forest-pond',
-        name: '\u{1F3A3} Crystal Koi Pond Pier',
+        name: '\u{1F3C1} Midnight Koi Derby Pond',
         minX: 7,
         maxX: 15,
         minY: 19,
@@ -939,7 +939,7 @@ export const FOREST_ZONES: ZoneTrigger[] = [
     },
     {
         id: 'forest-shrine',
-        name: '\u{1F98B} Starlight Firefly Sanctuary',
+        name: '\u{1F3EE} Sky Wish Lantern Shrine',
         minX: 19,
         maxX: 26,
         minY: 19,
