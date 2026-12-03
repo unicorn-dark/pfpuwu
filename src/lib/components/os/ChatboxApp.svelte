@@ -5,7 +5,8 @@
         userProfile,
         requireXLogin,
         hasAvatarChosen,
-        showAvatarCustomizer
+        showAvatarCustomizer,
+        ensureValidSupabaseSession
     } from "$lib/stores/auth";
     import { toCompactAvatarUrl, hydrateTraitAvatar } from "$lib/utils/avatar";
     import {
@@ -57,6 +58,8 @@
 
     let onlineUsers = $state<OnlineUser[]>([]);
     let unreadCount = $state(0);
+    let lastFetchAt = 0;
+    let wasDrawerOpen = false;
     let realtimeChannel: any = null;
     let presenceChannel: any = null;
     let purgeInterval: ReturnType<typeof setInterval>;
@@ -66,12 +69,25 @@
         return list.filter((m) => new Date(m.created_at).getTime() > cutoff);
     }
 
+    function normalizeCompactMessage(m: ChatMessage): ChatMessage {
+        return {
+            ...m,
+            avatar_url: m.avatar_url?.startsWith("data:image/")
+                ? "/unicorn.png"
+                : m.avatar_url || "/unicorn.png"
+        };
+    }
+
     function loadLocalMessages(): ChatMessage[] {
         if (typeof window === "undefined") return [];
         try {
             const raw = localStorage.getItem(LOCAL_CHAT_KEY);
             if (!raw) return [];
-            return filterLast24Hours(JSON.parse(raw));
+            const parsed = JSON.parse(raw) as ChatMessage[];
+            if (!Array.isArray(parsed)) return [];
+            return filterLast24Hours(parsed)
+                .filter((m) => !String(m.id).startsWith("local-"))
+                .map(normalizeCompactMessage);
         } catch {
             return [];
         }
@@ -80,7 +96,10 @@
     function saveLocalMessages(list: ChatMessage[]) {
         if (typeof window === "undefined") return;
         try {
-            const fresh = filterLast24Hours(list).slice(-150);
+            const fresh = filterLast24Hours(list)
+                .filter((m) => !String(m.id).startsWith("local-"))
+                .slice(-150)
+                .map(normalizeCompactMessage);
             localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(fresh));
         } catch {}
     }
@@ -92,7 +111,41 @@
         }
     }
 
+    function mergeIncomingMessage(incoming: ChatMessage) {
+        if (!incoming || !incoming.id) return;
+        if (new Date(incoming.created_at).getTime() <= Date.now() - TTL_24H_MS) return;
+
+        const incomingTs = new Date(incoming.created_at).getTime();
+        const alreadyExists = messages.some((m) => String(m.id) === String(incoming.id));
+        if (alreadyExists) return;
+
+        const matchingOptimisticIdx = messages.findIndex(
+            (m) =>
+                String(m.id).startsWith("local-") &&
+                m.user_id === incoming.user_id &&
+                m.content === incoming.content &&
+                Math.abs(new Date(m.created_at).getTime() - incomingTs) < 15000
+        );
+
+        if (matchingOptimisticIdx !== -1) {
+            const updated = [...messages];
+            updated[matchingOptimisticIdx] = incoming;
+            messages = filterLast24Hours(updated);
+            saveLocalMessages(messages);
+            return;
+        }
+
+        messages = [...filterLast24Hours(messages), incoming];
+        saveLocalMessages(messages);
+        if (!$isChatDrawerOpen) {
+            unreadCount += 1;
+        } else {
+            scrollToBottom();
+        }
+    }
+
     async function fetchMessages() {
+        lastFetchAt = Date.now();
         isLoading = true;
         const cutoffIso = new Date(Date.now() - TTL_24H_MS).toISOString();
 
@@ -104,9 +157,10 @@
                 .order("created_at", { ascending: false })
                 .limit(45);
 
-            if (!error && data && data.length > 0) {
-                messages = filterLast24Hours([...(data as ChatMessage[])].reverse());
-                saveLocalMessages(messages);
+            if (!error && Array.isArray(data)) {
+                const fresh = filterLast24Hours([...(data as ChatMessage[])].reverse());
+                messages = fresh;
+                saveLocalMessages(fresh);
             } else {
                 messages = loadLocalMessages();
             }
@@ -121,23 +175,21 @@
     function subscribeRealtime() {
         try {
             realtimeChannel = supabase
-                .channel("global-chat-24h")
+                .channel("global-chat-24h", {
+                    config: { broadcast: { ack: false, self: false } }
+                })
                 .on(
                     "postgres_changes",
                     { event: "INSERT", schema: "public", table: "chat_messages" },
                     (payload) => {
-                        const incoming = payload.new as ChatMessage;
-                        if (!messages.some((m) => m.id === incoming.id)) {
-                            messages = [...filterLast24Hours(messages), incoming];
-                            saveLocalMessages(messages);
-                            if (!$isChatDrawerOpen) {
-                                unreadCount += 1;
-                            } else {
-                                scrollToBottom();
-                            }
-                        }
+                        mergeIncomingMessage(payload.new as ChatMessage);
                     }
                 )
+                .on("broadcast", { event: "chat_msg" }, ({ payload }) => {
+                    if (payload) {
+                        mergeIncomingMessage(payload as ChatMessage);
+                    }
+                })
                 .subscribe();
         } catch {}
     }
@@ -212,7 +264,13 @@
     $effect(() => {
         if ($isChatDrawerOpen) {
             unreadCount = 0;
+            if (!wasDrawerOpen && Date.now() - lastFetchAt > 10000) {
+                fetchMessages();
+            }
+            wasDrawerOpen = true;
             scrollToBottom();
+        } else {
+            wasDrawerOpen = false;
         }
     });
 
@@ -247,38 +305,94 @@
         }
 
         isSending = true;
-        lastSentTimestamp = now;
+        const authedUserId = await ensureValidSupabaseSession();
+        if (!authedUserId) {
+            isSending = false;
+            errorBanner = "Your session expired. Please sign in with 𝕏 again to send messages.";
+            requireXLogin("Your session expired. Sign in with 𝕏 to post in Global Chat.");
+            return;
+        }
 
+        lastSentTimestamp = now;
+        const compactAvatar = toCompactAvatarUrl(
+            $userProfile.avatar_url,
+            $userProfile.avatar_traits
+        );
+        const optimisticId = `local-${now}-${Math.random().toString(36).slice(2, 6)}`;
         const newMsg: ChatMessage = {
-            id: `local-${now}-${Math.random().toString(36).slice(2, 6)}`,
-            user_id: $userProfile.id,
+            id: optimisticId,
+            user_id: authedUserId,
             x_username: $userProfile.x_username,
             x_display_name: $userProfile.x_display_name,
-            avatar_url: $userProfile.avatar_url || "/unicorn.png",
+            avatar_url: compactAvatar,
             content: cleanText.slice(0, 280),
             created_at: new Date(now).toISOString()
         };
 
         messages = [...filterLast24Hours(messages), newMsg];
-        saveLocalMessages(messages);
         messageInput = "";
         showEmojiTray = false;
         scrollToBottom();
 
         try {
-            await supabase.from("chat_messages").insert({
-                user_id: newMsg.user_id,
-                x_username: newMsg.x_username,
-                x_display_name: newMsg.x_display_name,
-                avatar_url: toCompactAvatarUrl(
-                    $userProfile.avatar_url,
-                    $userProfile.avatar_traits
-                ),
-                content: newMsg.content
-            });
-        } catch {}
+            const { data: inserted, error } = await supabase
+                .from("chat_messages")
+                .insert({
+                    user_id: authedUserId,
+                    x_username: newMsg.x_username,
+                    x_display_name: newMsg.x_display_name,
+                    avatar_url: compactAvatar,
+                    content: newMsg.content
+                })
+                .select("id, user_id, x_username, x_display_name, avatar_url, content, created_at")
+                .single();
 
-        isSending = false;
+            if (error || !inserted) {
+                messages = messages.filter((m) => m.id !== optimisticId);
+                messageInput = cleanText;
+                const errMsg = error?.message || "";
+                const isRateLimit = /rate limit/i.test(errMsg);
+                if (!isRateLimit) {
+                    lastSentTimestamp = 0;
+                }
+                const isRlsOrAuth =
+                    error?.code === "42501" ||
+                    /row-level security|jwt|auth|permission/i.test(errMsg);
+                if (isRateLimit) {
+                    errorBanner = "Slow down — wait 2 seconds between messages.";
+                } else if (isRlsOrAuth) {
+                    errorBanner = "Session expired — please sign in with 𝕏 again.";
+                    requireXLogin("Your session expired. Sign in with 𝕏 to post in Global Chat.");
+                } else {
+                    errorBanner = `Failed to send message: ${errMsg || "Database error"}`;
+                }
+            } else {
+                const confirmed = inserted as ChatMessage;
+                const alreadyMerged = messages.some(
+                    (m) => String(m.id) === String(confirmed.id)
+                );
+                if (alreadyMerged) {
+                    messages = messages.filter((m) => m.id !== optimisticId);
+                } else {
+                    messages = messages.map((m) => (m.id === optimisticId ? confirmed : m));
+                }
+                saveLocalMessages(messages);
+                try {
+                    await realtimeChannel?.send({
+                        type: "broadcast",
+                        event: "chat_msg",
+                        payload: confirmed
+                    });
+                } catch {}
+            }
+        } catch (err: any) {
+            messages = messages.filter((m) => m.id !== optimisticId);
+            messageInput = cleanText;
+            lastSentTimestamp = 0;
+            errorBanner = `Failed to send message: ${err?.message || "Network error"}`;
+        } finally {
+            isSending = false;
+        }
     }
 
     function insertEmoji(emoji: string) {

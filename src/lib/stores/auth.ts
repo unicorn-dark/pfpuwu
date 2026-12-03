@@ -93,12 +93,24 @@ async function enforceCleanTransparentProfile(profile: UserProfile): Promise<Use
     return profile;
 }
 
-function notifyAuthPopupParentIfApplicable(profile: UserProfile | null) {
+async function notifyAuthPopupParentIfApplicable(profile: UserProfile | null) {
     if (typeof window === 'undefined' || !profile) return;
     try {
         if (window.opener && window.opener !== window && window.name === 'uwu_x_oauth_popup') {
+            let sessionTokens: { access_token: string; refresh_token: string } | null = null;
+            try {
+                const {
+                    data: { session }
+                } = await supabase.auth.getSession();
+                if (session?.access_token && session?.refresh_token) {
+                    sessionTokens = {
+                        access_token: session.access_token,
+                        refresh_token: session.refresh_token
+                    };
+                }
+            } catch {}
             window.opener.postMessage(
-                { type: 'UWU_X_AUTH_SUCCESS', profile },
+                { type: 'UWU_X_AUTH_SUCCESS', profile, session: sessionTokens },
                 window.location.origin
             );
             setTimeout(() => {
@@ -121,6 +133,18 @@ export async function initAuth() {
     window.addEventListener('message', async (ev: MessageEvent) => {
         if (ev.origin !== window.location.origin) return;
         if (ev.data?.type === 'UWU_X_AUTH_SUCCESS' && ev.data?.profile) {
+            if (ev.data.session?.access_token && ev.data.session?.refresh_token) {
+                try {
+                    await supabase.auth.setSession({
+                        access_token: ev.data.session.access_token,
+                        refresh_token: ev.data.session.refresh_token
+                    });
+                } catch {}
+            } else {
+                try {
+                    await supabase.auth.getSession();
+                } catch {}
+            }
             const clean = await enforceCleanTransparentProfile(ev.data.profile as UserProfile);
             userProfile.set(clean);
             localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(clean));
@@ -194,13 +218,25 @@ export async function initAuth() {
         }
 
         // 2. Check Supabase Auth session
-        const {
+        let {
             data: { session }
         } = await supabase.auth.getSession();
+        if (!session?.user) {
+            try {
+                const { data: refreshed } = await supabase.auth.refreshSession();
+                if (refreshed?.session?.user) {
+                    session = refreshed.session;
+                }
+            } catch {}
+        }
         if (session?.user) {
             await syncSupabaseUserProfile(session.user);
             authError.set('');
-            notifyAuthPopupParentIfApplicable(get(userProfile));
+            await notifyAuthPopupParentIfApplicable(get(userProfile));
+        } else {
+            // Clear ghost cached profile if no real Supabase Auth session exists
+            userProfile.set(null);
+            localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
         }
 
         // 3. Listen for OAuth redirects / auth changes
@@ -209,7 +245,7 @@ export async function initAuth() {
                 await syncSupabaseUserProfile(session.user);
                 authError.set('');
                 showAuthModal.set(false);
-                notifyAuthPopupParentIfApplicable(get(userProfile));
+                await notifyAuthPopupParentIfApplicable(get(userProfile));
             } else if (_event === 'SIGNED_OUT') {
                 userProfile.set(null);
                 localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
@@ -509,4 +545,26 @@ export async function updateUserDisplayName(newDisplayName: string): Promise<boo
     } catch {}
 
     return true;
+}
+
+/**
+ * Verifies an active Supabase Auth session (trying refreshSession once if missing)
+ * so authenticated DB writes do not silently fail RLS as `anon`.
+ */
+export async function ensureValidSupabaseSession(): Promise<string | null> {
+    try {
+        const {
+            data: { session }
+        } = await supabase.auth.getSession();
+        if (session?.user?.id) return session.user.id;
+        const { data: refreshed } = await supabase.auth.refreshSession();
+        if (refreshed?.session?.user?.id) return refreshed.session.user.id;
+    } catch {}
+    userProfile.set(null);
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
+        } catch {}
+    }
+    return null;
 }
