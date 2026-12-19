@@ -14,6 +14,7 @@
  */
 
 import { gridDistance } from '../isometric/isoMath';
+import { CASINO_DICE_SEATS, CASINO_STATIONS } from '../isometric/stationRegistry';
 
 export interface DiceSeat {
     seatIndex: number;
@@ -80,13 +81,16 @@ export class DiceDuelManager {
     public lastRollTimestamp = 0;
     public tableDice: [number, number] = [6, 6];
 
-    // 4 Symmetric Human Player Seats around the Casino Craps Table at (11.5, 13.5)
-    public seats: DiceSeat[] = [
-        { seatIndex: 0, label: 'Party 1 (NW)', coord: { x: 10.5, y: 13.5 }, tile: { x: 10, y: 13 }, occupant: null, isReady: false, wager: 50 },
-        { seatIndex: 1, label: 'Party 2 (SE)', coord: { x: 12.5, y: 13.5 }, tile: { x: 12, y: 13 }, occupant: null, isReady: false, wager: 50 },
-        { seatIndex: 2, label: 'Party 3 (NE)', coord: { x: 11.5, y: 12.5 }, tile: { x: 11, y: 12 }, occupant: null, isReady: false, wager: 50 },
-        { seatIndex: 3, label: 'Party 4 (SW)', coord: { x: 11.5, y: 14.5 }, tile: { x: 11, y: 14 }, occupant: null, isReady: false, wager: 50 }
-    ];
+    // 4 Symmetric Human Player Seats around the Casino Craps Table
+    public seats: DiceSeat[] = CASINO_DICE_SEATS.map((s) => ({
+        seatIndex: s.seatIndex,
+        label: s.label,
+        coord: { ...s.coord },
+        tile: { ...s.tile },
+        occupant: null,
+        isReady: false,
+        wager: 50
+    }));
 
     public scores = new Map<string, PlayerScore>();
     private dealerTurnTimer: number | null = null;
@@ -122,7 +126,7 @@ export class DiceDuelManager {
                 localPlayerId &&
                 seat.occupant.id === localPlayerId &&
                 !seat.isReady &&
-                gridDistance(livePlayer.x, livePlayer.y, 11.5, 13.5) > 4.2
+                gridDistance(livePlayer.x, livePlayer.y, CASINO_STATIONS.dice.x, CASINO_STATIONS.dice.y) > 4.2
             ) {
                 seat.occupant = null;
                 seat.isReady = false;

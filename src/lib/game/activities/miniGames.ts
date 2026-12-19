@@ -440,28 +440,42 @@ export const KOI_POND_SPECIMENS: KoiSpecimen[] = [
     }
 ];
 
+import { audioHub } from '$lib/game/audio/audioHub';
+
 /**
  * Multi-Genre Web Audio Synthesizer & Casino/Nature SFX Engine
+ * Shares the app-wide single AudioContext from AudioHub.
  */
 export class RetroSynthesizer {
     private ctx: AudioContext | null = null;
     private timerId: number | null = null;
     private currentTrackIndex = 0;
     private isMuted = false;
+    private isMusicMuted = false;
     private step = 0;
 
     constructor() {}
 
     private initContext() {
-        if (!this.ctx && typeof window !== 'undefined') {
-            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-            if (AudioCtx) {
-                this.ctx = new AudioCtx();
-            }
+        const shared = audioHub.getContext();
+        if (shared) {
+            this.ctx = shared;
         }
-        if (this.ctx && this.ctx.state === 'suspended') {
-            this.ctx.resume().catch(() => {});
-        }
+        audioHub.unlock();
+    }
+
+    private getMusicOut(): AudioNode | null {
+        if (!this.ctx) return null;
+        return audioHub.musicBus || this.ctx.destination;
+    }
+
+    private getSfxOut(): AudioNode | null {
+        if (!this.ctx) return null;
+        return audioHub.sfxBus || this.ctx.destination;
+    }
+
+    public isPlaying(): boolean {
+        return this.timerId !== null;
     }
 
     public playTrack(trackId: number) {
@@ -472,6 +486,8 @@ export class RetroSynthesizer {
         this.currentTrackIndex = DJ_TRACKS.indexOf(track);
         this.step = 0;
 
+        if (this.isMusicMuted || this.isMuted) return;
+
         // 8th-note step clock
         const intervalMs = (60 / track.bpm / 2) * 1000;
         this.timerId = window.setInterval(() => {
@@ -480,7 +496,9 @@ export class RetroSynthesizer {
     }
 
     private playNextStep(track: DJTrack) {
-        if (this.isMuted || !this.ctx || this.ctx.state !== 'running') return;
+        if (this.isMuted || this.isMusicMuted || !this.ctx || this.ctx.state !== 'running') return;
+        const musicOut = this.getMusicOut();
+        if (!musicOut) return;
 
         const now = this.ctx.currentTime;
         const stepIdx = this.step;
@@ -503,7 +521,7 @@ export class RetroSynthesizer {
                     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.65);
 
                     osc.connect(gain);
-                    gain.connect(this.ctx.destination);
+                    gain.connect(musicOut);
                     osc.start(now);
                     osc.stop(now + 0.68);
                 }
@@ -519,7 +537,7 @@ export class RetroSynthesizer {
                     padGain.gain.exponentialRampToValueAtTime(0.0008, now + 1.1);
 
                     pad.connect(padGain);
-                    padGain.connect(this.ctx.destination);
+                    padGain.connect(musicOut);
                     pad.start(now);
                     pad.stop(now + 1.15);
                 }
@@ -544,7 +562,7 @@ export class RetroSynthesizer {
                         track.genre === 'House' ? cutoff * (0.7 + 0.4 * Math.sin(stepIdx * 0.4)) : cutoff,
                         now
                     );
-                    filter.connect(this.ctx.destination);
+                    filter.connect(musicOut);
 
                     const chordDur = track.genre === 'House' ? 0.14 : track.genre === 'Lo-Fi' ? 0.48 : 0.38;
                     const chordVol = track.genre === 'Lo-Fi' ? 0.018 : 0.014;
@@ -579,7 +597,7 @@ export class RetroSynthesizer {
                 } else {
                     filter.frequency.setValueAtTime(track.filterCutoff || 2600, now);
                 }
-                filter.connect(this.ctx.destination);
+                filter.connect(musicOut);
 
                 const osc = this.ctx.createOscillator();
                 const gain = this.ctx.createGain();
@@ -648,7 +666,7 @@ export class RetroSynthesizer {
 
                 bass.connect(bassFilter);
                 bassFilter.connect(bassGain);
-                bassGain.connect(this.ctx.destination);
+                bassGain.connect(musicOut);
                 bass.start(now);
                 bass.stop(now + bassDur + 0.02);
             }
@@ -719,8 +737,10 @@ export class RetroSynthesizer {
         kick.frequency.exponentialRampToValueAtTime(endFreq, now + 0.12);
         kickGain.gain.setValueAtTime(vol, now);
         kickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        const musicOut = this.getMusicOut();
+        if (!musicOut) return;
         kick.connect(kickGain);
-        kickGain.connect(this.ctx.destination);
+        kickGain.connect(musicOut);
         kick.start(now);
         kick.stop(now + 0.15);
     }
@@ -734,8 +754,10 @@ export class RetroSynthesizer {
         osc.frequency.exponentialRampToValueAtTime(95, now + dur);
         gain.gain.setValueAtTime(vol, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+        const musicOut = this.getMusicOut();
+        if (!musicOut) return;
         osc.connect(gain);
-        gain.connect(this.ctx.destination);
+        gain.connect(musicOut);
         osc.start(now);
         osc.stop(now + dur + 0.01);
 
@@ -748,7 +770,7 @@ export class RetroSynthesizer {
         snapGain.gain.setValueAtTime(vol * 0.45, now);
         snapGain.gain.exponentialRampToValueAtTime(0.0008, now + dur * 0.75);
         snap.connect(snapGain);
-        snapGain.connect(this.ctx.destination);
+        snapGain.connect(musicOut);
         snap.start(now);
         snap.stop(now + dur);
     }
@@ -761,8 +783,10 @@ export class RetroSynthesizer {
         hat.frequency.setValueAtTime(freq, now);
         hatGain.gain.setValueAtTime(vol, now);
         hatGain.gain.exponentialRampToValueAtTime(0.0005, now + dur);
+        const musicOut = this.getMusicOut();
+        if (!musicOut) return;
         hat.connect(hatGain);
-        hatGain.connect(this.ctx.destination);
+        hatGain.connect(musicOut);
         hat.start(now);
         hat.stop(now + dur + 0.01);
     }
@@ -797,7 +821,7 @@ export class RetroSynthesizer {
 
             osc.connect(gain);
             osc2.connect(gain);
-            gain.connect(this.ctx.destination);
+            gain.connect(this.getSfxOut() || this.ctx.destination);
 
             osc.start(now);
             osc2.start(now);
@@ -826,7 +850,7 @@ export class RetroSynthesizer {
             subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
 
             sub.connect(subGain);
-            subGain.connect(this.ctx.destination);
+            subGain.connect(this.getSfxOut() || this.ctx.destination);
             sub.start(now);
             sub.stop(now + 0.55);
 
@@ -843,7 +867,7 @@ export class RetroSynthesizer {
                 dGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.38);
 
                 dOsc.connect(dGain);
-                dGain.connect(this.ctx.destination);
+                dGain.connect(this.getSfxOut() || this.ctx.destination);
                 dOsc.start(now + i * 0.03);
                 dOsc.stop(now + 0.4);
             });
@@ -866,7 +890,7 @@ export class RetroSynthesizer {
                 gain.gain.exponentialRampToValueAtTime(0.0008, this.ctx!.currentTime + idx * 0.09 + 0.45);
 
                 osc.connect(gain);
-                gain.connect(this.ctx!.destination);
+                gain.connect(this.getSfxOut() || this.ctx!.destination);
                 osc.start(this.ctx!.currentTime + idx * 0.09);
                 osc.stop(this.ctx!.currentTime + idx * 0.09 + 0.48);
             });
@@ -888,7 +912,7 @@ export class RetroSynthesizer {
                 gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + i * 0.04 + 0.06);
 
                 osc.connect(gain);
-                gain.connect(this.ctx.destination);
+                gain.connect(this.getSfxOut() || this.ctx.destination);
                 osc.start(this.ctx.currentTime + i * 0.04);
                 osc.stop(this.ctx.currentTime + i * 0.04 + 0.07);
             }
@@ -910,7 +934,7 @@ export class RetroSynthesizer {
             gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.12);
 
             osc.connect(gain);
-            gain.connect(this.ctx.destination);
+            gain.connect(this.getSfxOut() || this.ctx.destination);
             osc.start();
             osc.stop(this.ctx.currentTime + 0.13);
         } catch {}
@@ -931,7 +955,7 @@ export class RetroSynthesizer {
             gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.07);
 
             osc.connect(gain);
-            gain.connect(this.ctx.destination);
+            gain.connect(this.getSfxOut() || this.ctx.destination);
             osc.start();
             osc.stop(this.ctx.currentTime + 0.08);
         } catch {}
@@ -951,7 +975,7 @@ export class RetroSynthesizer {
             gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.05);
 
             osc.connect(gain);
-            gain.connect(this.ctx.destination);
+            gain.connect(this.getSfxOut() || this.ctx.destination);
             osc.start();
             osc.stop(this.ctx.currentTime + 0.06);
         } catch {}
@@ -973,15 +997,28 @@ export class RetroSynthesizer {
                 gain.gain.exponentialRampToValueAtTime(0.001, this.ctx!.currentTime + idx * 0.11 + 0.32);
 
                 osc.connect(gain);
-                gain.connect(this.ctx!.destination);
+                gain.connect(this.getSfxOut() || this.ctx!.destination);
                 osc.start(this.ctx!.currentTime + idx * 0.11);
                 osc.stop(this.ctx!.currentTime + idx * 0.11 + 0.35);
             });
         } catch {}
     }
 
+    public setMusicMute(mute: boolean) {
+        this.isMusicMuted = mute;
+        audioHub.setMusicMuted(mute);
+        if (mute) {
+            this.stop();
+        }
+    }
+
     public setMute(mute: boolean) {
         this.isMuted = mute;
+        audioHub.setSfxMuted(mute);
+        audioHub.setMusicMuted(mute || this.isMusicMuted);
+        if (mute) {
+            this.stop();
+        }
     }
 
     public stop() {

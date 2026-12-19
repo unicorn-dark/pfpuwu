@@ -432,14 +432,35 @@ With transparent avatars, 24h graffiti walls, and custom writings, we are bringi
             // Downscale client-side to max 1280x800 JPEG
             const downscaledBlob = await downscaleImage(file, 1280, 800, 0.78);
 
-            // Upload to Supabase Storage via our server upload endpoint
+            // Upload to Supabase Storage via our authenticated server upload endpoint
+            const { data: sessionData } = await supabase.auth.getSession();
+            const accessToken = sessionData?.session?.access_token;
+            if (!accessToken) {
+                const reader = new FileReader();
+                reader.onload = async () => {
+                    spaceDoc.theme_config.customBgUrl = reader.result as string;
+                    notify("Background saved locally (sign in to sync)! 🎨");
+                    await saveSpace();
+                };
+                reader.readAsDataURL(downscaledBlob);
+                return;
+            }
+
+            let uploadBlob = downscaledBlob;
+            if (uploadBlob.size > 480 * 1024) {
+                uploadBlob = await downscaleImage(file, 1024, 640, 0.65);
+            }
+
             const form = new FormData();
-            form.append("file", downscaledBlob, "bg.jpg");
+            form.append("file", uploadBlob, "bg.jpg");
             form.append("bucket", "space-backgrounds");
-            form.append("path", `${spaceDoc.user_id}/bg_${Date.now()}.jpg`);
+            form.append("path", `bg_${Date.now()}.jpg`);
 
             const res = await fetch("/api/storage/upload", {
                 method: "POST",
+                headers: {
+                    Authorization: `Bearer ${accessToken}`
+                },
                 body: form
             });
 

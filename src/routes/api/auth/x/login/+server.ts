@@ -3,7 +3,13 @@ import { redirect, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import crypto from 'node:crypto';
 import { env } from '$env/dynamic/private';
-import { getOAuth1RequestToken, createStatelessOAuth2State } from '$lib/server/twitterOAuth';
+import { createClient } from '@supabase/supabase-js';
+import {
+    getOAuth1RequestToken,
+    createStatelessOAuth2State,
+    encryptOAuth1Secret,
+    persistOAuth1TokenSecret
+} from '$lib/server/twitterOAuth';
 import { resolveAppOrigin, resolveCookieDomain } from '$lib/server/origin';
 
 export const GET: RequestHandler = async ({ url, cookies, request, setHeaders }) => {
@@ -19,8 +25,6 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
     const redirectUri = `${origin}/api/auth/x/callback`;
     const isProd = isHttps;
     const requestedFlow = url.searchParams.get('flow'); // 'oauth1' | 'oauth2' | 'authorize' | 'force' | 'twitter'
-    const rawHandleHint = url.searchParams.get('handle') || '';
-    const cleanHandleHint = rawHandleHint.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
 
     const apiKey = env.X_API_KEY;
     const apiSecret = env.X_API_SECRET;
@@ -47,18 +51,11 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         }
     };
 
-    if (cleanHandleHint) {
-        setCookieWithDomainFallback('x_oauth_handle_hint', cleanHandleHint, 60 * 20);
-    }
-
-    // Use OAuth 2.0 PKCE (https://x.com/i/oauth2/authorize) whenever 'oauth2', 'authorize', or 'force'
-    // is requested and X_CLIENT_ID is available. OAuth 2.0 PKCE uses X's modern React consent screen
-    // and never touches the legacy 2010 /oauth/authorize POST form ("There is no request token for this page").
     const preferOAuth2 =
         Boolean(clientId) &&
         (requestedFlow === 'oauth2' || requestedFlow === 'authorize' || requestedFlow === 'force');
 
-    // 1. OAuth 1.0a flow (same-origin on https://x.com/oauth/authenticate so Step 2 POST to https://x.com/oauth/authorize is same-origin)
+    // 1. OAuth 1.0a flow (persisted in oauth_pending_tokens + AES-GCM encrypted cookie)
     let oauth1Url: string | null = null;
     if (!preferOAuth2 && apiKey && apiSecret) {
         try {
@@ -68,9 +65,20 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
                 redirectUri
             );
 
-            // Store oauth_token_secret in secure cookies (host-only + .uwu.meme domain fallback)
-            setCookieWithDomainFallback(`x_secret_${oauthToken}`, oauthTokenSecret, 60 * 15);
-            setCookieWithDomainFallback('x_oauth1_secret', oauthTokenSecret, 60 * 15);
+            // Persist single-use token secret in Supabase so serverless cold starts / lambda hops never drop it
+            const supabaseUrl = env.PUBLIC_SUPABASE_URL || env.SUPABASE_URL;
+            const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY;
+            if (supabaseUrl && serviceRoleKey) {
+                const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
+                    auth: { autoRefreshToken: false, persistSession: false }
+                });
+                await persistOAuth1TokenSecret(supabaseAdmin, oauthToken, oauthTokenSecret);
+            }
+
+            // Also store AES-GCM encrypted cookie fallback (host-only + cookie domain)
+            const encryptedSecret = encryptOAuth1Secret(oauthTokenSecret, apiSecret);
+            setCookieWithDomainFallback(`x_secret_${oauthToken}`, encryptedSecret, 60 * 15);
+            setCookieWithDomainFallback('x_oauth1_secret', encryptedSecret, 60 * 15);
 
             if (requestedFlow === 'twitter') {
                 oauth1Url = `https://api.twitter.com/oauth/authenticate?oauth_token=${encodeURIComponent(oauthToken)}`;
@@ -91,14 +99,14 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         throw redirect(302, oauth1Url);
     }
 
-    // 2. OAuth 2.0 PKCE flow (native https://x.com/i/oauth2/authorize without legacy request tokens)
+    // 2. OAuth 2.0 PKCE flow (strictly requires /2/users/me verification in callback)
     if (!clientId) {
         return json({ error: 'X credentials (API Key or Client ID) not configured' }, { status: 500 });
     }
 
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const stateSecret = clientSecret || apiSecret || clientId;
-    const state = createStatelessOAuth2State(codeVerifier, stateSecret, cleanHandleHint);
+    const state = createStatelessOAuth2State(codeVerifier, stateSecret);
     const codeChallenge = crypto
         .createHash('sha256')
         .update(codeVerifier)

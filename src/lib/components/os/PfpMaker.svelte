@@ -70,7 +70,10 @@
             }
         });
 
-        const images = await Promise.all(imagePathsToLoad.map(getCachedTraitImage));
+        const useHd = targetCanvas.width > 256;
+        const images = await Promise.all(
+            imagePathsToLoad.map((src) => getCachedTraitImage(src, { hd: useHd }))
+        );
 
         const bgHex = BACKGROUND_OPTIONS[activeBg].hex;
         ctx.fillStyle = bgHex;

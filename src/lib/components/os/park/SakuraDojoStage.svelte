@@ -18,10 +18,12 @@
 		incomingPvpEvent: { seq: number; event: DojoPvPEvent } | null;
 		dojoLeaderboard: DojoLeaderboardEntry[];
 		spaceTrigger?: number;
+		forceForfeitTrigger?: number;
 		onDeductWager: (wager: number) => boolean;
 		onSettleDojoWin: (game: 'revolver' | 'gomoku', payout: number, wager: number, headline: string) => void;
-		onSettlePvPWin: (payout: number, wager: number, opponentUsername: string) => void;
-		onSettleDojoLoss: () => void;
+		onSettlePvPWin: (payout: number, wager: number, opponentUsername: string, serverChips?: number) => void;
+		onSyncChipsFromServer?: (nextChips: number) => void;
+		onSettleDojoLoss: (skipLocalChipUpdate?: boolean) => void;
 		onBroadcastPvP: (payload: DojoPvPEvent) => void;
 		onRoundLockChange?: (locked: boolean) => void;
 	}
@@ -36,9 +38,11 @@
 		incomingPvpEvent,
 		dojoLeaderboard,
 		spaceTrigger = 0,
+		forceForfeitTrigger = 0,
 		onDeductWager,
 		onSettleDojoWin,
 		onSettlePvPWin,
+		onSyncChipsFromServer,
 		onSettleDojoLoss,
 		onBroadcastPvP,
 		onRoundLockChange
@@ -315,11 +319,13 @@
 			{openPvpTables}
 			{incomingPvpEvent}
 			{spaceTrigger}
+			{forceForfeitTrigger}
 			{onDeductWager}
 			onSettleSoloWin={(payout, stake, headline) =>
 				onSettleDojoWin('revolver', payout, stake, headline)}
 			{onSettlePvPWin}
-			onSettleLoss={onSettleDojoLoss}
+			onSyncChipsFromServer={(nextChips) => onSyncChipsFromServer?.(nextChips)}
+			onSettleLoss={(skipLocal) => onSettleDojoLoss(skipLocal)}
 			{onBroadcastPvP}
 			onLockChange={(locked) => (shotgunLocked = locked)}
 		/>
@@ -430,7 +436,14 @@
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-		height: 332px;
+		flex: 1 1 auto;
+		min-height: 360px;
+	}
+
+	@container mmo (max-width: 640px) {
+		.dojo-stage {
+			min-height: 320px;
+		}
 	}
 
 	.dojo-top {

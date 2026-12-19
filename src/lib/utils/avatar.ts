@@ -114,7 +114,7 @@ export async function renderTransparentAvatar(
 
         ctx.clearRect(0, 0, size, size);
         const imagePathsToLoad = getTraitLayerPaths(traits);
-        const images = await Promise.all(imagePathsToLoad.map(getCachedTraitImage));
+        const images = await Promise.all(imagePathsToLoad.map((src) => getCachedTraitImage(src)));
 
         images.forEach((img) => {
             if (img) {

@@ -49,7 +49,12 @@ export function isAuthenticatedWorldUser(userId?: string | null, username?: stri
     const cleanId = userId.trim();
     const cleanUser = username.trim().replace(/^@/, '').toLowerCase();
     if (!cleanId || !cleanUser) return false;
-    if (cleanId.startsWith('user_') || cleanId.startsWith('visitor-') || cleanId.startsWith('anon')) {
+    if (
+        cleanId.startsWith('user_') ||
+        cleanId.startsWith('visitor-') ||
+        cleanId.startsWith('anon') ||
+        cleanId.startsWith('dev-')
+    ) {
         return false;
     }
     if (/^anon\d*$/i.test(cleanUser) || /^guest\d*$/i.test(cleanUser)) {
@@ -455,49 +460,115 @@ export async function executeUwuTransfer(
     };
 
     try {
-        await supabase
-            .from('uwu_world_players')
-            .update({ chips: newBalance, updated_at: new Date().toISOString() })
-            .eq('user_id', senderStats.user_id);
+        // Use atomic SECURITY DEFINER RPC (never UPDATE another user's row from client JS)
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('transfer_uwu_chips', {
+            p_recipient_username: cleanRecipient,
+            p_amount: cleanAmount,
+            p_note: record.note
+        });
 
-        const { data: recRow } = await supabase
-            .from('uwu_world_players')
-            .select('user_id, chips')
-            .ilike('x_username', cleanRecipient)
-            .maybeSingle();
-
-        if (recRow) {
-            await supabase
-                .from('uwu_world_players')
-                .update({ chips: Number(recRow.chips || 0) + cleanAmount, updated_at: new Date().toISOString() })
-                .eq('user_id', recRow.user_id);
+        if (rpcErr) {
+            // Transitional fallback only if migration RPC has not yet been applied
+            const isMissingRpc =
+                rpcErr.code === '42883' ||
+                rpcErr.code === 'PGRST202' ||
+                /transfer_uwu_chips/i.test(rpcErr.message || '');
+            if (!isMissingRpc) {
+                return { ok: false, error: rpcErr.message || 'Transfer failed.', newBalance: senderStats.chips };
+            }
+            return {
+                ok: false,
+                error: 'Atomic transfer RPC not yet migrated on Supabase. Please run the Slice 0 migration.',
+                newBalance: senderStats.chips
+            };
         }
 
-        await supabase.from('uwu_transfers').insert({
-            sender_id: record.sender_id,
-            sender_username: record.sender_username,
-            recipient_username: record.recipient_username,
-            amount: record.amount,
-            note: record.note
-        });
-    } catch {}
+        if (!rpcRes || rpcRes.ok === false) {
+            return {
+                ok: false,
+                error: rpcRes?.error || 'Transfer rejected.',
+                newBalance: typeof rpcRes?.new_balance === 'number' ? Number(rpcRes.new_balance) : senderStats.chips
+            };
+        }
 
-    if (typeof window !== 'undefined') {
-        try {
-            const rawCache = localStorage.getItem(LOCAL_LEADERBOARD_CACHE_KEY);
-            const map: Record<string, PlayerEconomyStats> = rawCache ? JSON.parse(rawCache) : {};
-            if (map[cleanRecipient]) {
-                map[cleanRecipient].chips = (map[cleanRecipient].chips || 0) + cleanAmount;
-                localStorage.setItem(LOCAL_LEADERBOARD_CACHE_KEY, JSON.stringify(map));
-            }
+        const authoritativeBalance =
+            typeof rpcRes.new_balance === 'number' ? Number(rpcRes.new_balance) : newBalance;
+        const authoritativeRecord: UwuTransferRecord = rpcRes.transfer
+            ? {
+                  id: rpcRes.transfer.id,
+                  sender_id: String(rpcRes.transfer.sender_id || record.sender_id),
+                  sender_username: String(rpcRes.transfer.sender_username || record.sender_username),
+                  recipient_username: String(rpcRes.transfer.recipient_username || record.recipient_username),
+                  amount: Number(rpcRes.transfer.amount || record.amount),
+                  note: String(rpcRes.transfer.note || record.note),
+                  created_at: String(rpcRes.transfer.created_at || record.created_at)
+              }
+            : record;
 
-            const rawTx = localStorage.getItem(LOCAL_TRANSFERS_KEY);
-            const txList: UwuTransferRecord[] = rawTx ? JSON.parse(rawTx) : [];
-            localStorage.setItem(LOCAL_TRANSFERS_KEY, JSON.stringify([record, ...txList.slice(0, 29)]));
-        } catch {}
+        if (typeof window !== 'undefined') {
+            try {
+                const rawTx = localStorage.getItem(LOCAL_TRANSFERS_KEY);
+                const txList: UwuTransferRecord[] = rawTx ? JSON.parse(rawTx) : [];
+                localStorage.setItem(LOCAL_TRANSFERS_KEY, JSON.stringify([authoritativeRecord, ...txList.slice(0, 29)]));
+            } catch {}
+        }
+
+        return { ok: true, newBalance: authoritativeBalance, record: authoritativeRecord };
+    } catch (err: any) {
+        return {
+            ok: false,
+            error: err?.message || 'Transfer failed.',
+            newBalance: senderStats.chips
+        };
     }
+}
 
-    return { ok: true, newBalance, record };
+/**
+ * Claims the 24-hour daily reward via the atomic `claim_daily_reward` Postgres RPC.
+ * Falls back gracefully only if the RPC has not yet been deployed (`42883` / `PGRST202`).
+ */
+export async function claimDailyRewardRpc(
+    fallbackChips: number
+): Promise<{
+    ok: boolean;
+    newBalance: number;
+    lastDailyClaim: string | null;
+    error?: string;
+    usedFallback?: boolean;
+}> {
+    try {
+        const { data, error } = await supabase.rpc('claim_daily_reward');
+        if (error) {
+            const isMissingRpc =
+                error.code === '42883' ||
+                error.code === 'PGRST202' ||
+                /claim_daily_reward/i.test(error.message || '');
+            if (isMissingRpc) {
+                return {
+                    ok: true,
+                    newBalance: fallbackChips + DAILY_REWARD_AMOUNT,
+                    lastDailyClaim: new Date().toISOString(),
+                    usedFallback: true
+                };
+            }
+            return { ok: false, newBalance: fallbackChips, lastDailyClaim: null, error: error.message };
+        }
+        if (!data || data.ok === false) {
+            return {
+                ok: false,
+                newBalance: typeof data?.new_balance === 'number' ? Number(data.new_balance) : fallbackChips,
+                lastDailyClaim: data?.last_daily_claim || null,
+                error: data?.error || 'Daily reward not ready yet.'
+            };
+        }
+        return {
+            ok: true,
+            newBalance: Number(data.new_balance),
+            lastDailyClaim: String(data.last_daily_claim || new Date().toISOString())
+        };
+    } catch (err: any) {
+        return { ok: false, newBalance: fallbackChips, lastDailyClaim: null, error: err?.message || 'Claim failed.' };
+    }
 }
 
 // ============================================================================
@@ -843,6 +914,254 @@ export async function submitArcadeHighScore(
         isNewPersonalBest,
         isNewGlobalRecord,
         rank: rankIdx !== -1 ? rankIdx + 1 : null
+    };
+}
+
+// ============================================================================
+// NORMALIZED 2-CABINET ARCADE SCORES (`public.arcade_scores` + `upsert_arcade_score`)
+// ============================================================================
+
+export type ArcadeCabinetGameId = 'snake' | 'breaker';
+
+export interface ArcadeCabinetScoreEntry {
+    user_id: string;
+    username: string;
+    avatar_url: string;
+    score: number;
+    ghost_json?: Record<string, unknown> | null;
+    updated_at: string;
+}
+
+export interface ArcadeCabinetBoards {
+    dailyPeriod: string;
+    daily: Record<ArcadeCabinetGameId, ArcadeCabinetScoreEntry[]>;
+    alltime: Record<ArcadeCabinetGameId, ArcadeCabinetScoreEntry[]>;
+}
+
+const LOCAL_CABINET_BOARDS_KEY = 'pfpuwu_arcade_cabinet_boards_v2';
+
+export function createEmptyCabinetBoards(dailyPeriod: string): ArcadeCabinetBoards {
+    return {
+        dailyPeriod,
+        daily: { snake: [], breaker: [] },
+        alltime: { snake: [], breaker: [] }
+    };
+}
+
+function extractSafeAvatarFromGhost(ghost: unknown): string {
+    if (ghost && typeof ghost === 'object') {
+        const a = (ghost as Record<string, unknown>).a;
+        if (typeof a === 'string' && a.length > 0 && a.length <= 200 && !a.startsWith('data:image/')) {
+            return a;
+        }
+    }
+    return '/unicorn.png';
+}
+
+function normalizeCabinetList(list: ArcadeCabinetScoreEntry[]): ArcadeCabinetScoreEntry[] {
+    const byUser = new Map<string, ArcadeCabinetScoreEntry>();
+    for (const item of list || []) {
+        if (!item || !item.username || !Number.isFinite(item.score) || item.score <= 0) continue;
+        const cleanUser = String(item.username).replace(/^@/, '').toLowerCase();
+        if (!cleanUser || /^anon\d*$/i.test(cleanUser)) continue;
+        const prev = byUser.get(cleanUser);
+        if (!prev || item.score > prev.score) {
+            byUser.set(cleanUser, {
+                user_id: String(item.user_id || cleanUser),
+                username: cleanUser,
+                avatar_url:
+                    item.avatar_url && !item.avatar_url.startsWith('data:image/')
+                        ? item.avatar_url
+                        : extractSafeAvatarFromGhost(item.ghost_json),
+                score: Math.round(item.score),
+                ghost_json: item.ghost_json ?? prev?.ghost_json ?? null,
+                updated_at: item.updated_at || new Date().toISOString()
+            });
+        }
+    }
+    return Array.from(byUser.values())
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 10);
+}
+
+function mergeCabinetBoards(a: ArcadeCabinetBoards, b: ArcadeCabinetBoards): ArcadeCabinetBoards {
+    return {
+        dailyPeriod: a.dailyPeriod,
+        daily: {
+            snake: normalizeCabinetList([...a.daily.snake, ...b.daily.snake]),
+            breaker: normalizeCabinetList([...a.daily.breaker, ...b.daily.breaker])
+        },
+        alltime: {
+            snake: normalizeCabinetList([...a.alltime.snake, ...b.alltime.snake]),
+            breaker: normalizeCabinetList([...a.alltime.breaker, ...b.alltime.breaker])
+        }
+    };
+}
+
+export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabinetBoards> {
+    let local = createEmptyCabinetBoards(dailyPeriod);
+    if (typeof window !== 'undefined') {
+        try {
+            const raw = localStorage.getItem(LOCAL_CABINET_BOARDS_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw) as ArcadeCabinetBoards;
+                if (parsed && parsed.dailyPeriod === dailyPeriod) {
+                    local = mergeCabinetBoards(local, parsed);
+                } else if (parsed?.alltime) {
+                    local.alltime = {
+                        snake: normalizeCabinetList(parsed.alltime.snake || []),
+                        breaker: normalizeCabinetList(parsed.alltime.breaker || [])
+                    };
+                }
+            }
+        } catch {}
+    }
+
+    try {
+        const { data, error } = await supabase
+            .from('arcade_scores')
+            .select('user_id, x_username, game_id, period, score, ghost_json, updated_at')
+            .in('game_id', ['snake', 'breaker'])
+            .in('period', [dailyPeriod, 'alltime'])
+            .order('score', { ascending: false })
+            .limit(80);
+
+        if (!error && Array.isArray(data)) {
+            const remote = createEmptyCabinetBoards(dailyPeriod);
+            for (const row of data) {
+                const gid =
+                    row.game_id === 'breaker' ? 'breaker' : row.game_id === 'snake' ? 'snake' : null;
+                if (!gid) continue;
+                const entry: ArcadeCabinetScoreEntry = {
+                    user_id: String(row.user_id || row.x_username),
+                    username: String(row.x_username || '').replace(/^@/, '').toLowerCase(),
+                    avatar_url: extractSafeAvatarFromGhost(row.ghost_json),
+                    score: Math.round(Number(row.score || 0)),
+                    ghost_json: (row.ghost_json as Record<string, unknown> | null) ?? null,
+                    updated_at: String(row.updated_at || new Date().toISOString())
+                };
+                if (row.period === dailyPeriod) remote.daily[gid].push(entry);
+                else if (row.period === 'alltime') remote.alltime[gid].push(entry);
+            }
+            const merged = mergeCabinetBoards(remote, local);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_CABINET_BOARDS_KEY, JSON.stringify(merged));
+                } catch {}
+            }
+            return merged;
+        }
+    } catch {}
+
+    return local;
+}
+
+export async function submitCabinetScore(params: {
+    gameId: ArcadeCabinetGameId;
+    dailyPeriod: string;
+    userId: string;
+    username: string;
+    avatarUrl: string;
+    score: number;
+    ghostJson?: Record<string, unknown> | null;
+}): Promise<{
+    boards: ArcadeCabinetBoards;
+    isNewPersonalBest: boolean;
+    isNewDailyRecord: boolean;
+    beatDailyChampion: boolean;
+    previousDailyChampScore: number;
+}> {
+    const cleanUser = params.username.replace(/^@/, '').toLowerCase();
+    const roundedScore = Math.max(0, Math.round(params.score));
+    const current = await loadCabinetBoards(params.dailyPeriod);
+    const prevDailyList = current.daily[params.gameId];
+    const prevDailyChampScore = prevDailyList[0]?.score || 0;
+    const prevAlltimeMine = current.alltime[params.gameId].find((e) => e.username === cleanUser);
+    const isNewPersonalBest = roundedScore > (prevAlltimeMine?.score || 0);
+    const isNewDailyRecord = roundedScore > prevDailyChampScore;
+    const beatDailyChampion = prevDailyChampScore > 0 && roundedScore > prevDailyChampScore;
+
+    if (!cleanUser || roundedScore <= 0) {
+        return {
+            boards: current,
+            isNewPersonalBest: false,
+            isNewDailyRecord: false,
+            beatDailyChampion: false,
+            previousDailyChampScore: prevDailyChampScore
+        };
+    }
+
+    const compactAvatar = toCompactAvatarUrl(params.avatarUrl);
+    const safeGhost: Record<string, unknown> = params.ghostJson
+        ? { ...params.ghostJson }
+        : {
+              v: 1,
+              u: cleanUser.slice(0, 24),
+              ...(compactAvatar && !compactAvatar.startsWith('data:image/') && compactAvatar.length <= 140
+                  ? { a: compactAvatar }
+                  : {})
+          };
+
+    const newEntry: ArcadeCabinetScoreEntry = {
+        user_id: params.userId,
+        username: cleanUser,
+        avatar_url: compactAvatar,
+        score: roundedScore,
+        ghost_json: safeGhost,
+        updated_at: new Date().toISOString()
+    };
+
+    const localMerged = mergeCabinetBoards(current, {
+        dailyPeriod: params.dailyPeriod,
+        daily: {
+            snake: params.gameId === 'snake' ? [newEntry] : [],
+            breaker: params.gameId === 'breaker' ? [newEntry] : []
+        },
+        alltime: {
+            snake: params.gameId === 'snake' ? [newEntry] : [],
+            breaker: params.gameId === 'breaker' ? [newEntry] : []
+        }
+    });
+
+    if (typeof window !== 'undefined') {
+        try {
+            localStorage.setItem(LOCAL_CABINET_BOARDS_KEY, JSON.stringify(localMerged));
+        } catch {}
+    }
+
+    if (isAuthenticatedWorldUser(params.userId, cleanUser)) {
+        try {
+            await Promise.all([
+                supabase.rpc('upsert_arcade_score', {
+                    p_game_id: params.gameId,
+                    p_period: params.dailyPeriod,
+                    p_score: roundedScore,
+                    p_ghost_json: safeGhost
+                }),
+                supabase.rpc('upsert_arcade_score', {
+                    p_game_id: params.gameId,
+                    p_period: 'alltime',
+                    p_score: roundedScore,
+                    p_ghost_json: safeGhost
+                })
+            ]);
+            const fresh = await loadCabinetBoards(params.dailyPeriod);
+            return {
+                boards: mergeCabinetBoards(fresh, localMerged),
+                isNewPersonalBest,
+                isNewDailyRecord,
+                beatDailyChampion,
+                previousDailyChampScore: prevDailyChampScore
+            };
+        } catch {}
+    }
+
+    return {
+        boards: localMerged,
+        isNewPersonalBest,
+        isNewDailyRecord,
+        beatDailyChampion,
+        previousDailyChampScore: prevDailyChampScore
     };
 }
 

@@ -53,21 +53,18 @@ export function getCachedOAuth1TokenSecret(oauthToken: string): string | null {
 }
 
 /**
- * Encodes OAuth 2.0 PKCE codeVerifier (and optional @handle hint) inside a self-verifying encrypted state token
+ * Encodes OAuth 2.0 PKCE codeVerifier inside a self-verifying encrypted state token
  * so OAuth 2.0 callbacks succeed even when third-party / cross-subdomain cookies are blocked.
  */
 export function createStatelessOAuth2State(
     codeVerifier: string,
-    secretKey: string,
-    handleHint?: string
+    secretKey: string
 ): string {
     const key = crypto.createHash('sha256').update(secretKey).digest();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const cleanHandle = (handleHint || '').replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
     const payload = JSON.stringify({
         v: codeVerifier,
-        h: cleanHandle || undefined,
         t: Date.now()
     });
     const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
@@ -78,7 +75,7 @@ export function createStatelessOAuth2State(
 export function verifyStatelessOAuth2StatePayload(
     stateToken: string,
     secretKey: string
-): { codeVerifier: string; handleHint?: string } | null {
+): { codeVerifier: string } | null {
     try {
         const parts = stateToken.split('.');
         if (parts.length !== 3) return null;
@@ -90,12 +87,11 @@ export function verifyStatelessOAuth2StatePayload(
         const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
         decipher.setAuthTag(tag);
         const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
-        const parsed = JSON.parse(decrypted) as { v?: string; h?: string; t?: number };
+        const parsed = JSON.parse(decrypted) as { v?: string; t?: number };
         if (!parsed.v || !parsed.t) return null;
         if (Date.now() - parsed.t > 20 * 60 * 1000) return null; // 20 min expiry
         return {
-            codeVerifier: parsed.v,
-            handleHint: parsed.h
+            codeVerifier: parsed.v
         };
     } catch {
         return null;
@@ -108,107 +104,92 @@ export function verifyStatelessOAuth2State(stateToken: string, secretKey: string
 }
 
 /**
- * Creates a short-lived (15 min) encrypted proof token confirming that X's OAuth 2.0 token endpoint
- * (`POST https://api.x.com/2/oauth2/token`) cryptographically verified the user's authorization code.
+ * Encrypts an OAuth 1.0a request token secret with AES-256-GCM (15-min TTL)
+ * so cookies never store raw secrets in plaintext.
  */
-export function createOAuth2VerifiedProof(secretKey: string): string {
-    const key = crypto.createHash('sha256').update(`oauth2_proof:${secretKey}`).digest();
+export function encryptOAuth1Secret(secret: string, signingKey: string): string {
+    const key = crypto.createHash('sha256').update(`oauth1_secret:${signingKey}`).digest();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const payload = JSON.stringify({
-        ok: true,
-        t: Date.now(),
-        n: crypto.randomBytes(8).toString('hex')
-    });
+    const payload = JSON.stringify({ s: secret, t: Date.now() });
     const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
     return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
 }
 
-export function verifyOAuth2VerifiedProof(proofToken: string, secretKey: string): boolean {
+export function decryptOAuth1Secret(token: string, signingKey: string): string | null {
     try {
-        const parts = proofToken.split('.');
-        if (parts.length !== 3) return false;
+        const parts = token.split('.');
+        if (parts.length !== 3) return null;
         const [ivB64, tagB64, dataB64] = parts;
-        const key = crypto.createHash('sha256').update(`oauth2_proof:${secretKey}`).digest();
+        const key = crypto.createHash('sha256').update(`oauth1_secret:${signingKey}`).digest();
         const iv = Buffer.from(ivB64, 'base64url');
         const tag = Buffer.from(tagB64, 'base64url');
         const encrypted = Buffer.from(dataB64, 'base64url');
         const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
         decipher.setAuthTag(tag);
         const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
-        const parsed = JSON.parse(decrypted) as { ok?: boolean; t?: number };
-        if (!parsed.ok || !parsed.t) return false;
-        if (Date.now() - parsed.t > 15 * 60 * 1000) return false; // 15 min expiry
-        return true;
+        const parsed = JSON.parse(decrypted) as { s?: string; t?: number };
+        if (!parsed.s || !parsed.t) return null;
+        if (Date.now() - parsed.t > 15 * 60 * 1000) return null;
+        return parsed.s;
     } catch {
-        return false;
+        return null;
     }
 }
 
 /**
- * Resolves a public X user's numeric ID, canonical username, and display name from their @handle
- * when OAuth 2.0 token exchange succeeds (`200 OK`) but `/2/users/me` returns `403 client-not-enrolled`
- * on Standalone Apps.
+ * Persists an OAuth 1.0a request token secret in Supabase `oauth_pending_tokens`
+ * so callbacks succeed across stateless serverless instances & mobile WebViews.
+ * Safely no-ops if the table has not been migrated yet.
  */
-export async function resolvePublicXUserByHandle(rawHandle: string): Promise<TwitterUser | null> {
-    const clean = rawHandle.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-    if (!clean || clean.length > 30) return null;
-
-    // 1. Try fxtwitter API (fast JSON lookup returning exact numeric X ID, screen_name, and display name)
+export async function persistOAuth1TokenSecret(
+    supabaseAdmin: any,
+    oauthToken: string,
+    oauthTokenSecret: string
+): Promise<void> {
+    if (!supabaseAdmin || !oauthToken || !oauthTokenSecret) return;
     try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        const res = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(clean)}`, {
-            headers: {
-                Accept: 'application/json',
-                'User-Agent': 'pfpuwu/1.0 (https://uwu.meme)'
-            },
-            signal: controller.signal
-        });
-        clearTimeout(timer);
+        const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+        await supabaseAdmin
+            .from('oauth_pending_tokens')
+            .upsert(
+                {
+                    oauth_token: oauthToken,
+                    oauth_token_secret: oauthTokenSecret,
+                    expires_at: expiresAt
+                },
+                { onConflict: 'oauth_token' }
+            );
+    } catch {
+        // Table may not exist before migration; encrypted cookie + in-memory cache still protect the flow.
+    }
+}
 
-        if (res.ok) {
-            const data = await res.json();
-            const u = data?.user;
-            if (u && (u.id || u.screen_name)) {
-                return {
-                    id: String(u.id || `x_${clean}`),
-                    username: String(u.screen_name || clean).toLowerCase().replace(/^@/, ''),
-                    name: String(u.name || u.screen_name || clean),
-                    profileImageUrl: '/unicorn.png'
-                };
-            }
-        }
-    } catch {}
-
-    // 2. Fallback to vxtwitter API
+/**
+ * Reads and deletes a single-use OAuth 1.0a request token secret from `oauth_pending_tokens`.
+ */
+export async function consumeOAuth1TokenSecret(
+    supabaseAdmin: any,
+    oauthToken: string
+): Promise<string | null> {
+    if (!supabaseAdmin || !oauthToken) return null;
     try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        const res = await fetch(`https://api.vxtwitter.com/${encodeURIComponent(clean)}`, {
-            headers: {
-                Accept: 'application/json',
-                'User-Agent': 'pfpuwu/1.0 (https://uwu.meme)'
-            },
-            signal: controller.signal
-        });
-        clearTimeout(timer);
+        const { data, error } = await supabaseAdmin
+            .from('oauth_pending_tokens')
+            .select('oauth_token_secret, expires_at')
+            .eq('oauth_token', oauthToken)
+            .maybeSingle();
 
-        if (res.ok) {
-            const data = await res.json();
-            if (data && (data.user_id || data.user_screen_name || data.name)) {
-                return {
-                    id: String(data.user_id || `x_${clean}`),
-                    username: String(data.user_screen_name || clean).toLowerCase().replace(/^@/, ''),
-                    name: String(data.name || data.user_screen_name || clean),
-                    profileImageUrl: '/unicorn.png'
-                };
-            }
-        }
-    } catch {}
+        // Always delete on read so tokens are strictly single-use
+        await supabaseAdmin.from('oauth_pending_tokens').delete().eq('oauth_token', oauthToken);
 
-    return null;
+        if (error || !data?.oauth_token_secret) return null;
+        if (data.expires_at && Date.parse(data.expires_at) <= Date.now()) return null;
+        return String(data.oauth_token_secret);
+    } catch {
+        return null;
+    }
 }
 
 export function percentEncode(str: string): string {

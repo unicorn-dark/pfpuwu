@@ -62,7 +62,16 @@
     let wasDrawerOpen = false;
     let realtimeChannel: any = null;
     let presenceChannel: any = null;
+    let hasSubscribedRealtime = false;
     let purgeInterval: ReturnType<typeof setInterval>;
+
+    function ensureRealtimeSubscribed() {
+        if (hasSubscribedRealtime) return;
+        hasSubscribedRealtime = true;
+        fetchMessages();
+        subscribeRealtime();
+        subscribePresence();
+    }
 
     function filterLast24Hours(list: ChatMessage[]): ChatMessage[] {
         const cutoff = Date.now() - TTL_24H_MS;
@@ -424,12 +433,17 @@
     }
 
     onMount(() => {
-        fetchMessages();
-        subscribeRealtime();
-        subscribePresence();
+        messages = loadLocalMessages();
+        isLoading = false;
         purgeInterval = setInterval(() => {
             messages = filterLast24Hours(messages);
         }, 30000);
+    });
+
+    $effect(() => {
+        if ($userProfile || $isChatDrawerOpen) {
+            ensureRealtimeSubscribed();
+        }
     });
 
     onDestroy(() => {

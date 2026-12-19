@@ -19,6 +19,8 @@ import { lerp } from '../isometric/isoMath';
 import type { PlayerScore, DiceSeat, DiceDuelSnapshot } from '../activities/diceDuel';
 import type { RouletteSector } from '../activities/rouletteGame';
 import type { PlayerEconomyStats, UwuTransferRecord } from '../economy/worldEconomy';
+import type { PublicShotgunView, DuelLastEvent, ShotgunItem } from '../activities/shotgunDuel';
+import type { ClubFxEvent } from '../activities/clubNeon';
 
 export interface RemotePlayer extends PlayerAvatarState {
     targetX: number;
@@ -27,7 +29,7 @@ export interface RemotePlayer extends PlayerAvatarState {
     zone: 'casino' | 'forest' | 'museum';
 }
 
-export type DojoPvPItem = 'peek' | 'sake';
+export type DojoPvPItem = ShotgunItem;
 
 export interface DojoPvPLobby {
     matchId: string;
@@ -43,87 +45,51 @@ export type DojoPvPEvent =
     | (DojoPvPLobby & { kind: 'pvp_lobby_open' })
     | { kind: 'pvp_lobby_cancel'; matchId: string; hostId: string }
     | {
-          kind: 'pvp_accept';
-          matchId: string;
-          hostId: string;
-          guestId: string;
-          guestUsername: string;
-          guestAvatarUrl: string;
-          wager: number;
-      }
-    | {
-          kind: 'pvp_start';
-          matchId: string;
-          host: { id: string; username: string; avatarUrl: string };
-          guest: { id: string; username: string; avatarUrl: string };
-          wager: number;
-          pot: number;
-          hostHp: number;
-          guestHp: number;
-          turn: 'host' | 'guest';
-          liveCount: number;
-          blankCount: number;
-          totalShells: number;
-          hostItems: DojoPvPItem[];
-          guestItems: DojoPvPItem[];
-      }
-    | {
           kind: 'pvp_aim';
           matchId: string;
           shooterId: string;
           aim: 'opponent' | 'self' | 'none';
       }
     | {
-          kind: 'pvp_action';
+          kind: 'pvp_server_sync';
           matchId: string;
-          actorId: string;
-          action: 'fire' | 'peek' | 'sake';
-          target?: 'host' | 'guest';
-      }
-    | {
-          kind: 'pvp_peek_result';
-          matchId: string;
-          recipientId: string;
-          isLive: boolean;
-      }
-    | {
-          kind: 'pvp_state_update';
-          matchId: string;
-          event: 'shot' | 'reload' | 'sake' | 'peek' | 'end';
-          shooterId?: string;
-          targetId?: string;
-          isLive?: boolean;
-          keepTurn?: boolean;
-          hostHp: number;
-          guestHp: number;
-          turn: 'host' | 'guest';
-          liveCount: number;
-          blankCount: number;
-          shellsRemaining: number;
-          hostItems: DojoPvPItem[];
-          guestItems: DojoPvPItem[];
-          winnerId?: string;
-          reason?: string;
+          view: PublicShotgunView;
+          event?: DuelLastEvent | null;
+          senderId: string;
       }
     | { kind: 'pvp_forfeit'; matchId: string; quitterId: string };
 
 export class WorldNetworkManager {
     private channel: any = null;
+    private globalChannel: any = null;
     private dbChannel: any = null;
-    private channelName = 'uwu_world_lounge_v2';
+    private globalChannelName = 'uwu_world:global_v1';
+    private currentZoneName: 'casino' | 'forest' | 'museum' = 'casino';
     private localUserId: string;
     private localPlayerState: PlayerAvatarState;
     private remotePlayers = new Map<string, RemotePlayer>();
     private peerEconomyStats = new Map<string, PlayerEconomyStats>();
 
     private lastBroadcastTime = 0;
-    private broadcastIntervalMs = 100; // 10Hz network tick (interpolated at 60FPS on clients)
+    private broadcastIntervalMs = 125; // Adaptive: 8Hz when N<=15, 5Hz when N>15, 0Hz idle + 15s keepalive
     private hasInitialPresenceSynced = false;
+    private lastSentPos: {
+        x: number;
+        y: number;
+        dir: IsoDirection;
+        isWalking: boolean;
+        isDancing: boolean;
+        danceMove: DanceMoveType;
+        isSpeaking: boolean;
+        zone: 'casino' | 'forest' | 'museum';
+        sentAt: number;
+    } | null = null;
 
     // Event callbacks
     public onChatReceived: (senderId: string, username: string, text: string) => void = () => {};
     public onEmoteReceived: (senderId: string, emote: string) => void = () => {};
     public onDJTrackChanged: (trackId: number, djUser: string) => void = () => {};
+    public onClubFxReceived: (payload: ClubFxEvent) => void = () => {};
     public onGraffitiPixel: (x: number, y: number, color: string, brush?: number) => void = () => {};
     public onGraffitiSnapshot: (dataUrl: string) => void = () => {};
     public onGraffitiSyncRequested: (requesterId: string) => void = () => {};
@@ -149,86 +115,59 @@ export class WorldNetworkManager {
 
     constructor(localUserId: string, initialPlayer: PlayerAvatarState) {
         this.localUserId = localUserId;
+        this.currentZoneName = (initialPlayer.zone as 'casino' | 'forest' | 'museum') || 'casino';
         this.localPlayerState = {
-            zone: 'casino',
+            zone: this.currentZoneName,
             ...initialPlayer,
             avatarUrl: toCompactAvatarUrl(initialPlayer.avatarUrl)
         };
     }
 
-    public init() {
-        if (typeof window === 'undefined') return;
+    private getGlobalChannel(): any {
+        return this.globalChannel || this.channel;
+    }
 
-        this.channel = supabase.channel(this.channelName, {
+    private getZoneChannelName(zone: 'casino' | 'forest' | 'museum'): string {
+        return `uwu_world:zone_${zone}_v1`;
+    }
+
+    public getAdaptiveBroadcastIntervalMs(zone: 'casino' | 'forest' | 'museum' = this.currentZoneName): number {
+        const zonePeerCount = this.getRemotePlayers(zone).length;
+        return zonePeerCount > 15 ? 200 : 125;
+    }
+
+    private buildPresencePayload() {
+        return {
+            id: this.localUserId,
+            username: this.localPlayerState.username,
+            displayName: this.localPlayerState.displayName,
+            avatarUrl: toCompactAvatarUrl(this.localPlayerState.avatarUrl),
+            x: this.localPlayerState.x,
+            y: this.localPlayerState.y,
+            dir: this.localPlayerState.dir,
+            zone: this.localPlayerState.zone || this.currentZoneName,
+            chips: this.localPlayerState.chips ?? 2500,
+            wins: this.localPlayerState.wins ?? 0,
+            losses: this.localPlayerState.losses ?? 0
+        };
+    }
+
+    private subscribeZoneChannel(zone: 'casino' | 'forest' | 'museum') {
+        if (this.channel) {
+            try {
+                this.channel.unsubscribe();
+            } catch {}
+            this.channel = null;
+        }
+
+        const chName = this.getZoneChannelName(zone);
+        this.channel = supabase.channel(chName, {
             config: {
-                presence: { key: this.localUserId },
                 broadcast: { ack: false, self: false }
             }
         });
 
         this.channel
-            .on('presence', { event: 'sync' }, () => {
-                const isNewArrival = this.hasInitialPresenceSynced;
-                this.hasInitialPresenceSynced = true;
-
-                const presenceState = this.channel.presenceState();
-                const activeIds = new Set<string>();
-                const newlyJoined: string[] = [];
-
-                for (const key of Object.keys(presenceState)) {
-                    const presences = presenceState[key];
-                    if (presences && presences.length > 0) {
-                        const data = presences[0];
-                        if (!data?.id || String(data.id).startsWith('user_') || /^anon\d*$/i.test(data.username || '')) {
-                            continue;
-                        }
-                        activeIds.add(data.id);
-
-                        if (data.id !== this.localUserId) {
-                            if (!this.remotePlayers.has(data.id)) {
-                                this.remotePlayers.set(data.id, {
-                                    id: data.id,
-                                    username: data.username || 'player',
-                                    displayName: data.displayName,
-                                    avatarUrl: data.avatarUrl || '/unicorn.png',
-                                    x: data.x || 16.0,
-                                    y: data.y || 16.5,
-                                    targetX: data.x || 16.0,
-                                    targetY: data.y || 16.5,
-                                    dir: data.dir || 'SE',
-                                    isWalking: false,
-                                    isDancing: false,
-                                    danceMove: 'disco',
-                                    isSpeaking: false,
-                                    walkAnimTick: 0,
-                                    chips: data.chips ?? 2500,
-                                    wins: data.wins ?? 0,
-                                    losses: data.losses ?? 0,
-                                    zone: data.zone || 'casino',
-                                    lastNetworkTs: Date.now()
-                                });
-                                newlyJoined.push(data.id);
-                            } else {
-                                const existing = this.remotePlayers.get(data.id)!;
-                                if (data.zone) existing.zone = data.zone;
-                            }
-                        }
-                    }
-                }
-
-                for (const [id] of this.remotePlayers.entries()) {
-                    if (!activeIds.has(id)) {
-                        this.remotePlayers.delete(id);
-                        this.onPeerLeft(id);
-                    }
-                }
-
-                for (const peerId of newlyJoined) {
-                    this.onPeerJoined(peerId, isNewArrival);
-                }
-
-                this.onOnlineCountChanged(this.remotePlayers.size + 1);
-            })
             .on('broadcast', { event: 'pos' }, ({ payload }: any) => {
                 if (!payload || payload.id === this.localUserId) return;
                 if (String(payload.id).startsWith('user_') || /^anon\d*$/i.test(payload.username || '')) return;
@@ -269,7 +208,7 @@ export class WorldNetworkManager {
                         chips: payload.chips ?? 2500,
                         wins: payload.wins ?? 0,
                         losses: payload.losses ?? 0,
-                        zone: payload.zone || 'casino',
+                        zone: payload.zone || zone,
                         lastNetworkTs: Date.now()
                     });
                     this.onPeerJoined(payload.id, this.hasInitialPresenceSynced);
@@ -281,29 +220,17 @@ export class WorldNetworkManager {
                 const p = this.remotePlayers.get(payload.id);
                 const senderName = payload.username || p?.username || 'player';
                 this.onChatReceived(payload.id, senderName, payload.text);
-
                 if (p) {
-                    p.speechBubble = {
-                        text: payload.text,
-                        expiresAt: Date.now() + 6500
-                    };
+                    p.speechBubble = { text: payload.text, expiresAt: Date.now() + 6500 };
                 }
             })
             .on('broadcast', { event: 'emote' }, ({ payload }: any) => {
                 if (!payload) return;
                 this.onEmoteReceived(payload.id, payload.emote);
-
                 const p = this.remotePlayers.get(payload.id);
                 if (p) {
-                    p.currentEmote = {
-                        icon: payload.emote,
-                        expiresAt: Date.now() + 5000
-                    };
+                    p.currentEmote = { icon: payload.emote, expiresAt: Date.now() + 5000 };
                 }
-            })
-            .on('broadcast', { event: 'dj_track' }, ({ payload }: any) => {
-                if (!payload) return;
-                this.onDJTrackChanged(payload.trackId, payload.djUser);
             })
             .on('broadcast', { event: 'graffiti_pixel' }, ({ payload }: any) => {
                 if (!payload) return;
@@ -316,18 +243,6 @@ export class WorldNetworkManager {
             .on('broadcast', { event: 'graffiti_request' }, ({ payload }: any) => {
                 if (!payload || !payload.requesterId || payload.requesterId === this.localUserId) return;
                 this.onGraffitiSyncRequested(payload.requesterId);
-            })
-            .on('broadcast', { event: 'forest_event' }, ({ payload }: any) => {
-                if (!payload) return;
-                this.onForestEventReceived(payload);
-            })
-            .on('broadcast', { event: 'museum_event' }, ({ payload }: any) => {
-                if (!payload) return;
-                this.onMuseumEventReceived(payload);
-            })
-            .on('broadcast', { event: 'dojo_pvp' }, ({ payload }: any) => {
-                if (!payload) return;
-                this.onDojoPvPReceived(payload as DojoPvPEvent);
             })
             .on('broadcast', { event: 'dice_state_sync' }, ({ payload }: any) => {
                 if (!payload || !payload.snapshot) return;
@@ -348,6 +263,144 @@ export class WorldNetworkManager {
             .on('broadcast', { event: 'roulette_spin' }, ({ payload }: any) => {
                 if (!payload) return;
                 this.onRouletteSpinResult(payload.winner);
+            })
+            .on('broadcast', { event: 'webrtc_signal' }, ({ payload }: any) => {
+                if (!payload || payload.to !== this.localUserId) return;
+                this.onWebRTCSignal(payload.from, payload.data);
+            });
+
+        this.channel.subscribe((status: string) => {
+            if (status === 'SUBSCRIBED') {
+                if (zone === 'casino') {
+                    this.channel?.send({
+                        type: 'broadcast',
+                        event: 'graffiti_request',
+                        payload: { requesterId: this.localUserId }
+                    });
+                }
+                this.broadcastPosition(
+                    this.localPlayerState.x,
+                    this.localPlayerState.y,
+                    this.localPlayerState.dir,
+                    this.localPlayerState.isWalking,
+                    this.localPlayerState.isDancing,
+                    this.localPlayerState.isSpeaking,
+                    this.localPlayerState.danceMove || 'disco',
+                    true,
+                    zone
+                );
+            }
+        });
+    }
+
+    public setZone(nextZone: 'casino' | 'forest' | 'museum') {
+        if (this.currentZoneName === nextZone && this.channel) return;
+        this.currentZoneName = nextZone;
+        this.localPlayerState.zone = nextZone;
+        this.lastSentPos = null;
+        this.lastBroadcastTime = 0;
+        if (typeof window === 'undefined') return;
+        if (this.globalChannel) {
+            this.subscribeZoneChannel(nextZone);
+            try {
+                void this.globalChannel.track(this.buildPresencePayload());
+            } catch {}
+        }
+    }
+
+    public init() {
+        if (typeof window === 'undefined') return;
+
+        // Tier 1: Lightweight Global Presence + rare room-wide events channel
+        this.globalChannel = supabase.channel(this.globalChannelName, {
+            config: {
+                presence: { key: this.localUserId },
+                broadcast: { ack: false, self: false }
+            }
+        });
+
+        this.globalChannel
+            .on('presence', { event: 'sync' }, () => {
+                const isNewArrival = this.hasInitialPresenceSynced;
+                this.hasInitialPresenceSynced = true;
+
+                const presenceState = this.globalChannel.presenceState();
+                const activeIds = new Set<string>();
+                const newlyJoined: string[] = [];
+
+                for (const key of Object.keys(presenceState)) {
+                    const presences = presenceState[key];
+                    if (presences && presences.length > 0) {
+                        const data = presences[0];
+                        if (!data?.id || String(data.id).startsWith('user_') || /^anon\d*$/i.test(data.username || '')) {
+                            continue;
+                        }
+                        activeIds.add(data.id);
+
+                        if (data.id !== this.localUserId) {
+                            if (!this.remotePlayers.has(data.id)) {
+                                this.remotePlayers.set(data.id, {
+                                    id: data.id,
+                                    username: data.username || 'player',
+                                    displayName: data.displayName,
+                                    avatarUrl: data.avatarUrl || '/unicorn.png',
+                                    x: data.x ?? 11.0,
+                                    y: data.y ?? 11.0,
+                                    targetX: data.x ?? 11.0,
+                                    targetY: data.y ?? 11.0,
+                                    dir: data.dir || 'SE',
+                                    isWalking: false,
+                                    isDancing: false,
+                                    danceMove: 'disco',
+                                    isSpeaking: false,
+                                    walkAnimTick: 0,
+                                    chips: data.chips ?? 2500,
+                                    wins: data.wins ?? 0,
+                                    losses: data.losses ?? 0,
+                                    zone: data.zone || 'casino',
+                                    lastNetworkTs: Date.now()
+                                });
+                                newlyJoined.push(data.id);
+                            } else {
+                                const existing = this.remotePlayers.get(data.id)!;
+                                if (data.zone) existing.zone = data.zone;
+                            }
+                        }
+                    }
+                }
+
+                for (const [id] of this.remotePlayers.entries()) {
+                    if (!activeIds.has(id)) {
+                        this.remotePlayers.delete(id);
+                        this.onPeerLeft(id);
+                    }
+                }
+
+                for (const peerId of newlyJoined) {
+                    this.onPeerJoined(peerId, isNewArrival);
+                }
+
+                this.onOnlineCountChanged(this.remotePlayers.size + 1);
+            })
+            .on('broadcast', { event: 'dj_track' }, ({ payload }: any) => {
+                if (!payload) return;
+                this.onDJTrackChanged(payload.trackId, payload.djUser);
+            })
+            .on('broadcast', { event: 'club_fx' }, ({ payload }: any) => {
+                if (!payload) return;
+                this.onClubFxReceived(payload as ClubFxEvent);
+            })
+            .on('broadcast', { event: 'forest_event' }, ({ payload }: any) => {
+                if (!payload) return;
+                this.onForestEventReceived(payload);
+            })
+            .on('broadcast', { event: 'museum_event' }, ({ payload }: any) => {
+                if (!payload) return;
+                this.onMuseumEventReceived(payload);
+            })
+            .on('broadcast', { event: 'dojo_pvp' }, ({ payload }: any) => {
+                if (!payload) return;
+                this.onDojoPvPReceived(payload as DojoPvPEvent);
             })
             .on('broadcast', { event: 'casino_jackpot' }, ({ payload }: any) => {
                 if (!payload) return;
@@ -371,35 +424,16 @@ export class WorldNetworkManager {
             .on('broadcast', { event: 'uwu_transfer' }, ({ payload }: any) => {
                 if (!payload || !payload.record) return;
                 this.onUwuTransferReceived(payload.record);
-            })
-            .on('broadcast', { event: 'webrtc_signal' }, ({ payload }: any) => {
-                if (!payload || payload.to !== this.localUserId) return;
-                this.onWebRTCSignal(payload.from, payload.data);
             });
 
-        this.channel.subscribe(async (status: string) => {
+        this.globalChannel.subscribe(async (status: string) => {
             if (status === 'SUBSCRIBED') {
-                await this.channel.track({
-                    id: this.localUserId,
-                    username: this.localPlayerState.username,
-                    displayName: this.localPlayerState.displayName,
-                    avatarUrl: toCompactAvatarUrl(this.localPlayerState.avatarUrl),
-                    x: this.localPlayerState.x,
-                    y: this.localPlayerState.y,
-                    dir: this.localPlayerState.dir,
-                    zone: this.localPlayerState.zone || 'casino',
-                    chips: this.localPlayerState.chips ?? 2500,
-                    wins: this.localPlayerState.wins ?? 0,
-                    losses: this.localPlayerState.losses ?? 0
-                });
-                // Request authoritative graffiti wall snapshot from any existing peers in the room
-                this.channel.send({
-                    type: 'broadcast',
-                    event: 'graffiti_request',
-                    payload: { requesterId: this.localUserId }
-                });
+                await this.globalChannel.track(this.buildPresencePayload());
             }
         });
+
+        // Tier 2: Active zone channel for movement, chat, emotes, table sync & WebRTC signaling
+        this.subscribeZoneChannel(this.currentZoneName);
     }
 
     public broadcastPosition(
@@ -423,10 +457,30 @@ export class WorldNetworkManager {
         this.localPlayerState.zone = zone;
 
         const now = Date.now();
+        this.broadcastIntervalMs = this.getAdaptiveBroadcastIntervalMs(zone);
         if (!force && now - this.lastBroadcastTime < this.broadcastIntervalMs) {
             return;
         }
+
+        // Dirty/delta check: suppress idle duplicate frames (send only on meaningful change or 15s keepalive)
+        if (!force && this.lastSentPos) {
+            const p = this.lastSentPos;
+            const unchanged =
+                Math.abs(x - p.x) <= 0.02 &&
+                Math.abs(y - p.y) <= 0.02 &&
+                dir === p.dir &&
+                isWalking === p.isWalking &&
+                isDancing === p.isDancing &&
+                danceMove === p.danceMove &&
+                isSpeaking === p.isSpeaking &&
+                zone === p.zone;
+            if (unchanged && now - p.sentAt < 15000) {
+                return;
+            }
+        }
+
         this.lastBroadcastTime = now;
+        this.lastSentPos = { x, y, dir, isWalking, isDancing, danceMove, isSpeaking, zone, sentAt: now };
 
         if (this.channel) {
             const payload: Record<string, any> = {
@@ -461,8 +515,9 @@ export class WorldNetworkManager {
         this.localPlayerState.wins = stats.wins;
         this.localPlayerState.losses = stats.losses;
 
-        if (!this.channel) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch) return;
+        ch.send({
             type: 'broadcast',
             event: 'stats_sync',
             payload: {
@@ -475,8 +530,9 @@ export class WorldNetworkManager {
     }
 
     public broadcastUwuTransfer(record: UwuTransferRecord) {
-        if (!this.channel) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch) return;
+        ch.send({
             type: 'broadcast',
             event: 'uwu_transfer',
             payload: { record }
@@ -519,11 +575,22 @@ export class WorldNetworkManager {
     }
 
     public broadcastDJTrack(trackId: number, djUser: string) {
-        if (!this.channel) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch) return;
+        ch.send({
             type: 'broadcast',
             event: 'dj_track',
             payload: { trackId, djUser }
+        });
+    }
+
+    public broadcastClubFx(payload: ClubFxEvent) {
+        const ch = this.getGlobalChannel();
+        if (!ch) return;
+        ch.send({
+            type: 'broadcast',
+            event: 'club_fx',
+            payload
         });
     }
 
@@ -546,8 +613,9 @@ export class WorldNetworkManager {
     }
 
     public broadcastForestEvent(payload: any) {
-        if (!this.channel || !payload) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch || !payload) return;
+        ch.send({
             type: 'broadcast',
             event: 'forest_event',
             payload
@@ -555,8 +623,9 @@ export class WorldNetworkManager {
     }
 
     public broadcastMuseumEvent(payload: any) {
-        if (!this.channel || !payload) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch || !payload) return;
+        ch.send({
             type: 'broadcast',
             event: 'museum_event',
             payload
@@ -609,8 +678,9 @@ export class WorldNetworkManager {
     }
 
     public broadcastCasinoJackpot(username: string, game: string, amount: number) {
-        if (!this.channel) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch) return;
+        ch.send({
             type: 'broadcast',
             event: 'casino_jackpot',
             payload: { username, game, amount }
@@ -618,8 +688,9 @@ export class WorldNetworkManager {
     }
 
     public broadcastDojoPvP(payload: DojoPvPEvent) {
-        if (!this.channel) return;
-        this.channel.send({
+        const ch = this.getGlobalChannel();
+        if (!ch) return;
+        ch.send({
             type: 'broadcast',
             event: 'dojo_pvp',
             payload
@@ -709,8 +780,16 @@ export class WorldNetworkManager {
 
     public destroy() {
         if (this.channel) {
-            this.channel.unsubscribe();
+            try {
+                this.channel.unsubscribe();
+            } catch {}
             this.channel = null;
+        }
+        if (this.globalChannel) {
+            try {
+                this.globalChannel.unsubscribe();
+            } catch {}
+            this.globalChannel = null;
         }
         if (this.dbChannel) {
             try {

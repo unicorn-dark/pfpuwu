@@ -229,6 +229,19 @@ export function drawZoneAtmosphere(
             ctx.closePath();
             ctx.fill();
         }
+    } else if (zone === 'museum') {
+        // Warm angled gallery skylight shafts
+        ctx.fillStyle = 'rgba(255, 232, 168, 0.042)';
+        for (let i = 0; i < 2; i++) {
+            const bx = width * (0.2 + i * 0.42);
+            ctx.beginPath();
+            ctx.moveTo(bx, 0);
+            ctx.lineTo(bx + 90, 0);
+            ctx.lineTo(bx + 250, height);
+            ctx.lineTo(bx + 120, height);
+            ctx.closePath();
+            ctx.fill();
+        }
     }
     ctx.restore();
 

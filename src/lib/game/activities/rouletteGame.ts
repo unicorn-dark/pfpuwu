@@ -7,6 +7,8 @@
  * - Cryptographically unbiased random slot draw (window.crypto.getRandomValues fallback to Math.random)
  */
 
+import { CASINO_ROULETTE_MATS } from '../isometric/stationRegistry';
+
 export interface RouletteSector {
     id: string;
     name: string;
@@ -31,12 +33,12 @@ export interface RouletteSector {
  */
 export const ROULETTE_SECTORS: RouletteSector[] = [
     { id: 'rug', name: 'House Zero (Rug)', icon: '\u{1F480}', multiplier: 0, weight: 12, color: '#1f2937', bettable: false, tile: { x: -1, y: -1 } },
-    { id: 'pepe', name: 'Pepe The Frog', icon: '\u{1F438}', multiplier: 3, weight: 30, color: '#00cc66', bettable: true, tile: { x: 18, y: 14 } },
-    { id: 'doge', name: 'Doge Coin', icon: '\u{1F415}', multiplier: 4, weight: 22, color: '#e6b800', bettable: true, tile: { x: 19, y: 14 } },
-    { id: 'moon', name: 'To The Moon', icon: '\u{1F680}', multiplier: 6, weight: 15, color: '#ff3333', bettable: true, tile: { x: 20, y: 14 } },
-    { id: 'diamond', name: 'Diamond Hands', icon: '\u{1F48E}', multiplier: 8, weight: 11, color: '#3399ff', bettable: true, tile: { x: 18, y: 15 } },
-    { id: 'chad', name: 'Gigachad', icon: '\u{1F5FF}', multiplier: 12, weight: 7, color: '#9933ff', bettable: true, tile: { x: 19, y: 15 } },
-    { id: 'uwu', name: 'Golden UwU Jackpot', icon: '\u{1F984}', multiplier: 25, weight: 3, color: '#ff00aa', bettable: true, tile: { x: 20, y: 15 } }
+    { id: 'pepe', name: 'Pepe The Frog', icon: '\u{1F438}', multiplier: 3, weight: 30, color: '#00cc66', bettable: true, tile: { ...CASINO_ROULETTE_MATS.pepe } },
+    { id: 'doge', name: 'Doge Coin', icon: '\u{1F415}', multiplier: 4, weight: 22, color: '#e6b800', bettable: true, tile: { ...CASINO_ROULETTE_MATS.doge } },
+    { id: 'moon', name: 'To The Moon', icon: '\u{1F680}', multiplier: 6, weight: 15, color: '#ff3333', bettable: true, tile: { ...CASINO_ROULETTE_MATS.moon } },
+    { id: 'diamond', name: 'Diamond Hands', icon: '\u{1F48E}', multiplier: 8, weight: 11, color: '#3399ff', bettable: true, tile: { ...CASINO_ROULETTE_MATS.diamond } },
+    { id: 'chad', name: 'Gigachad', icon: '\u{1F5FF}', multiplier: 12, weight: 7, color: '#9933ff', bettable: true, tile: { ...CASINO_ROULETTE_MATS.chad } },
+    { id: 'uwu', name: 'Golden UwU Jackpot', icon: '\u{1F984}', multiplier: 25, weight: 3, color: '#ff00aa', bettable: true, tile: { ...CASINO_ROULETTE_MATS.uwu } }
 ];
 
 export const BETTABLE_ROULETTE_SECTORS = ROULETTE_SECTORS.filter((s) => s.bettable);
@@ -65,29 +67,36 @@ export class RouletteGameManager {
     public history: RouletteSector[] = [];
     public countdownSeconds = 30;
     private timerId: number | null = null;
+    private active = true;
 
     public onStateChanged: () => void = () => {};
     public onSpinStarted: () => void = () => {};
-    public onSpinFinished: (winner: RouletteSector) => void = () => {};
+    public onSpinFinished: (winner: RouletteSector, isRemoteSync: boolean) => void = () => {};
 
     constructor() {
         this.startTimer();
     }
 
+    public setActive(active: boolean) {
+        this.active = active;
+    }
+
     private startTimer() {
         if (typeof window === 'undefined') return;
         this.timerId = window.setInterval(() => {
+            if (!this.active) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
             if (!this.isSpinning) {
                 this.countdownSeconds--;
                 this.onStateChanged();
                 if (this.countdownSeconds <= 0) {
-                    this.spin();
+                    this.spin(undefined, false);
                 }
             }
         }, 1000);
     }
 
-    public spin(forcedSectorIndex?: number) {
+    public spin(forcedSectorIndex?: number, isRemoteSync = false) {
         if (this.isSpinning) return;
 
         this.isSpinning = true;
@@ -132,7 +141,7 @@ export class RouletteGameManager {
                 this.isSpinning = false;
                 this.winningSector = ROULETTE_SECTORS[targetIndex];
                 this.history = [this.winningSector, ...this.history.slice(0, 7)];
-                this.onSpinFinished(this.winningSector);
+                this.onSpinFinished(this.winningSector, isRemoteSync);
                 this.onStateChanged();
             }
         };

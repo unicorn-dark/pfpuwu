@@ -23,6 +23,7 @@ export interface AppDefinition {
     minHeight: number;
     route: string;
     badge?: string;
+    initialMaximized?: boolean;
 }
 
 export const APP_REGISTRY: AppDefinition[] = [
@@ -111,12 +112,13 @@ export const APP_REGISTRY: AppDefinition[] = [
         id: 'uwu-world',
         title: 'UwU World (MMO)',
         icon: '🕹️',
-        defaultWidth: 960,
-        defaultHeight: 680,
+        defaultWidth: 1280,
+        defaultHeight: 820,
         minWidth: 360,
         minHeight: 400,
         route: '/world',
-        badge: 'MMO'
+        badge: 'MMO',
+        initialMaximized: true
     }
 ];
 

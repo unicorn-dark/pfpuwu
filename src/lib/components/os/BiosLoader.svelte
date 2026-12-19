@@ -137,7 +137,7 @@
         return newHtml;
     };
 
-    import { ALL_TRAIT_SRC_PATHS, getCachedTraitImage } from "$lib/utils/traits";
+    import { getCachedTraitImage } from "$lib/utils/traits";
 
     let displayHtml = $state(generateFrame(false));
     let glitchInterval: any;
@@ -150,31 +150,6 @@
         "/traits/horn/classic.png"
     ];
 
-    function scheduleBackgroundTraitWarm() {
-        if (typeof window === "undefined") return;
-        const remaining = ALL_TRAIT_SRC_PATHS.filter((s) => !CORE_BOOT_TRAITS.includes(s));
-        let cursor = 0;
-        const warmChunk = () => {
-            const end = Math.min(cursor + 6, remaining.length);
-            for (let i = cursor; i < end; i++) {
-                void getCachedTraitImage(remaining[i]);
-            }
-            cursor = end;
-            if (cursor < remaining.length) {
-                if ("requestIdleCallback" in window) {
-                    (window as any).requestIdleCallback(warmChunk, { timeout: 2500 });
-                } else {
-                    setTimeout(warmChunk, 120);
-                }
-            }
-        };
-        if ("requestIdleCallback" in window) {
-            (window as any).requestIdleCallback(warmChunk, { timeout: 1500 });
-        } else {
-            setTimeout(warmChunk, 400);
-        }
-    }
-
     function finishBoot() {
         if (bootCompleted) return;
         bootCompleted = true;
@@ -182,7 +157,6 @@
             clearInterval(glitchInterval);
             glitchInterval = null;
         }
-        scheduleBackgroundTraitWarm();
         isBooting.set(false);
     }
 
@@ -206,7 +180,7 @@
 
         lines = [
             ...lines,
-            `[OK] Core subsystems online (${ALL_TRAIT_SRC_PATHS.length} traits lazy-queued).`,
+            `[OK] Core subsystems online (on-demand 256px traits ready).`,
             "Starting Desktop Environment..."
         ];
 

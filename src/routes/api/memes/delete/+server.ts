@@ -2,11 +2,12 @@ import { json } from "@sveltejs/kit";
 import { env as privateEnv } from "$env/dynamic/private";
 import { env as publicEnv } from "$env/dynamic/public";
 import { createClient } from "@supabase/supabase-js";
+import { verifyAdminCookieValue } from "$lib/server/adminAuth";
 
 export async function POST({ request, cookies }) {
-  // 1. Verify Admin Authentication
+  // 1. Verify Admin Authentication (HMAC cookie, fails closed if secret unset)
   const token = cookies.get("uwu_editor_token");
-  if (token !== privateEnv.ADMIN_PASSWORD) {
+  if (!verifyAdminCookieValue(token, privateEnv.ADMIN_PASSWORD)) {
     return json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -14,11 +15,14 @@ export async function POST({ request, cookies }) {
     const { meme_id } = await request.json();
     if (!meme_id) return json({ error: "Missing meme_id" }, { status: 400 });
 
+    const supabaseUrl = privateEnv.SUPABASE_URL || publicEnv.PUBLIC_SUPABASE_URL;
+    const serviceKey = privateEnv.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseUrl || !serviceKey) {
+      return json({ error: "Server storage not configured" }, { status: 500 });
+    }
+
     // 2. Initialize Supabase (Use Service Role to bypass RLS for deletion)
-    const supabase = createClient(
-      publicEnv.PUBLIC_SUPABASE_URL,
-      privateEnv.SUPABASE_SERVICE_ROLE_KEY,
-    );
+    const supabase = createClient(supabaseUrl, serviceKey);
 
     // 3. Fetch the meme to get the URL for the log
     const { data: meme, error: fetchErr } = await supabase

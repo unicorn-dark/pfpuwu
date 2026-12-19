@@ -4,7 +4,8 @@
         APP_REGISTRY,
         activeWindows,
         openWindow,
-        openChatDrawer
+        openChatDrawer,
+        highestZIndex
     } from "$lib/stores/os";
     import { initAuth } from "$lib/stores/auth";
     import Window from "./Window.svelte";
@@ -193,6 +194,7 @@
                     isMinimized={win.isMinimized}
                     minWidth={appDef?.minWidth || 250}
                     minHeight={appDef?.minHeight || 150}
+                    initialMaximized={appDef?.initialMaximized ?? false}
                 >
                     {#if win.id === "pfp-app"}
                         <div class="app-content">
@@ -248,7 +250,10 @@
                         <div class="app-content">
                             {#if loadedAsyncApps["uwu-world"]}
                                 {@const WorldComp = loadedAsyncApps["uwu-world"]}
-                                <WorldComp isMinimized={win.isMinimized} />
+                                <WorldComp
+                                    isMinimized={win.isMinimized}
+                                    isFocused={win.zIndex === $highestZIndex}
+                                />
                             {:else}
                                 <div class="app-chunk-loading">⌛ Entering UwU World (MMO)...</div>
                             {/if}

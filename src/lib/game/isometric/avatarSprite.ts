@@ -6,6 +6,7 @@
 
 import { gridToScreen, type IsoDirection } from './isoMath';
 import { decodeAvatarTraitsUrl, getTraitLayerPaths } from '$lib/utils/avatar';
+import { getCachedTraitImage } from '$lib/utils/traits';
 
 export type DanceMoveType = 'disco' | 'spin' | 'robot' | 'wave' | 'windmill' | 'headbang';
 
@@ -39,9 +40,20 @@ export interface PlayerAvatarState {
     zone?: 'casino' | 'forest' | 'museum';
 }
 
+const MAX_AVATAR_CACHE = 64;
 const avatarDrawableCache = new Map<string, HTMLCanvasElement | HTMLImageElement>();
 const loadingUrls = new Set<string>();
 let cachedDealerDataUrl = '';
+
+function setBoundedCache<T>(map: Map<string, T>, key: string, value: T, max = MAX_AVATAR_CACHE): void {
+    if (map.has(key)) {
+        map.delete(key);
+    } else if (map.size >= max) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+}
 
 const DEALER_TRAIT_LAYERS = [
     '/traits/body/classic.png',
@@ -72,6 +84,9 @@ const avatarDataUrlCache = new Map<string, string>();
 const avatarDataUrlInflight = new Map<string, Promise<string>>();
 
 function loadRawImage(src: string): Promise<HTMLImageElement | null> {
+    if (src.startsWith('/traits/')) {
+        return getCachedTraitImage(src);
+    }
     return new Promise((resolve) => {
         const img = new Image();
         img.crossOrigin = 'anonymous';
@@ -99,7 +114,7 @@ async function buildTransparentCompositeCanvas(layerUrls: string[], cacheKey: st
                 for (const img of valid) {
                     ctx.drawImage(img, 0, 0, 128, 128);
                 }
-                avatarDrawableCache.set(cacheKey, c);
+                setBoundedCache(avatarDrawableCache, cacheKey, c);
                 if (isDealer) {
                     cachedDealerDataUrl = c.toDataURL('image/png');
                 }
@@ -214,8 +229,8 @@ async function buildCompositeDataUrl(layerUrls: string[], cacheKey: string): Pro
                         ctx.drawImage(img, 0, 0, 128, 128);
                     }
                     const dataUrl = c.toDataURL('image/png');
-                    avatarDataUrlCache.set(cacheKey, dataUrl);
-                    avatarDrawableCache.set(cacheKey, c);
+                    setBoundedCache(avatarDataUrlCache, cacheKey, dataUrl);
+                    setBoundedCache(avatarDrawableCache, cacheKey, c);
                     return dataUrl;
                 }
             }
@@ -267,8 +282,8 @@ export async function getTransparentAvatarDataUrl(url?: string | null): Promise<
             try {
                 const clean = stripBackgroundAndRingToCanvas(img);
                 const dataUrl = clean.toDataURL('image/png');
-                avatarDataUrlCache.set(url, dataUrl);
-                avatarDrawableCache.set(url, clean);
+                setBoundedCache(avatarDataUrlCache, url, dataUrl);
+                setBoundedCache(avatarDrawableCache, url, clean);
                 return dataUrl;
             } catch {}
         }
@@ -322,7 +337,7 @@ export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImage
         img.crossOrigin = 'anonymous';
         img.onload = () => {
             const cleanCanvas = stripBackgroundAndRingToCanvas(img);
-            avatarDrawableCache.set(url, cleanCanvas);
+            setBoundedCache(avatarDrawableCache, url, cleanCanvas);
         };
         img.src = url;
     }

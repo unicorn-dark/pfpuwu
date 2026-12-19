@@ -1,5 +1,6 @@
 // src/lib/utils/audio.ts
 import { writable, get } from 'svelte/store';
+import { audioHub } from '$lib/game/audio/audioHub';
 
 export type SoundPackId = 'mechanical' | 'crystal' | 'retro98' | 'wooden';
 
@@ -88,6 +89,7 @@ if (typeof window !== 'undefined') {
         try {
             localStorage.setItem(LS_VOL, String(v));
         } catch {}
+        audioHub.setMasterVolume(v);
         if (masterGain && audioCtx) {
             masterGain.gain.setTargetAtTime(v, audioCtx.currentTime, 0.015);
         }
@@ -134,31 +136,26 @@ function buildNoiseBuffer(ctx: AudioContext, seconds: number, kind: 'white' | 'p
 
 const initAudio = (): AudioContext | null => {
     if (typeof window === 'undefined') return null;
-    if (!audioCtx) {
-        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
-        if (!Ctx) return null;
-        audioCtx = new Ctx();
+    const shared = audioHub.getContext();
+    if (!shared) return null;
 
+    if (audioCtx !== shared) {
+        audioCtx = shared;
         masterGain = audioCtx.createGain();
         masterGain.gain.value = get(soundVolume);
 
-        const compressor = audioCtx.createDynamicsCompressor();
-        compressor.threshold.setValueAtTime(-16, audioCtx.currentTime);
-        compressor.knee.setValueAtTime(12, audioCtx.currentTime);
-        compressor.ratio.setValueAtTime(6, audioCtx.currentTime);
-        compressor.attack.setValueAtTime(0.002, audioCtx.currentTime);
-        compressor.release.setValueAtTime(0.08, audioCtx.currentTime);
-
-        masterGain.connect(compressor);
-        compressor.connect(audioCtx.destination);
+        const uiBus = audioHub.uiBus;
+        if (uiBus) {
+            masterGain.connect(uiBus);
+        } else {
+            masterGain.connect(audioCtx.destination);
+        }
 
         whiteNoiseBuf = buildNoiseBuffer(audioCtx, 0.06, 'white');
         pinkNoiseBuf = buildNoiseBuffer(audioCtx, 0.08, 'pink');
         velvetNoiseBuf = buildNoiseBuffer(audioCtx, 0.05, 'velvet');
     }
-    if (audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-    }
+    audioHub.unlock();
     return audioCtx;
 };
 

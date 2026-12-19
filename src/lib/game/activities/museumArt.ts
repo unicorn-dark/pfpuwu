@@ -12,6 +12,7 @@
 
 import { supabase } from '$lib/supabaseClient';
 import { toCompactAvatarUrl, encodeAvatarTraitsUrl } from '$lib/utils/avatar';
+import { MUSEUM_PEDESTAL_LOCATIONS, type MuseumPedestalLocation } from '../isometric/stationRegistry';
 
 export const MUSEUM_CURATOR_ADMIN = '0xsha3';
 export const MUSEUM_SPOT_COUNT = 25;
@@ -58,49 +59,8 @@ export interface MuseumStateSnapshot {
     artworksById: Record<string, ArtworkItem>; // Global artwork vault so no piece is ever lost
 }
 
-export interface MuseumPedestalMeta {
-    spotNumber: number;
-    wingName: string;
-    x: number;
-    y: number;
-}
-
-export const MUSEUM_PEDESTAL_LOCATIONS: MuseumPedestalMeta[] = [
-    // Wing 1: NW Renaissance Hall (Spots #1 - #5)
-    { spotNumber: 1, wingName: 'NW Renaissance Hall', x: 5.5, y: 5.5 },
-    { spotNumber: 2, wingName: 'NW Renaissance Hall', x: 9.5, y: 5.5 },
-    { spotNumber: 3, wingName: 'NW Renaissance Hall', x: 13.5, y: 5.5 },
-    { spotNumber: 4, wingName: 'NW Renaissance Hall', x: 5.5, y: 9.5 },
-    { spotNumber: 5, wingName: 'NW Renaissance Hall', x: 9.5, y: 9.5 },
-
-    // Wing 2: NE Voxel Pavilion (Spots #6 - #10)
-    { spotNumber: 6, wingName: 'NE Voxel Pavilion', x: 18.5, y: 5.5 },
-    { spotNumber: 7, wingName: 'NE Voxel Pavilion', x: 22.5, y: 5.5 },
-    { spotNumber: 8, wingName: 'NE Voxel Pavilion', x: 26.5, y: 5.5 },
-    { spotNumber: 9, wingName: 'NE Voxel Pavilion', x: 22.5, y: 9.5 },
-    { spotNumber: 10, wingName: 'NE Voxel Pavilion', x: 26.5, y: 9.5 },
-
-    // Wing 3: Central Grand Rotunda (Spots #11 - #15)
-    { spotNumber: 11, wingName: 'Central Grand Rotunda', x: 16.0, y: 11.5 },
-    { spotNumber: 12, wingName: 'Central Grand Rotunda', x: 11.5, y: 14.0 },
-    { spotNumber: 13, wingName: 'Central Grand Rotunda', x: 20.5, y: 14.0 },
-    { spotNumber: 14, wingName: 'Central Grand Rotunda', x: 11.5, y: 18.5 },
-    { spotNumber: 15, wingName: 'Central Grand Rotunda', x: 20.5, y: 18.5 },
-
-    // Wing 4: SW Contemporary Wing (Spots #16 - #20)
-    { spotNumber: 16, wingName: 'SW Contemporary Wing', x: 5.5, y: 21.5 },
-    { spotNumber: 17, wingName: 'SW Contemporary Wing', x: 9.5, y: 21.5 },
-    { spotNumber: 18, wingName: 'SW Contemporary Wing', x: 5.5, y: 25.5 },
-    { spotNumber: 19, wingName: 'SW Contemporary Wing', x: 9.5, y: 25.5 },
-    { spotNumber: 20, wingName: 'SW Contemporary Wing', x: 13.5, y: 25.5 },
-
-    // Wing 5: SE Digital & Holo Wing (Spots #21 - #25)
-    { spotNumber: 21, wingName: 'SE Digital & Holo Wing', x: 22.5, y: 21.5 },
-    { spotNumber: 22, wingName: 'SE Digital & Holo Wing', x: 26.5, y: 21.5 },
-    { spotNumber: 23, wingName: 'SE Digital & Holo Wing', x: 18.5, y: 25.5 },
-    { spotNumber: 24, wingName: 'SE Digital & Holo Wing', x: 22.5, y: 25.5 },
-    { spotNumber: 25, wingName: 'SE Digital & Holo Wing', x: 26.5, y: 25.5 }
-];
+export type MuseumPedestalMeta = MuseumPedestalLocation;
+export { MUSEUM_PEDESTAL_LOCATIONS };
 
 const LOCAL_MUSEUM_STATE_KEY = 'pfpuwu_world_museum_state_v1';
 const LOCAL_PERSONAL_VAULT_PREFIX = 'pfpuwu_personal_art_vault_v1_';
@@ -1209,10 +1169,11 @@ export function isValidArtworkItem(item: any): boolean {
     if (!cleanUser || cleanUser === 'artist') return false;
     const has3DVoxels =
         item.artType === '3d' && Array.isArray(item.voxels) && item.voxels.length > 0;
+    const url = typeof item.imageDataUrl === 'string' ? item.imageDataUrl.trim() : '';
     const has2DImage =
-        typeof item.imageDataUrl === 'string' &&
-        item.imageDataUrl.startsWith('data:image/') &&
-        item.imageDataUrl.length > 100;
+        (url.startsWith('data:image/') && url.length > 100) ||
+        url.startsWith('https://') ||
+        url.startsWith('/assets/');
     return has3DVoxels || has2DImage;
 }
 
@@ -2108,6 +2069,131 @@ export function mergeMuseumSnapshots(
 /**
  * Loads the complete Museum state from Supabase (`uwu_graffiti_wall` row `museum_exhibits_v1`) + localStorage
  */
+export function applyMuseumDeltaEvent(
+    snapshot: MuseumStateSnapshot,
+    payload: any
+): MuseumStateSnapshot {
+    if (!payload || typeof payload !== 'object') return snapshot;
+
+    // Legacy fallback if full snapshot was sent
+    if (payload.snapshot && !payload.artwork && payload.kind !== 'spot_vacated' && payload.kind !== 'vault_updated' && payload.kind !== 'queue_updated' && payload.kind !== 'exhibit_applauded') {
+        return mergeMuseumSnapshots(snapshot, payload.snapshot);
+    }
+
+    const nextSpots: Record<number, ArtworkItem> = { ...snapshot.spots };
+    let nextQueue = [...snapshot.pendingQueue];
+    const nextById: Record<string, ArtworkItem> = { ...snapshot.artworksById };
+
+    if (
+        (payload.kind === 'exhibit_published' || payload.kind === 'curator_approved') &&
+        payload.artwork &&
+        Number.isFinite(Number(payload.spotNumber))
+    ) {
+        const spotNum = Number(payload.spotNumber);
+        const art = normalizeArtworkItem({
+            ...payload.artwork,
+            submissionStatus: 'exhibited'
+        });
+        if (isValidArtworkItem(art) && spotNum >= 1 && spotNum <= MUSEUM_SPOT_COUNT) {
+            const artist = cleanMuseumUsername(art.artistUsername);
+            if (!isMuseumCuratorAdmin(artist)) {
+                for (const [k, existing] of Object.entries(nextSpots)) {
+                    if (cleanMuseumUsername(existing.artistUsername) === artist) {
+                        delete nextSpots[Number(k)];
+                    }
+                }
+            }
+            nextSpots[spotNum] = art;
+            nextById[art.id] = art;
+            nextQueue = nextQueue.filter((q) => q.id !== art.id);
+        }
+    } else if (payload.kind === 'queue_submitted' && payload.artwork) {
+        const art = normalizeArtworkItem({
+            ...payload.artwork,
+            submissionStatus: 'pending_review'
+        });
+        if (isValidArtworkItem(art)) {
+            nextById[art.id] = art;
+            nextQueue = [art, ...nextQueue.filter((q) => q.id !== art.id)];
+        }
+    } else if (payload.kind === 'queue_updated' && payload.artworkId) {
+        nextQueue = nextQueue.filter((q) => q.id !== payload.artworkId);
+    } else if (payload.kind === 'spot_vacated' && Number.isFinite(Number(payload.spotNumber))) {
+        delete nextSpots[Number(payload.spotNumber)];
+    } else if (payload.kind === 'vault_updated' && payload.artworkId) {
+        const aid = String(payload.artworkId);
+        delete nextById[aid];
+        nextQueue = nextQueue.filter((q) => q.id !== aid);
+        for (const [k, existing] of Object.entries(nextSpots)) {
+            if (existing.id === aid) delete nextSpots[Number(k)];
+        }
+    } else if (payload.kind === 'exhibit_applauded' && payload.artworkId && Array.isArray(payload.likes)) {
+        const aid = String(payload.artworkId);
+        const cleanLikes: string[] = Array.from(
+            new Set<string>(payload.likes.map((u: unknown) => cleanMuseumUsername(String(u ?? ''))).filter(Boolean))
+        );
+        if (nextById[aid]) {
+            nextById[aid] = { ...nextById[aid], likes: cleanLikes };
+        }
+        nextQueue = nextQueue.map((q) => (q.id === aid ? { ...q, likes: cleanLikes } : q));
+        for (const [k, existing] of Object.entries(nextSpots)) {
+            if (existing.id === aid) {
+                nextSpots[Number(k)] = { ...existing, likes: cleanLikes };
+            }
+        }
+    } else if (payload.snapshot) {
+        return mergeMuseumSnapshots(snapshot, payload.snapshot);
+    }
+
+    return {
+        spots: nextSpots,
+        pendingQueue: nextQueue,
+        artworksById: nextById
+    };
+}
+
+const MUSEUM_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function syncArtworkRowToNormalizedTable(
+    artwork: ArtworkItem,
+    status: 'draft' | 'pending' | 'exhibited',
+    spotNumber: number | null,
+    actorUsername?: string
+): Promise<void> {
+    if (!MUSEUM_UUID_RE.test(artwork.artistId || '')) return;
+    const isCurator = isMuseumCuratorAdmin(actorUsername || artwork.artistUsername);
+    const safeStatus: 'draft' | 'pending' | 'exhibited' =
+        status === 'exhibited' && !isCurator ? 'pending' : status;
+    const safeSpot = safeStatus === 'exhibited' && isCurator ? spotNumber : null;
+    const imageUrl =
+        artwork.imageDataUrl &&
+        artwork.imageDataUrl.length <= 512 &&
+        (artwork.imageDataUrl.startsWith('https://') || artwork.imageDataUrl.startsWith('/'))
+            ? artwork.imageDataUrl
+            : null;
+    if (!imageUrl && artwork.artType !== '3d') return;
+
+    try {
+        await supabase.from('museum_artworks').upsert(
+            {
+                artist_id: artwork.artistId,
+                artist_username: cleanMuseumUsername(artwork.artistUsername),
+                title: (artwork.title || 'Untitled').slice(0, 80),
+                description: (artwork.description || '').slice(0, 400),
+                art_type: artwork.artType,
+                image_url: imageUrl,
+                voxels_json: artwork.artType === '3d' ? artwork.voxels || [] : null,
+                frame_style: artwork.frameStyle || 'gold',
+                spot_number: safeSpot,
+                status: safeStatus,
+                likes_count: artwork.likes?.length || 0,
+                updated_at: new Date().toISOString()
+            },
+            { onConflict: 'spot_number' }
+        );
+    } catch {}
+}
+
 export async function loadMuseumState(currentUsername?: string): Promise<MuseumStateSnapshot> {
     let localSnap = createEmptyMuseumState();
     if (typeof window !== 'undefined') {

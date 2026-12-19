@@ -9,6 +9,7 @@
  */
 
 import { gridDistance } from '../isometric/isoMath';
+import { audioHub } from './audioHub';
 
 export interface PeerAudioNode {
     userId: string;
@@ -17,6 +18,7 @@ export interface PeerAudioNode {
     gainNode?: GainNode;
     pannerNode?: StereoPannerNode;
     analyser?: AnalyserNode;
+    freqData?: Uint8Array<ArrayBuffer>;
     stream?: MediaStream;
     isSpeaking: boolean;
     pendingCandidates: RTCIceCandidateInit[];
@@ -32,11 +34,14 @@ const RTC_CONFIG: RTCConfiguration = {
 };
 
 export const MAX_VOICE_DISTANCE = 12; // Grid tiles radius for proximity voice
+export const VOICE_CONNECT_RADIUS = MAX_VOICE_DISTANCE + 2; // 14 tiles hysteresis connect radius
+export const MAX_VOICE_PEERS = 6; // Hard cap on active WebRTC peer connections
 
 export class ProximityVoiceManager {
     private audioCtx: AudioContext | null = null;
     private localStream: MediaStream | null = null;
     private localAnalyser: AnalyserNode | null = null;
+    private localFreqData: Uint8Array<ArrayBuffer> | null = null;
     public peers = new Map<string, PeerAudioNode>();
 
     public isPttActive = false;
@@ -71,16 +76,17 @@ export class ProximityVoiceManager {
 
     private ensureAudioContext(): AudioContext | null {
         if (typeof window === 'undefined') return null;
-        if (!this.audioCtx) {
-            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-            if (AudioCtx) {
-                this.audioCtx = new AudioCtx();
-            }
-        }
-        if (this.audioCtx && this.audioCtx.state === 'suspended') {
-            this.audioCtx.resume().catch(() => {});
-        }
+        this.audioCtx = audioHub.getContext();
+        audioHub.unlock();
         return this.audioCtx;
+    }
+
+    public isAnySpeaking(): boolean {
+        if (this.isLocalSpeaking) return true;
+        for (const peer of this.peers.values()) {
+            if (peer.isSpeaking) return true;
+        }
+        return false;
     }
 
     /**
@@ -480,11 +486,15 @@ export class ProximityVoiceManager {
 
         const effectiveMute = myMuteAll || this.isAllMuted;
 
-        // 1. Check local speaking volume
+        // 1. Check local speaking volume (reusing pre-allocated buffer)
         if (this.isPttActive && this.localAnalyser) {
-            const data = new Uint8Array(this.localAnalyser.frequencyBinCount);
-            this.localAnalyser.getByteFrequencyData(data);
-            const avg = data.reduce((a, b) => a + b, 0) / data.length;
+            if (!this.localFreqData || this.localFreqData.length !== this.localAnalyser.frequencyBinCount) {
+                this.localFreqData = new Uint8Array(new ArrayBuffer(this.localAnalyser.frequencyBinCount));
+            }
+            this.localAnalyser.getByteFrequencyData(this.localFreqData);
+            let sum = 0;
+            for (let i = 0; i < this.localFreqData.length; i++) sum += this.localFreqData[i];
+            const avg = sum / this.localFreqData.length;
             this.isLocalSpeaking = avg > 8;
         } else {
             this.isLocalSpeaking = this.isPttActive;
@@ -517,16 +527,23 @@ export class ProximityVoiceManager {
                 }
             }
 
-            // Detect if remote peer is actively speaking
+            // Detect if remote peer is actively speaking (reusing pre-allocated buffer)
             if (peer.analyser && targetGain > 0.02) {
-                const data = new Uint8Array(peer.analyser.frequencyBinCount);
-                peer.analyser.getByteFrequencyData(data);
-                const avg = data.reduce((a, b) => a + b, 0) / data.length;
+                if (!peer.freqData || peer.freqData.length !== peer.analyser.frequencyBinCount) {
+                    peer.freqData = new Uint8Array(new ArrayBuffer(peer.analyser.frequencyBinCount));
+                }
+                peer.analyser.getByteFrequencyData(peer.freqData);
+                let sum = 0;
+                for (let i = 0; i < peer.freqData.length; i++) sum += peer.freqData[i];
+                const avg = sum / peer.freqData.length;
                 peer.isSpeaking = avg > 8;
             } else {
                 peer.isSpeaking = false;
             }
         }
+
+        // Smoothly duck background music while anyone is speaking
+        audioHub.setVoiceDucking(this.isAnySpeaking());
     }
 
     public toggleUserMute(userId?: string): boolean {
@@ -568,6 +585,47 @@ export class ProximityVoiceManager {
         }
     }
 
+    /**
+     * Reconcile active WebRTC peers strictly to same-zone players within
+     * VOICE_CONNECT_RADIUS (14 tiles), hard-capped at MAX_VOICE_PEERS (6).
+     * Disconnects out-of-zone/far peers (with +2 tile hysteresis) and keeps the 6 closest.
+     */
+    public reconcileProximityPeers(
+        myPos: { x: number; y: number },
+        sameZonePositions: Map<string, { x: number; y: number }>
+    ) {
+        const candidates: Array<{ userId: string; dist: number }> = [];
+        for (const [peerId, pos] of sameZonePositions.entries()) {
+            if (!peerId || peerId === this.myUserId) continue;
+            const dist = gridDistance(myPos.x, myPos.y, pos.x, pos.y);
+            if (dist <= VOICE_CONNECT_RADIUS) {
+                candidates.push({ userId: peerId, dist });
+            }
+        }
+        candidates.sort((a, b) => a.dist - b.dist);
+        const desired = new Set(candidates.slice(0, MAX_VOICE_PEERS).map((c) => c.userId));
+
+        // Disconnect peers that left the zone, exceeded hysteresis radius, or dropped out of top 6
+        for (const [peerId] of Array.from(this.peers.entries())) {
+            const pos = sameZonePositions.get(peerId);
+            if (!pos) {
+                this.removePeer(peerId);
+                continue;
+            }
+            const dist = gridDistance(myPos.x, myPos.y, pos.x, pos.y);
+            if (dist > VOICE_CONNECT_RADIUS + 2 || !desired.has(peerId)) {
+                this.removePeer(peerId);
+            }
+        }
+
+        // Connect closest desired peers (deterministic initiator avoids offer glare)
+        for (const peerId of desired) {
+            if (!this.peers.has(peerId)) {
+                void this.connectToPeer(peerId, this.myUserId < peerId);
+            }
+        }
+    }
+
     public destroy() {
         for (const [userId] of this.peers) {
             this.removePeer(userId);
@@ -579,9 +637,7 @@ export class ProximityVoiceManager {
             this.localStream = null;
         }
 
-        if (this.audioCtx) {
-            this.audioCtx.close().catch(() => {});
-            this.audioCtx = null;
-        }
+        // Never close the shared audioHub AudioContext! Just release our reference.
+        this.audioCtx = null;
     }
 }

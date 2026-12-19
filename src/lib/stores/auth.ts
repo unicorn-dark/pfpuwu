@@ -154,9 +154,6 @@ export async function initAuth() {
             if (!clean.avatar_traits || Object.keys(clean.avatar_traits).length === 0) {
                 showAvatarCustomizer.set(true);
             }
-        } else if (ev.data?.type === 'UWU_X_OAUTH2_VERIFIED' && ev.data?.proof) {
-            oauth2VerifiedProof.set(String(ev.data.proof));
-            showAuthModal.set(true);
         }
     });
 
@@ -174,27 +171,14 @@ export async function initAuth() {
     });
 
     try {
-        // 0. Check if redirected back with ?oauth2_verified=... or ?auth_error=...
+        // 0. Check if redirected back with ?auth_error=... (strip legacy ?oauth2_verified= if present)
         const urlParams = new URLSearchParams(window.location.search);
         const verifiedProofFromUrl = urlParams.get('oauth2_verified');
         const errFromUrl = urlParams.get('auth_error');
         if (verifiedProofFromUrl || errFromUrl) {
             if (verifiedProofFromUrl) {
-                oauth2VerifiedProof.set(verifiedProofFromUrl);
                 urlParams.delete('oauth2_verified');
-                if (window.opener && window.opener !== window && window.name === 'uwu_x_oauth_popup') {
-                    try {
-                        window.opener.postMessage(
-                            { type: 'UWU_X_OAUTH2_VERIFIED', proof: verifiedProofFromUrl },
-                            window.location.origin
-                        );
-                        setTimeout(() => {
-                            try {
-                                window.close();
-                            } catch {}
-                        }, 120);
-                    } catch {}
-                }
+                oauth2VerifiedProof.set('');
             }
             if (errFromUrl) {
                 authError.set(errFromUrl);
@@ -369,20 +353,15 @@ export function requireSocialAccess(
 
 export async function loginWithX(
     flow: 'oauth1' | 'authorize' | 'force' | 'twitter' | 'oauth2' = 'oauth1',
-    usePopup = false,
-    handleHint = ''
+    usePopup = false
 ): Promise<{ ok: boolean; error?: string }> {
     try {
         authError.set('');
         if (typeof window !== 'undefined') {
-            const cleanHandle = handleHint.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
             const params = new URLSearchParams({
                 _t: String(Date.now()),
                 flow
             });
-            if (cleanHandle) {
-                params.set('handle', cleanHandle);
-            }
             const targetUrl = `/api/auth/x/login?${params.toString()}`;
 
             if (usePopup && window.innerWidth >= 700) {
@@ -410,20 +389,6 @@ export async function loginWithX(
             error: err?.message || 'Failed to initiate X login'
         };
     }
-}
-
-export function completeOAuth2WithHandle(handle: string, proofOverride?: string): void {
-    if (typeof window === 'undefined') return;
-    const cleanHandle = handle.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-    const proof = proofOverride || get(oauth2VerifiedProof);
-    if (!cleanHandle || !proof) return;
-
-    const params = new URLSearchParams({
-        oauth2_proof: proof,
-        handle: cleanHandle,
-        _t: String(Date.now())
-    });
-    window.location.href = `/api/auth/x/callback?${params.toString()}`;
 }
 
 export async function logoutX() {

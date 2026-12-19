@@ -1,22 +1,34 @@
 // src/lib/game/isometric/worldMap.ts
 /**
- * Rich 32x32 Isometric World Map & Corner-Free Collision Engine for UwU World
- * Well-spaced Casino Stations (zero overlap!):
- * - NW Pit (11.5, 13.5): 3-Round Craps / Dice Duel Table + 4 Symmetric Seats P1-P4
- * - NE Pit (19.5, 12.5): Meme Roulette Wheel + 6 Betting Mats at x: 18..20, y: 14..15
- * - SW Pit (11.5, 19.5): Cyber Blackjack 21 Table
- * - SE Pit (20.5, 19.5): Golden UwU Jackpot Slot Machines (7 tiles south of Roulette!)
- * - Center North Pit (15.5, 12.5): Rocket Crash Multiplier Terminal
- * - East Arcade South (27.5, 19.5): Cyber Mines High-Stakes Table
+ * Compact Sculpted Isometric Diorama Maps & Corner-Free Collision Engine
+ * - Casino Lounge & Club Neon: 22x22
+ * - Sakura Park: 20x20
+ * - Grand Art Museum (25 pedestals): 22x22
+ *
+ * Logical navigation, A* pathfinding, and picking stay strictly at z = 0.
+ * All stations, seats, roulette mats, portals, and pedestals derive from stationRegistry.ts.
  */
 
 import { TILE_WIDTH, TILE_HEIGHT, clamp } from './isoMath';
 import { drawIsoDetailSprite } from './isoAssetLoader';
-import { MUSEUM_PEDESTAL_LOCATIONS } from '../activities/museumArt';
+import {
+    ZONE_SIZES,
+    CASINO_STATIONS,
+    CASINO_DICE_SEATS,
+    CASINO_ROULETTE_MATS,
+    FOREST_STATIONS,
+    FOREST_DOJO_ALT_CENTER,
+    MUSEUM_PEDESTAL_LOCATIONS,
+    getZoneMapSize,
+    isPortalWallGap,
+    type WorldZone
+} from './stationRegistry';
+import { bakeStaticZoneFloor } from './terrainBaker';
 
-export const MAP_SIZE = 32;
+export type { WorldZone };
 
-export type WorldZone = 'casino' | 'forest' | 'museum';
+/** Backwards-compatible default constant matching Casino room size */
+export const MAP_SIZE = ZONE_SIZES.casino;
 
 export enum TileType {
     EMPTY = 0,
@@ -46,7 +58,6 @@ export enum TileType {
 export interface WorldObject {
     id: string;
     type:
-        | 'banner_sign'
         | 'dice_table'
         | 'roulette_wheel'
         | 'blackjack_table'
@@ -74,7 +85,8 @@ export interface WorldObject {
         | 'club_speaker'
         | 'arcade_cabinet'
         | 'mines_table'
-        | 'museum_pedestal';
+        | 'museum_pedestal'
+        | 'museum_column';
     x: number;
     y: number;
     z?: number;
@@ -98,37 +110,38 @@ export interface ZoneTrigger {
     type: 'casino' | 'nightclub' | 'plaza' | 'vault' | 'arcade' | 'forest' | 'museum';
 }
 
+// ============================================================================
+// ZONE 1: 🎲 COMPACT CASINO LOUNGE, CLUB NEON, VIP & ARCADE (22x22)
+// ============================================================================
+const CASINO_SIZE = ZONE_SIZES.casino;
 export const WORLD_TILES: number[][] = [];
 export const COLLISION_MAP: boolean[][] = [];
 export const ANIMATED_TILE_COORDS: Array<{ x: number; y: number; type: TileType }> = [];
 
-for (let y = 0; y < MAP_SIZE; y++) {
+const diceSeatTileKeys = new Set(CASINO_DICE_SEATS.map((s) => `${s.tile.x},${s.tile.y}`));
+const rouletteMatTileKeys = new Set(Object.values(CASINO_ROULETTE_MATS).map((t) => `${t.x},${t.y}`));
+
+for (let y = 0; y < CASINO_SIZE; y++) {
     WORLD_TILES[y] = [];
     COLLISION_MAP[y] = [];
-    for (let x = 0; x < MAP_SIZE; x++) {
-        // Walkable West Museum Portal Gateway at x === 0, y in 14..17
-        if (x === 0 && y >= 14 && y <= 17) {
-            WORLD_TILES[y][x] = TileType.MUSEUM_PORTAL;
+    for (let x = 0; x < CASINO_SIZE; x++) {
+        const portal = isPortalWallGap('casino', x, y);
+        if (portal) {
+            WORLD_TILES[y][x] = portal.toZone === 'museum' ? TileType.MUSEUM_PORTAL : TileType.FOREST_PORTAL;
             COLLISION_MAP[y][x] = false;
             continue;
         }
-        // Walkable East Forest Portal Gateway at x === 31, y in 14..17
-        if (x === MAP_SIZE - 1 && y >= 14 && y <= 17) {
-            WORLD_TILES[y][x] = TileType.FOREST_PORTAL;
-            COLLISION_MAP[y][x] = false;
-            continue;
-        }
-        if (x === 0 || x === MAP_SIZE - 1 || y === 0 || y === MAP_SIZE - 1) {
+        if (x === 0 || x === CASINO_SIZE - 1 || y === 0 || y === CASINO_SIZE - 1) {
             WORLD_TILES[y][x] = TileType.WALL_BRICK;
             COLLISION_MAP[y][x] = true;
             continue;
         }
 
-        // Zone 1: Cyber Nightclub & DJ Stage (North: y: 1..9, x: 8..24)
-        if (y <= 9 && x >= 8 && x <= 24) {
-            if (x >= 11 && x <= 21 && y >= 4 && y <= 8) {
+        // Club Neon & DJ Stage (North: y: 1..5, x: 6..15)
+        if (y <= 5 && x >= 6 && x <= 15) {
+            if (x >= 8 && x <= 13 && y >= 3 && y <= 5) {
                 WORLD_TILES[y][x] = (x + y) % 2 === 0 ? TileType.CHECKER_LIGHT : TileType.CHECKER_DARK;
-            } else if (x === 16 && y === 9) {
+            } else if ((x === 10 || x === 11) && y === 5) {
                 WORLD_TILES[y][x] = TileType.VIP_WALKWAY;
             } else {
                 WORLD_TILES[y][x] = TileType.CARPET_TEAL;
@@ -137,9 +150,9 @@ for (let y = 0; y < MAP_SIZE; y++) {
             continue;
         }
 
-        // Zone 2: Bank Vault (West: x: 1..8, y: 10..22)
-        if (x <= 8 && y >= 10 && y <= 22) {
-            if (x >= 3 && x <= 7 && y >= 13 && y <= 19) {
+        // West VIP Lounge (x: 1..4, y: 6..15)
+        if (x <= 4 && y >= 6 && y <= 15) {
+            if (x >= 2 && x <= 3 && y >= 8 && y <= 13) {
                 WORLD_TILES[y][x] = TileType.GOLD_BORDER;
             } else {
                 WORLD_TILES[y][x] = TileType.STEEL_GRID;
@@ -148,9 +161,9 @@ for (let y = 0; y < MAP_SIZE; y++) {
             continue;
         }
 
-        // Zone 3: 90s Arcade & Graffiti Alley (East: x: 23..30, y: 10..22)
-        if (x >= 23 && y >= 10 && y <= 22) {
-            if (x >= 26 && x <= 28 && y >= 18 && y <= 20) {
+        // East Retro Arcade, Graffiti Alley & Cyber Mines (x: 16..20, y: 6..15)
+        if (x >= 16 && y >= 6 && y <= 15) {
+            if (x >= 17 && x <= 19 && y >= 13 && y <= 15) {
                 WORLD_TILES[y][x] = TileType.GOLD_BORDER;
             } else {
                 WORLD_TILES[y][x] = TileType.WOOD_PARQUET;
@@ -159,12 +172,12 @@ for (let y = 0; y < MAP_SIZE; y++) {
             continue;
         }
 
-        // Zone 4: Central Plaza & Water Fountain (South: y: 22..30, x: 9..23)
-        if (y >= 22 && x >= 9 && x <= 23) {
-            if (x >= 15 && x <= 16 && y >= 25 && y <= 26) {
+        // South Grand Atrium & Fountain Plaza (y: 16..20, x: 5..16)
+        if (y >= 16 && x >= 5 && x <= 16) {
+            if (x >= 10 && x <= 11 && y >= 17 && y <= 18) {
                 WORLD_TILES[y][x] = TileType.WATER;
                 COLLISION_MAP[y][x] = true;
-            } else if (x >= 14 && x <= 17 && y >= 24 && y <= 27) {
+            } else if (x >= 9 && x <= 12 && y >= 16 && y <= 19) {
                 WORLD_TILES[y][x] = TileType.GOLD_BORDER;
                 COLLISION_MAP[y][x] = false;
             } else {
@@ -174,32 +187,22 @@ for (let y = 0; y < MAP_SIZE; y++) {
             continue;
         }
 
-        // Zone 5: Central High Roller Casino Lounge (Center: x: 9..22, y: 10..21)
-        if (x >= 9 && x <= 22 && y >= 10 && y <= 21) {
-            // Central VIP Red/Gold Walkway at x = 15..16 (and cross-walkway at y = 16..17)
-            if (((x === 15 || x === 16) && y >= 10 && y <= 21) || ((y === 16 || y === 17) && x >= 9 && x <= 22)) {
-                WORLD_TILES[y][x] = TileType.VIP_WALKWAY;
-            }
-            // NW Dice Duel Pit around (11, 13):
-            // 4 Symmetric Player Seats flush with the 4 edges of tile (11, 13)
-            else if (
-                (x === 10 && y === 13) || // P1 (NW)
-                (x === 12 && y === 13) || // P2 (SE)
-                (x === 11 && y === 12) || // P3 (NE)
-                (x === 11 && y === 14)    // P4 (SW)
-            ) {
+        // Central High Roller Casino Lounge (x: 5..15, y: 6..15)
+        if (x >= 5 && x <= 15 && y >= 6 && y <= 15) {
+            if (diceSeatTileKeys.has(`${x},${y}`)) {
                 WORLD_TILES[y][x] = TileType.DICE_SEAT;
-            }
-            // NE Meme Roulette Betting Mats at x: 18..20, y: 14..15
-            else if (x >= 18 && x <= 20 && y >= 14 && y <= 15) {
+            } else if (rouletteMatTileKeys.has(`${x},${y}`)) {
                 WORLD_TILES[y][x] = TileType.ROULETTE_MAT;
-            }
-            // Gold Borders around Casino Pits (NW Dice, NE Roulette, SW Blackjack, SE Slots)
-            else if (
-                (x >= 10 && x <= 12 && y >= 12 && y <= 14) ||
-                (x >= 18 && x <= 20 && y >= 11 && y <= 13) ||
-                (x >= 10 && x <= 12 && y >= 18 && y <= 20) ||
-                (x >= 19 && x <= 21 && y >= 18 && y <= 20)
+            } else if (
+                ((x === 10 || x === 11) && y >= 6 && y <= 15) ||
+                ((y === 10 || y === 11) && x >= 5 && x <= 15)
+            ) {
+                WORLD_TILES[y][x] = TileType.VIP_WALKWAY;
+            } else if (
+                (x >= 6 && x <= 8 && y >= 7 && y <= 9) ||
+                (x >= 12 && x <= 14 && y >= 6 && y <= 9) ||
+                (x >= 6 && x <= 8 && y >= 12 && y <= 14) ||
+                (x >= 12 && x <= 14 && y >= 12 && y <= 14)
             ) {
                 WORLD_TILES[y][x] = TileType.GOLD_BORDER;
             } else {
@@ -214,14 +217,15 @@ for (let y = 0; y < MAP_SIZE; y++) {
     }
 }
 
-for (let y = 0; y < MAP_SIZE; y++) {
-    for (let x = 0; x < MAP_SIZE; x++) {
+for (let y = 0; y < CASINO_SIZE; y++) {
+    for (let x = 0; x < CASINO_SIZE; x++) {
         const t = WORLD_TILES[y][x];
         if (
             t === TileType.CHECKER_LIGHT ||
             t === TileType.CHECKER_DARK ||
             t === TileType.WATER ||
             t === TileType.DICE_SEAT ||
+            t === TileType.ROULETTE_MAT ||
             t === TileType.FOREST_PORTAL ||
             t === TileType.MUSEUM_PORTAL
         ) {
@@ -231,393 +235,201 @@ for (let y = 0; y < MAP_SIZE; y++) {
 }
 
 export const WORLD_OBJECTS: WorldObject[] = [
-    // --- 3D ISOMETRIC DISTRICT ARCHWAYS / BILLBOARDS ---
-    {
-        id: 'banner-casino',
-        type: 'banner_sign',
-        x: 15.5,
-        y: 10.2,
-        width: 4.5,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'UWU ROYALE CASINO',
-        subtitle: 'CRAPS • ROULETTE • 21 • SLOTS • CRASH',
-        badgeColor: '#ffd700',
-        solidTiles: []
-    },
-    {
-        id: 'banner-club',
-        type: 'banner_sign',
-        x: 16.0,
-        y: 1.8,
-        width: 4.5,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'CLUB NEON DJ STAGE',
-        subtitle: 'LO-FI • SYNTHWAVE • HOUSE • TECHNO • DNB',
-        badgeColor: '#00ffff',
-        solidTiles: []
-    },
-    {
-        id: 'banner-vip-lounge',
-        type: 'banner_sign',
-        x: 5.5,
-        y: 10.2,
-        width: 4.2,
-        height: 0.6,
-        depthOffset: -120,
-        title: '← GRAND MUSEUM & VIP',
-        subtitle: '← MUSEUM GATE • 2D EASELS & 3D LEGO',
-        badgeColor: '#e0b0ff',
-        solidTiles: []
-    },
-    {
-        id: 'banner-arcade',
-        type: 'banner_sign',
-        x: 26.5,
-        y: 10.2,
-        width: 4.2,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'RETRO ARCADE & ART',
-        subtitle: 'ARCADE • MINES • MURAL • WOODS →',
-        badgeColor: '#00ff88',
-        solidTiles: []
-    },
-
-    // --- WELL-SPACED CASINO DISTRICT STATIONS (ZERO OVERLAP!) ---
-    // 1. NW Pit: 3D Craps / Dice Duel Table centered on tile (11, 13) -> (11.5, 13.5)
-    // Surrounded by P1 (10,13), P2 (12,13), P3 (11,12), P4 (11,14)
+    // --- CASINO PITS (zero floating banners!) ---
     {
         id: 'dice-duel-table',
         type: 'dice_table',
-        x: 11.5,
-        y: 13.5,
+        x: CASINO_STATIONS.dice.x,
+        y: CASINO_STATIONS.dice.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 11, y: 13 }],
+        solidTiles: [{ x: 7, y: 8 }],
         data: { active: true }
     },
-    // 2. NE Pit: 3D Meme Roulette Wheel centered on tile (19, 12) -> (19.5, 12.5)
-    // Betting Mats are directly in front at x: 18..20, y: 14..15
     {
         id: 'meme-roulette-wheel',
         type: 'roulette_wheel',
-        x: 19.5,
-        y: 12.5,
+        x: CASINO_STATIONS.roulette.x,
+        y: CASINO_STATIONS.roulette.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 19, y: 12 }]
+        solidTiles: [{ x: 13, y: 7 }]
     },
-    // 3. SW Pit: 3D Cyber Blackjack 21 Table centered on tile (11, 19) -> (11.5, 19.5)
     {
         id: 'blackjack-table',
         type: 'blackjack_table',
-        x: 11.5,
-        y: 19.5,
+        x: CASINO_STATIONS.blackjack.x,
+        y: CASINO_STATIONS.blackjack.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 11, y: 19 }]
+        solidTiles: [{ x: 7, y: 13 }]
     },
-    // 4. SE Pit: 3D Golden UwU Slot Machines at (20.5, 19.5) and (21.5, 19.5) — 7 tiles away from Roulette!
     {
         id: 'slot-machine-1',
         type: 'slot_machine',
-        x: 20.5,
-        y: 19.5,
+        x: 13.5,
+        y: 13.5,
         width: 0.9,
         height: 0.9,
-        solidTiles: [{ x: 20, y: 19 }]
+        solidTiles: [{ x: 13, y: 13 }]
     },
     {
         id: 'slot-machine-2',
         type: 'slot_machine',
-        x: 21.5,
-        y: 19.5,
+        x: 14.5,
+        y: 13.5,
         width: 0.9,
         height: 0.9,
-        solidTiles: [{ x: 21, y: 19 }]
+        solidTiles: [{ x: 14, y: 13 }]
     },
-    // 5. Center North Pit: Rocket Crash Multiplier Terminal at (15.5, 12.5)
     {
         id: 'crash-rocket-terminal',
         type: 'crash_rocket',
-        x: 15.5,
-        y: 12.5,
+        x: CASINO_STATIONS.crash.x,
+        y: CASINO_STATIONS.crash.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 15, y: 12 }]
+        solidTiles: [{ x: 10, y: 7 }]
     },
-    // Casino VIP Pillars
-    {
-        id: 'vip-pillar-1',
-        type: 'vip_pillar',
-        x: 14.5,
-        y: 10.5,
-        width: 0.6,
-        height: 0.6,
-        solidTiles: [{ x: 14, y: 10 }]
-    },
-    {
-        id: 'vip-pillar-2',
-        type: 'vip_pillar',
-        x: 16.5,
-        y: 10.5,
-        width: 0.6,
-        height: 0.6,
-        solidTiles: [{ x: 16, y: 10 }]
-    },
+    // Casino VIP Pillars framing Club Neon entrance
+    { id: 'vip-pillar-1', type: 'vip_pillar', x: 9.5, y: 5.5, width: 0.6, height: 0.6, solidTiles: [{ x: 9, y: 5 }] },
+    { id: 'vip-pillar-2', type: 'vip_pillar', x: 12.5, y: 5.5, width: 0.6, height: 0.6, solidTiles: [{ x: 12, y: 5 }] },
 
-    // --- CYBER NIGHTCLUB ---
+    // --- CLUB NEON DJ STAGE ---
     {
         id: 'dj-stage',
         type: 'dj_booth',
-        x: 16.0,
-        y: 2.5,
+        x: CASINO_STATIONS.dj.x,
+        y: CASINO_STATIONS.dj.y,
         width: 2.0,
         height: 1.0,
         solidTiles: [
-            { x: 15, y: 2 },
-            { x: 16, y: 2 }
+            { x: 10, y: 2 },
+            { x: 11, y: 2 }
         ],
         data: { activeTrack: 1 }
     },
-    {
-        id: 'club-speaker-l',
-        type: 'club_speaker',
-        x: 13.5,
-        y: 2.5,
-        width: 0.6,
-        height: 0.6,
-        solidTiles: [{ x: 13, y: 2 }]
-    },
-    {
-        id: 'club-speaker-r',
-        type: 'club_speaker',
-        x: 18.5,
-        y: 2.5,
-        width: 0.6,
-        height: 0.6,
-        solidTiles: [{ x: 18, y: 2 }]
-    },
-    {
-        id: 'bar-1',
-        type: 'bar_counter',
-        x: 9.5,
-        y: 4.5,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 9, y: 4 }]
-    },
+    { id: 'club-speaker-l', type: 'club_speaker', x: 8.5, y: 2.5, width: 0.6, height: 0.6, solidTiles: [{ x: 8, y: 2 }] },
+    { id: 'club-speaker-r', type: 'club_speaker', x: 13.5, y: 2.5, width: 0.6, height: 0.6, solidTiles: [{ x: 13, y: 2 }] },
+    { id: 'bar-1', type: 'bar_counter', x: 6.5, y: 3.5, width: 1.0, height: 1.0, solidTiles: [{ x: 6, y: 3 }] },
 
-    // --- CENTRAL PLAZA ---
+    // --- SOUTH PLAZA FOUNTAIN ---
     {
         id: 'central-fountain',
         type: 'fountain',
-        x: 16.0,
-        y: 26.0,
+        x: 11.0,
+        y: 18.0,
         width: 2.0,
         height: 2.0,
         solidTiles: [
-            { x: 15, y: 25 },
-            { x: 16, y: 25 },
-            { x: 15, y: 26 },
-            { x: 16, y: 26 }
+            { x: 10, y: 17 },
+            { x: 11, y: 17 },
+            { x: 10, y: 18 },
+            { x: 11, y: 18 }
         ]
     },
-    {
-        id: 'lamp-1',
-        type: 'street_lamp',
-        x: 12.5,
-        y: 24.5,
-        width: 0.5,
-        height: 0.5,
-        solidTiles: [{ x: 12, y: 24 }]
-    },
-    {
-        id: 'lamp-2',
-        type: 'street_lamp',
-        x: 19.5,
-        y: 24.5,
-        width: 0.5,
-        height: 0.5,
-        solidTiles: [{ x: 19, y: 24 }]
-    },
-    {
-        id: 'tree-1',
-        type: 'palm_tree',
-        x: 11.5,
-        y: 28.5,
-        width: 0.7,
-        height: 0.7,
-        solidTiles: [{ x: 11, y: 28 }]
-    },
-    {
-        id: 'tree-2',
-        type: 'palm_tree',
-        x: 20.5,
-        y: 28.5,
-        width: 0.7,
-        height: 0.7,
-        solidTiles: [{ x: 20, y: 28 }]
-    },
+    { id: 'lamp-1', type: 'street_lamp', x: 8.5, y: 16.5, width: 0.5, height: 0.5, solidTiles: [{ x: 8, y: 16 }] },
+    { id: 'lamp-2', type: 'street_lamp', x: 13.5, y: 16.5, width: 0.5, height: 0.5, solidTiles: [{ x: 13, y: 16 }] },
+    { id: 'tree-1', type: 'palm_tree', x: 6.5, y: 18.5, width: 0.7, height: 0.7, solidTiles: [{ x: 6, y: 18 }] },
+    { id: 'tree-2', type: 'palm_tree', x: 15.5, y: 18.5, width: 0.7, height: 0.7, solidTiles: [{ x: 15, y: 18 }] },
 
-    // --- WEST VIP LOUNGE (REPLACES VAULT) ---
-    {
-        id: 'vip-sofa-1',
-        type: 'sofa',
-        x: 4.5,
-        y: 14.5,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 4, y: 14 }]
-    },
-    {
-        id: 'vip-sofa-2',
-        type: 'sofa',
-        x: 6.5,
-        y: 14.5,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 6, y: 14 }]
-    },
-    {
-        id: 'vip-sofa-3',
-        type: 'sofa',
-        x: 5.5,
-        y: 18.5,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 5, y: 18 }]
-    },
-    {
-        id: 'vip-lamp-west',
-        type: 'street_lamp',
-        x: 5.5,
-        y: 16.5,
-        width: 0.5,
-        height: 0.5,
-        solidTiles: [{ x: 5, y: 16 }]
-    },
+    // --- WEST VIP LOUNGE ---
+    { id: 'vip-sofa-1', type: 'sofa', x: 2.5, y: 7.5, width: 1.0, height: 1.0, solidTiles: [{ x: 2, y: 7 }] },
+    { id: 'vip-sofa-2', type: 'sofa', x: 3.5, y: 13.5, width: 1.0, height: 1.0, solidTiles: [{ x: 3, y: 13 }] },
+    { id: 'vip-lamp-west', type: 'street_lamp', x: 2.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 2, y: 14 }] },
 
-    // --- 90s ARCADE, CYBER MINES, GRAFFITI ALLEY & EAST FOREST PORTAL ---
+    // --- EAST ARCADE, GRAFFITI WALL & CYBER MINES ---
+    { id: 'arcade-cabinet-1', type: 'arcade_cabinet', x: 17.5, y: 7.5, width: 0.9, height: 0.9, solidTiles: [{ x: 17, y: 7 }] },
+    { id: 'arcade-cabinet-2', type: 'arcade_cabinet', x: 19.5, y: 7.5, width: 0.9, height: 0.9, solidTiles: [{ x: 19, y: 7 }] },
     {
-        id: 'arcade-cabinet-1',
-        type: 'arcade_cabinet',
-        x: 26.5,
-        y: 12.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 26, y: 12 }]
-    },
-    {
-        id: 'arcade-cabinet-2',
-        type: 'arcade_cabinet',
-        x: 28.5,
-        y: 12.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 28, y: 12 }]
+        id: 'graffiti-billboard',
+        type: 'graffiti_wall',
+        x: CASINO_STATIONS.graffiti.x,
+        y: CASINO_STATIONS.graffiti.y,
+        width: 2.0,
+        height: 1.0,
+        solidTiles: [
+            { x: 17, y: 12 },
+            { x: 18, y: 12 }
+        ]
     },
     {
         id: 'cyber-mines-table',
         type: 'mines_table',
-        x: 27.5,
-        y: 19.5,
+        x: CASINO_STATIONS.mines.x,
+        y: CASINO_STATIONS.mines.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 27, y: 19 }]
-    },
-    {
-        id: 'graffiti-billboard',
-        type: 'graffiti_wall',
-        x: 27.5,
-        y: 15.5,
-        width: 2.0,
-        height: 1.0,
-        solidTiles: [
-            { x: 27, y: 15 },
-            { x: 28, y: 15 }
-        ]
+        solidTiles: [{ x: 18, y: 14 }]
     }
 ];
 
 WORLD_OBJECTS.forEach((obj) => {
-    if (obj.solidTiles) {
-        obj.solidTiles.forEach((t) => {
-            if (t.y >= 0 && t.y < MAP_SIZE && t.x >= 0 && t.x < MAP_SIZE) {
-                COLLISION_MAP[t.y][t.x] = true;
-            }
-        });
-    }
+    obj.solidTiles?.forEach((t) => {
+        if (t.y >= 0 && t.y < CASINO_SIZE && t.x >= 0 && t.x < CASINO_SIZE) {
+            COLLISION_MAP[t.y][t.x] = true;
+        }
+    });
 });
 
-const interactiveWalkableTiles = [
-    { x: 10, y: 13 }, { x: 12, y: 13 }, { x: 11, y: 12 }, { x: 11, y: 14 }, // Dice Seats P1-P4
-    { x: 18, y: 14 }, { x: 19, y: 14 }, { x: 20, y: 14 }, // Roulette Mats Row 1
-    { x: 18, y: 15 }, { x: 19, y: 15 }, { x: 20, y: 15 }, // Roulette Mats Row 2
-    { x: 15, y: 16 }, { x: 16, y: 16 },                   // Central Spawn
-    { x: 0, y: 14 }, { x: 0, y: 15 }, { x: 0, y: 16 }, { x: 0, y: 17 },
-    { x: 1, y: 14 }, { x: 1, y: 15 }, { x: 1, y: 16 }, { x: 1, y: 17 },     // West Museum Portal Trail
-    { x: 30, y: 14 }, { x: 30, y: 15 }, { x: 30, y: 16 }, { x: 30, y: 17 },
-    { x: 31, y: 14 }, { x: 31, y: 15 }, { x: 31, y: 16 }, { x: 31, y: 17 }  // East Forest Portal Trail
-];
-interactiveWalkableTiles.forEach((t) => {
-    COLLISION_MAP[t.y][t.x] = false;
-});
+// Keep seats, roulette mats, spawn, and portal corridors guaranteed walkable
+for (const s of CASINO_DICE_SEATS) COLLISION_MAP[s.tile.y][s.tile.x] = false;
+for (const m of Object.values(CASINO_ROULETTE_MATS)) COLLISION_MAP[m.y][m.x] = false;
+COLLISION_MAP[10][10] = false;
+COLLISION_MAP[11][10] = false;
+COLLISION_MAP[10][11] = false;
+COLLISION_MAP[11][11] = false;
+for (let y = 9; y <= 12; y++) {
+    COLLISION_MAP[y][0] = false;
+    COLLISION_MAP[y][1] = false;
+    COLLISION_MAP[y][CASINO_SIZE - 2] = false;
+    COLLISION_MAP[y][CASINO_SIZE - 1] = false;
+}
 
 // ============================================================================
-// CONNECTED SOCIAL ZONE: 🌲 WHISPERING WOODS (32x32 LUSH FOREST & SOCIAL GAMES)
+// ZONE 2: 🌸 COMPACT SAKURA PARK (20x20)
 // ============================================================================
+const FOREST_SIZE = ZONE_SIZES.forest;
 export const FOREST_TILES: number[][] = [];
 export const FOREST_COLLISION_MAP: boolean[][] = [];
 export const FOREST_ANIMATED_TILE_COORDS: Array<{ x: number; y: number; type: TileType }> = [];
 
-for (let y = 0; y < MAP_SIZE; y++) {
+for (let y = 0; y < FOREST_SIZE; y++) {
     FOREST_TILES[y] = [];
     FOREST_COLLISION_MAP[y] = [];
-    for (let x = 0; x < MAP_SIZE; x++) {
-        // Walkable West Return Portal back to Casino Plaza (x === 0, y in 14..17)
-        if (x === 0 && y >= 14 && y <= 17) {
+    for (let x = 0; x < FOREST_SIZE; x++) {
+        if (isPortalWallGap('forest', x, y)) {
             FOREST_TILES[y][x] = TileType.FOREST_PORTAL;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
-        // Dense Forest Perimeter Border
-        if (x === 0 || x === MAP_SIZE - 1 || y === 0 || y === MAP_SIZE - 1) {
+        if (x === 0 || x === FOREST_SIZE - 1 || y === 0 || y === FOREST_SIZE - 1) {
             FOREST_TILES[y][x] = TileType.GRASS_LUSH;
             FOREST_COLLISION_MAP[y][x] = true;
             continue;
         }
 
-        // Stone Cobblestone Cross-Paths (West Portal -> Central Campfire -> North/South/East)
-        if (
-            (y >= 15 && y <= 16 && x >= 1 && x <= 28) ||
-            (x >= 15 && x <= 16 && y >= 5 && y <= 27)
-        ) {
+        // Cobblestone Cross-Paths
+        if ((y >= 9 && y <= 10 && x >= 1 && x <= 18) || (x >= 9 && x <= 10 && y >= 3 && y <= 17)) {
             FOREST_TILES[y][x] = TileType.STONE_PATH;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // Central Cozy Campfire Clearing (x: 13..18, y: 13..18)
-        if (x >= 13 && x <= 18 && y >= 13 && y <= 18) {
-            if (x >= 14 && x <= 17 && y >= 14 && y <= 17) {
-                FOREST_TILES[y][x] = TileType.WOOD_PARQUET;
-            } else {
-                FOREST_TILES[y][x] = TileType.GOLD_BORDER;
-            }
+        // Central Bonfire Clearing (x: 8..11, y: 8..11)
+        if (x >= 8 && x <= 11 && y >= 8 && y <= 11) {
+            FOREST_TILES[y][x] =
+                x >= 9 && x <= 10 && y >= 9 && y <= 10 ? TileType.WOOD_PARQUET : TileType.GOLD_BORDER;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // SW Crystal Koi Pond & Wooden Fishing Pier (x: 8..14, y: 20..26)
-        if (x >= 8 && x <= 14 && y >= 20 && y <= 26) {
-            // Wooden Fishing Dock jutting into the pond
-            if (x >= 10 && x <= 12 && y >= 20 && y <= 22) {
+        // SW Crystal Koi Pond & Pier (x: 4..7, y: 13..17)
+        if (x >= 4 && x <= 7 && y >= 13 && y <= 17) {
+            if (x >= 5 && x <= 6 && y === 13) {
                 FOREST_TILES[y][x] = TileType.WOOD_PARQUET;
                 FOREST_COLLISION_MAP[y][x] = false;
-            } else if (x >= 9 && x <= 13 && y >= 22 && y <= 25) {
+            } else if (x >= 5 && x <= 7 && y >= 14 && y <= 16) {
                 FOREST_TILES[y][x] = TileType.WATER;
                 FOREST_COLLISION_MAP[y][x] = true;
             } else {
@@ -627,42 +439,36 @@ for (let y = 0; y < MAP_SIZE; y++) {
             continue;
         }
 
-        // NW & NE Meadow Picnic Clearings (Gomoku & Emoji RPS)
+        // NW & NE Sakura Duel Dojo Clearings
         if (
-            (x >= 8 && x <= 12 && y >= 7 && y <= 11) ||
-            (x >= 21 && x <= 25 && y >= 8 && y <= 12)
+            (x >= 5 && x <= 7 && y >= 4 && y <= 6) ||
+            (x >= 13 && x <= 15 && y >= 4 && y <= 6)
         ) {
             FOREST_TILES[y][x] = TileType.FLOWER_PATCH;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // SE Starlight Firefly Sanctuary (x: 20..25, y: 20..25)
-        if (x >= 20 && x <= 25 && y >= 20 && y <= 25) {
-            if (x >= 21 && x <= 23 && y >= 22 && y <= 24) {
-                FOREST_TILES[y][x] = TileType.GOLD_BORDER;
-            } else {
-                FOREST_TILES[y][x] = TileType.FLOWER_PATCH;
-            }
+        // SE Sky Wish Shrine Sanctuary (x: 13..16, y: 13..16)
+        if (x >= 13 && x <= 16 && y >= 13 && y <= 16) {
+            FOREST_TILES[y][x] =
+                x >= 13 && x <= 15 && y >= 13 && y <= 15 ? TileType.GOLD_BORDER : TileType.FLOWER_PATCH;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // Natural Alternating Lush Grass, Meadow Grass & Wildflowers
         const hash = (x * 19 + y * 37) % 11;
         if (hash === 0 || hash === 5) {
             FOREST_TILES[y][x] = TileType.FLOWER_PATCH;
-        } else if ((x + y) % 2 === 0) {
-            FOREST_TILES[y][x] = TileType.GRASS_LUSH;
         } else {
-            FOREST_TILES[y][x] = TileType.GRASS_MEADOW;
+            FOREST_TILES[y][x] = (x + y) % 2 === 0 ? TileType.GRASS_LUSH : TileType.GRASS_MEADOW;
         }
         FOREST_COLLISION_MAP[y][x] = false;
     }
 }
 
-for (let y = 0; y < MAP_SIZE; y++) {
-    for (let x = 0; x < MAP_SIZE; x++) {
+for (let y = 0; y < FOREST_SIZE; y++) {
+    for (let x = 0; x < FOREST_SIZE; x++) {
         const t = FOREST_TILES[y][x];
         if (t === TileType.WATER || t === TileType.FOREST_PORTAL) {
             FOREST_ANIMATED_TILE_COORDS.push({ x, y, type: t });
@@ -671,286 +477,102 @@ for (let y = 0; y < MAP_SIZE; y++) {
 }
 
 export const FOREST_OBJECTS: WorldObject[] = [
-    // --- 3D ISOMETRIC SAKURA PARK ARCHWAYS / BILLBOARDS ---
-    {
-        id: 'forest-banner-campfire',
-        type: 'banner_sign',
-        x: 15.5,
-        y: 12.2,
-        width: 4.5,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'BONFIRE HOT-TAKE ARENA',
-        subtitle: '24H DEBATES • $UWU CONVICTION • ROASTS',
-        badgeColor: '#ffaa00',
-        solidTiles: []
-    },
-    {
-        id: 'forest-banner-picnic',
-        type: 'banner_sign',
-        x: 10.0,
-        y: 6.8,
-        width: 4.0,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'SAKURA DUEL DOJO',
-        subtitle: 'SAMURAI REVOLVER • 1V1 SPEED GOMOKU',
-        badgeColor: '#ff66b2',
-        solidTiles: []
-    },
-    {
-        id: 'forest-banner-pond',
-        type: 'banner_sign',
-        x: 11.0,
-        y: 19.5,
-        width: 4.0,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'MIDNIGHT KOI DERBY',
-        subtitle: '6-KOI LIVE RACES • UP TO 20X ODDS',
-        badgeColor: '#00ffff',
-        solidTiles: []
-    },
-    {
-        id: 'forest-banner-shrine',
-        type: 'banner_sign',
-        x: 22.5,
-        y: 19.5,
-        width: 4.0,
-        height: 0.6,
-        depthOffset: -120,
-        title: 'SKY WISH LANTERN SHRINE',
-        subtitle: '24H WISHES • IMPERIAL GOLD • TIP AUTHORS',
-        badgeColor: '#00ff88',
-        solidTiles: []
-    },
-
-    // --- 1. CENTRAL CAMPFIRE & LOG BENCHES (16, 16) ---
+    // Central Bonfire & Log Benches
     {
         id: 'forest-campfire',
         type: 'campfire_pit',
-        x: 16.0,
-        y: 16.0,
+        x: FOREST_STATIONS.campfire.x,
+        y: FOREST_STATIONS.campfire.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 16, y: 16 }]
+        solidTiles: [{ x: 10, y: 10 }]
+    },
+    { id: 'forest-bench-nw', type: 'log_bench', x: 8.5, y: 8.5, width: 0.8, height: 0.8, solidTiles: [{ x: 8, y: 8 }] },
+    { id: 'forest-bench-ne', type: 'log_bench', x: 11.5, y: 8.5, width: 0.8, height: 0.8, solidTiles: [{ x: 11, y: 8 }] },
+    { id: 'forest-bench-sw', type: 'log_bench', x: 8.5, y: 11.5, width: 0.8, height: 0.8, solidTiles: [{ x: 8, y: 11 }] },
+    { id: 'forest-bench-se', type: 'log_bench', x: 11.5, y: 11.5, width: 0.8, height: 0.8, solidTiles: [{ x: 11, y: 11 }] },
+
+    // Sakura Duel Dojo Tables
+    {
+        id: 'forest-dojo-1',
+        type: 'picnic_table',
+        x: FOREST_STATIONS.picnic.x,
+        y: FOREST_STATIONS.picnic.y,
+        width: 1.0,
+        height: 1.0,
+        solidTiles: [{ x: 6, y: 5 }]
     },
     {
-        id: 'forest-bench-nw',
-        type: 'log_bench',
-        x: 14.5,
-        y: 14.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 14, y: 14 }]
-    },
-    {
-        id: 'forest-bench-ne',
-        type: 'log_bench',
-        x: 17.5,
-        y: 14.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 17, y: 14 }]
-    },
-    {
-        id: 'forest-bench-sw',
-        type: 'log_bench',
-        x: 14.5,
-        y: 17.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 14, y: 17 }]
-    },
-    {
-        id: 'forest-bench-se',
-        type: 'log_bench',
-        x: 17.5,
-        y: 17.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 17, y: 17 }]
+        id: 'forest-dojo-2',
+        type: 'picnic_table',
+        x: FOREST_DOJO_ALT_CENTER.x,
+        y: FOREST_DOJO_ALT_CENTER.y,
+        width: 1.0,
+        height: 1.0,
+        solidTiles: [{ x: 14, y: 5 }]
     },
 
-    // --- 2. MEADOW PICNIC TABLES (10, 9) & (23, 10) ---
-    {
-        id: 'forest-picnic-1',
-        type: 'picnic_table',
-        x: 10.0,
-        y: 9.0,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 10, y: 9 }]
-    },
-    {
-        id: 'forest-picnic-2',
-        type: 'picnic_table',
-        x: 23.0,
-        y: 10.0,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 23, y: 10 }]
-    },
-
-    // --- 3. CRYSTAL KOI POND PIER (11, 22) ---
+    // Koi Pond Pier & Boat
     {
         id: 'forest-koi-dock',
         type: 'koi_dock',
-        x: 11.0,
-        y: 22.0,
+        x: 6.0,
+        y: 13.5,
         width: 1.0,
         height: 1.0,
         solidTiles: []
     },
+    { id: 'f-canoe-1', type: 'canoe_prop', x: 6.5, y: 15.8, width: 0.8, height: 0.8, solidTiles: [] },
 
-    // --- 4. STARLIGHT FIREFLY SHRINE (22, 23) ---
+    // Sky Wish Shrine Torii Gate
     {
         id: 'forest-firefly-shrine',
         type: 'firefly_shrine',
-        x: 22.0,
-        y: 23.0,
+        x: FOREST_STATIONS.fireflies.x,
+        y: FOREST_STATIONS.fireflies.y,
         width: 1.0,
         height: 1.0,
-        solidTiles: [{ x: 22, y: 23 }]
+        solidTiles: [{ x: 14, y: 14 }]
     },
 
-    // --- LUSH 3D PINE & SAKURA TREES, TENTS, CANOE, BOULDERS & WARM FOREST LANTERNS ---
-    { id: 'f-pine-1', type: 'pine_tree', x: 5.5, y: 5.5, width: 0.8, height: 0.8, solidTiles: [{ x: 5, y: 5 }] },
-    { id: 'f-pine-2', type: 'pine_tree', x: 19.5, y: 4.5, width: 0.8, height: 0.8, solidTiles: [{ x: 19, y: 4 }] },
-    { id: 'f-pine-3', type: 'pine_tree', x: 27.5, y: 6.5, width: 0.8, height: 0.8, solidTiles: [{ x: 27, y: 6 }] },
-    { id: 'f-pine-4', type: 'pine_tree', x: 5.5, y: 26.5, width: 0.8, height: 0.8, solidTiles: [{ x: 5, y: 26 }] },
-    { id: 'f-pine-5', type: 'pine_tree', x: 27.5, y: 26.5, width: 0.8, height: 0.8, solidTiles: [{ x: 27, y: 26 }] },
-    { id: 'f-pine-6', type: 'pine_tree', x: 3.5, y: 9.5, width: 0.8, height: 0.8, solidTiles: [{ x: 3, y: 9 }] },
-    { id: 'f-pine-7', type: 'pine_tree', x: 3.5, y: 21.5, width: 0.8, height: 0.8, solidTiles: [{ x: 3, y: 21 }] },
-    { id: 'f-pine-8', type: 'pine_tree', x: 13.5, y: 3.5, width: 0.8, height: 0.8, solidTiles: [{ x: 13, y: 3 }] },
-    { id: 'f-pine-9', type: 'pine_tree', x: 28.5, y: 12.5, width: 0.8, height: 0.8, solidTiles: [{ x: 28, y: 12 }] },
-    { id: 'f-pine-10', type: 'pine_tree', x: 28.5, y: 19.5, width: 0.8, height: 0.8, solidTiles: [{ x: 28, y: 19 }] },
-    { id: 'f-pine-11', type: 'pine_tree', x: 18.5, y: 28.5, width: 0.8, height: 0.8, solidTiles: [{ x: 18, y: 28 }] },
-    { id: 'f-sakura-1', type: 'sakura_tree', x: 7.5, y: 11.5, width: 0.8, height: 0.8, solidTiles: [{ x: 7, y: 11 }] },
-    { id: 'f-sakura-2', type: 'sakura_tree', x: 25.5, y: 12.5, width: 0.8, height: 0.8, solidTiles: [{ x: 25, y: 12 }] },
-    { id: 'f-sakura-3', type: 'sakura_tree', x: 14.5, y: 25.5, width: 0.8, height: 0.8, solidTiles: [{ x: 14, y: 25 }] },
-    { id: 'f-sakura-4', type: 'sakura_tree', x: 25.5, y: 21.5, width: 0.8, height: 0.8, solidTiles: [{ x: 25, y: 21 }] },
-    { id: 'f-sakura-5', type: 'sakura_tree', x: 8.5, y: 4.5, width: 0.8, height: 0.8, solidTiles: [{ x: 8, y: 4 }] },
-    { id: 'f-sakura-6', type: 'sakura_tree', x: 24.5, y: 5.5, width: 0.8, height: 0.8, solidTiles: [{ x: 24, y: 5 }] },
-    { id: 'f-sakura-7', type: 'sakura_tree', x: 7.5, y: 19.5, width: 0.8, height: 0.8, solidTiles: [{ x: 7, y: 19 }] },
-    { id: 'f-sakura-8', type: 'sakura_tree', x: 19.5, y: 25.5, width: 0.8, height: 0.8, solidTiles: [{ x: 19, y: 25 }] },
-    { id: 'f-tent-1', type: 'camp_tent', x: 19.5, y: 12.5, width: 1.0, height: 1.0, solidTiles: [{ x: 19, y: 12 }] },
-    { id: 'f-canoe-1', type: 'canoe_prop', x: 12.5, y: 24.2, width: 0.8, height: 0.8, solidTiles: [] },
-    { id: 'f-rock-1', type: 'rock', x: 8.8, y: 22.5, width: 0.6, height: 0.6, solidTiles: [] },
-    { id: 'f-rock-2', type: 'rock', x: 13.4, y: 22.8, width: 0.6, height: 0.6, solidTiles: [] },
-    { id: 'f-rock-3', type: 'rock', x: 20.5, y: 24.5, width: 0.6, height: 0.6, solidTiles: [] },
-    { id: 'f-bush-1', type: 'bush', x: 6.5, y: 7.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-2', type: 'bush', x: 12.5, y: 7.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-3', type: 'bush', x: 20.5, y: 8.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-4', type: 'bush', x: 26.2, y: 9.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-5', type: 'bush', x: 8.2, y: 25.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-6', type: 'bush', x: 24.5, y: 24.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-lamp-1', type: 'street_lamp', x: 12.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 12, y: 14 }] },
-    { id: 'f-lamp-2', type: 'street_lamp', x: 19.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 19, y: 14 }] },
-    { id: 'f-lamp-3', type: 'street_lamp', x: 12.5, y: 18.5, width: 0.5, height: 0.5, solidTiles: [{ x: 12, y: 18 }] },
-    { id: 'f-lamp-4', type: 'street_lamp', x: 19.5, y: 18.5, width: 0.5, height: 0.5, solidTiles: [{ x: 19, y: 18 }] }
+    // Harmonized Pixel-Voxel Sakura & Pine Canopy Perimeter
+    { id: 'f-sakura-1', type: 'sakura_tree', x: 3.5, y: 4.5, width: 0.8, height: 0.8, solidTiles: [{ x: 3, y: 4 }] },
+    { id: 'f-sakura-2', type: 'sakura_tree', x: 16.5, y: 3.5, width: 0.8, height: 0.8, solidTiles: [{ x: 16, y: 3 }] },
+    { id: 'f-sakura-3', type: 'sakura_tree', x: 3.5, y: 15.5, width: 0.8, height: 0.8, solidTiles: [{ x: 3, y: 15 }] },
+    { id: 'f-sakura-4', type: 'sakura_tree', x: 17.5, y: 12.5, width: 0.8, height: 0.8, solidTiles: [{ x: 17, y: 12 }] },
+    { id: 'f-sakura-5', type: 'sakura_tree', x: 9.5, y: 2.5, width: 0.8, height: 0.8, solidTiles: [{ x: 9, y: 2 }] },
+    { id: 'f-pine-1', type: 'pine_tree', x: 2.5, y: 2.5, width: 0.8, height: 0.8, solidTiles: [{ x: 2, y: 2 }] },
+    { id: 'f-pine-2', type: 'pine_tree', x: 17.5, y: 6.5, width: 0.8, height: 0.8, solidTiles: [{ x: 17, y: 6 }] },
+    { id: 'f-pine-3', type: 'pine_tree', x: 2.5, y: 17.5, width: 0.8, height: 0.8, solidTiles: [{ x: 2, y: 17 }] },
+    { id: 'f-pine-4', type: 'pine_tree', x: 17.5, y: 17.5, width: 0.8, height: 0.8, solidTiles: [{ x: 17, y: 17 }] },
+    { id: 'f-pine-5', type: 'pine_tree', x: 12.5, y: 2.5, width: 0.8, height: 0.8, solidTiles: [{ x: 12, y: 2 }] },
+    { id: 'f-tent-1', type: 'camp_tent', x: 13.5, y: 7.5, width: 1.0, height: 1.0, solidTiles: [{ x: 13, y: 7 }] },
+    { id: 'f-rock-1', type: 'rock', x: 4.4, y: 14.2, width: 0.6, height: 0.6, solidTiles: [] },
+    { id: 'f-rock-2', type: 'rock', x: 12.4, y: 15.6, width: 0.6, height: 0.6, solidTiles: [] },
+    { id: 'f-bush-1', type: 'bush', x: 5.5, y: 2.5, width: 0.5, height: 0.5, solidTiles: [] },
+    { id: 'f-bush-2', type: 'bush', x: 16.5, y: 8.5, width: 0.5, height: 0.5, solidTiles: [] },
+    { id: 'f-bush-3', type: 'bush', x: 9.5, y: 17.5, width: 0.5, height: 0.5, solidTiles: [] },
+    { id: 'f-lamp-1', type: 'street_lamp', x: 7.5, y: 9.5, width: 0.5, height: 0.5, solidTiles: [{ x: 7, y: 9 }] },
+    { id: 'f-lamp-2', type: 'street_lamp', x: 12.5, y: 9.5, width: 0.5, height: 0.5, solidTiles: [{ x: 12, y: 9 }] },
+    { id: 'f-lamp-3', type: 'street_lamp', x: 12.5, y: 13.5, width: 0.5, height: 0.5, solidTiles: [{ x: 12, y: 13 }] }
 ];
 
 FOREST_OBJECTS.forEach((obj) => {
-    if (obj.solidTiles) {
-        obj.solidTiles.forEach((t) => {
-            if (t.y >= 0 && t.y < MAP_SIZE && t.x >= 0 && t.x < MAP_SIZE) {
-                FOREST_COLLISION_MAP[t.y][t.x] = true;
-            }
-        });
-    }
+    obj.solidTiles?.forEach((t) => {
+        if (t.y >= 0 && t.y < FOREST_SIZE && t.x >= 0 && t.x < FOREST_SIZE) {
+            FOREST_COLLISION_MAP[t.y][t.x] = true;
+        }
+    });
 });
-
-export const ZONES: ZoneTrigger[] = [
-    {
-        id: 'zone-casino',
-        name: '\u{1F3B2} High Roller Casino Lounge',
-        minX: 9,
-        maxX: 22,
-        minY: 10,
-        maxY: 21,
-        type: 'casino'
-    },
-    {
-        id: 'zone-nightclub',
-        name: '\u{1FA99} Cyber Mega Nightclub',
-        minX: 8,
-        maxX: 24,
-        minY: 1,
-        maxY: 9,
-        type: 'nightclub'
-    },
-    {
-        id: 'zone-plaza',
-        name: '\u{26F2} Grand Atrium & Fountain',
-        minX: 9,
-        maxX: 23,
-        minY: 22,
-        maxY: 30,
-        type: 'plaza'
-    },
-    {
-        id: 'zone-vault',
-        name: '\u{1F378} West VIP Lounge',
-        minX: 1,
-        maxX: 8,
-        minY: 10,
-        maxY: 22,
-        type: 'vault'
-    },
-    {
-        id: 'zone-arcade',
-        name: '\u{1F3A8} Graffiti Alley & Woods Gate',
-        minX: 23,
-        maxX: 31,
-        minY: 10,
-        maxY: 22,
-        type: 'arcade'
-    }
-];
-
-export const FOREST_ZONES: ZoneTrigger[] = [
-    {
-        id: 'forest-campfire',
-        name: '\u{1F525} Bonfire Hot-Take Arena',
-        minX: 12,
-        maxX: 19,
-        minY: 12,
-        maxY: 19,
-        type: 'forest'
-    },
-    {
-        id: 'forest-picnic-nw',
-        name: '\u2694\uFE0F Sakura Duel Dojo',
-        minX: 7,
-        maxX: 26,
-        minY: 6,
-        maxY: 12,
-        type: 'forest'
-    },
-    {
-        id: 'forest-pond',
-        name: '\u{1F3C1} Midnight Koi Derby Pond',
-        minX: 7,
-        maxX: 15,
-        minY: 19,
-        maxY: 27,
-        type: 'forest'
-    },
-    {
-        id: 'forest-shrine',
-        name: '\u{1F3EE} Sky Wish Lantern Shrine',
-        minX: 19,
-        maxX: 26,
-        minY: 19,
-        maxY: 27,
-        type: 'forest'
-    }
-];
+for (let y = 8; y <= 11; y++) {
+    FOREST_COLLISION_MAP[y][0] = false;
+    FOREST_COLLISION_MAP[y][1] = false;
+}
 
 // ============================================================================
-// CONNECTED SOCIAL & CREATIVE ZONE: 🏛️ UWU GRAND ART MUSEUM (25 PEDESTAL SPOTS)
+// ZONE 3: 🏛️ COMPACT GRAND ART MUSEUM (22x22, ALL 25 PEDESTALS!)
 // ============================================================================
+const MUSEUM_SIZE = ZONE_SIZES.museum;
 export const MUSEUM_TILES: number[][] = [];
 export const MUSEUM_COLLISION_MAP: boolean[][] = [];
 export const MUSEUM_ANIMATED_TILE_COORDS: Array<{ x: number; y: number; type: TileType }> = [];
@@ -959,76 +581,63 @@ const museumPedestalTileSet = new Set(
     MUSEUM_PEDESTAL_LOCATIONS.map((p) => `${Math.floor(p.x)},${Math.floor(p.y)}`)
 );
 
-for (let y = 0; y < MAP_SIZE; y++) {
+for (let y = 0; y < MUSEUM_SIZE; y++) {
     MUSEUM_TILES[y] = [];
     MUSEUM_COLLISION_MAP[y] = [];
-    for (let x = 0; x < MAP_SIZE; x++) {
-        // Walkable East Return Portal back to Casino West VIP Lounge (x === 31, y in 14..17)
-        if (x === MAP_SIZE - 1 && y >= 14 && y <= 17) {
+    for (let x = 0; x < MUSEUM_SIZE; x++) {
+        if (isPortalWallGap('museum', x, y)) {
             MUSEUM_TILES[y][x] = TileType.MUSEUM_PORTAL;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-        // Museum Perimeter Architecture Walls
-        if (x === 0 || x === MAP_SIZE - 1 || y === 0 || y === MAP_SIZE - 1) {
+        if (x === 0 || x === MUSEUM_SIZE - 1 || y === 0 || y === MUSEUM_SIZE - 1) {
             MUSEUM_TILES[y][x] = TileType.WALL_BRICK;
             MUSEUM_COLLISION_MAP[y][x] = true;
             continue;
         }
-
-        // Gold-Trimmed Spotlight Mat directly under each of the 25 Exhibit Pedestals
         if (museumPedestalTileSet.has(`${x},${y}`)) {
             MUSEUM_TILES[y][x] = TileType.GOLD_BORDER;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-
-        // Royal Velvet Gallery Carpet Grand Cross-Walkways (x = 15..16 or y = 15..16)
-        if (
-            ((x === 15 || x === 16) && y >= 2 && y <= 29) ||
-            ((y === 15 || y === 16) && x >= 2 && x <= 30)
-        ) {
+        // Royal Velvet Gallery Cross-Walkways
+        if (((x === 10 || x === 11) && y >= 2 && y <= 19) || ((y === 10 || y === 11) && x >= 2 && x <= 20)) {
             MUSEUM_TILES[y][x] = TileType.VIP_WALKWAY;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-
-        // Central Grand Rotunda Reflecting Fountain (x: 15..16, y: 15..16 is walkway, surround 13..18 is Gold/Marble)
-        if (x >= 13 && x <= 18 && y >= 13 && y <= 18) {
+        // Central Grand Rotunda (x: 8..13, y: 8..13)
+        if (x >= 8 && x <= 13 && y >= 8 && y <= 13) {
             MUSEUM_TILES[y][x] = (x + y) % 2 === 0 ? TileType.GOLD_BORDER : TileType.MARBLE_WHITE;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-
-        // Gallery Wing Warm Parquet Courts (NW, NE, SW, SE)
+        // Four Warm Parquet Corner Gallery Wings
         if (
-            (x >= 4 && x <= 14 && y >= 4 && y <= 11) ||
-            (x >= 17 && x <= 27 && y >= 4 && y <= 11) ||
-            (x >= 4 && x <= 14 && y >= 20 && y <= 27) ||
-            (x >= 17 && x <= 27 && y >= 20 && y <= 27)
+            (x >= 2 && x <= 8 && y >= 2 && y <= 7) ||
+            (x >= 13 && x <= 19 && y >= 2 && y <= 7) ||
+            (x >= 2 && x <= 8 && y >= 14 && y <= 19) ||
+            (x >= 13 && x <= 19 && y >= 14 && y <= 19)
         ) {
             MUSEUM_TILES[y][x] = TileType.WOOD_PARQUET;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // Polished Carrara Marble Gallery Floors
         MUSEUM_TILES[y][x] = TileType.MARBLE_WHITE;
         MUSEUM_COLLISION_MAP[y][x] = false;
     }
 }
 
-for (let y = 0; y < MAP_SIZE; y++) {
-    for (let x = 0; x < MAP_SIZE; x++) {
-        const t = MUSEUM_TILES[y][x];
-        if (t === TileType.WATER || t === TileType.MUSEUM_PORTAL) {
-            MUSEUM_ANIMATED_TILE_COORDS.push({ x, y, type: t });
+for (let y = 0; y < MUSEUM_SIZE; y++) {
+    for (let x = 0; x < MUSEUM_SIZE; x++) {
+        if (MUSEUM_TILES[y][x] === TileType.MUSEUM_PORTAL) {
+            MUSEUM_ANIMATED_TILE_COORDS.push({ x, y, type: TileType.MUSEUM_PORTAL });
         }
     }
 }
 
 export const MUSEUM_OBJECTS: WorldObject[] = [
-    // --- 25 INTERACTIVE MUSEUM PEDESTALS (SPOTS #1 - #25) ---
     ...MUSEUM_PEDESTAL_LOCATIONS.map((loc) => ({
         id: `museum-spot-${loc.spotNumber}`,
         type: 'museum_pedestal' as const,
@@ -1037,97 +646,68 @@ export const MUSEUM_OBJECTS: WorldObject[] = [
         width: 0.9,
         height: 0.9,
         solidTiles: [{ x: Math.floor(loc.x), y: Math.floor(loc.y) }],
-        data: {
-            spotNumber: loc.spotNumber,
-            wingName: loc.wingName
-        }
-    }))
+        data: { spotNumber: loc.spotNumber, wingName: loc.wingName }
+    })),
+    // Classical Columns framing the Rotunda corners
+    { id: 'museum-col-1', type: 'museum_column', x: 7.5, y: 7.5, width: 0.5, height: 0.5, solidTiles: [{ x: 7, y: 7 }] },
+    { id: 'museum-col-2', type: 'museum_column', x: 14.5, y: 7.5, width: 0.5, height: 0.5, solidTiles: [{ x: 14, y: 7 }] },
+    { id: 'museum-col-3', type: 'museum_column', x: 7.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 7, y: 14 }] },
+    { id: 'museum-col-4', type: 'museum_column', x: 14.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 14, y: 14 }] }
 ];
 
 MUSEUM_OBJECTS.forEach((obj) => {
-    if (obj.solidTiles) {
-        obj.solidTiles.forEach((t) => {
-            if (t.y >= 0 && t.y < MAP_SIZE && t.x >= 0 && t.x < MAP_SIZE) {
-                MUSEUM_COLLISION_MAP[t.y][t.x] = true;
-            }
-        });
-    }
+    obj.solidTiles?.forEach((t) => {
+        if (t.y >= 0 && t.y < MUSEUM_SIZE && t.x >= 0 && t.x < MUSEUM_SIZE) {
+            MUSEUM_COLLISION_MAP[t.y][t.x] = true;
+        }
+    });
 });
-
-// Ensure East Return Portal corridor in Museum is 100% walkable
-for (let y = 14; y <= 17; y++) {
-    MUSEUM_COLLISION_MAP[y][30] = false;
-    MUSEUM_COLLISION_MAP[y][31] = false;
+for (let y = 9; y <= 12; y++) {
+    MUSEUM_COLLISION_MAP[y][MUSEUM_SIZE - 2] = false;
+    MUSEUM_COLLISION_MAP[y][MUSEUM_SIZE - 1] = false;
 }
 
-export const MUSEUM_ZONES: ZoneTrigger[] = [
-    {
-        id: 'museum-rotunda',
-        name: '🏛️ Grand Rotunda (#11–#15)',
-        minX: 11,
-        maxX: 21,
-        minY: 11,
-        maxY: 19,
-        type: 'museum'
-    },
-    {
-        id: 'museum-nw',
-        name: '🖼️ NW Gallery (#1–#5)',
-        minX: 3,
-        maxX: 14,
-        minY: 3,
-        maxY: 11,
-        type: 'museum'
-    },
-    {
-        id: 'museum-ne',
-        name: '🧱 NE Voxel Wing (#6–#10)',
-        minX: 17,
-        maxX: 28,
-        minY: 3,
-        maxY: 11,
-        type: 'museum'
-    },
-    {
-        id: 'museum-sw',
-        name: '🎨 SW Modern Wing (#16–#20)',
-        minX: 3,
-        maxX: 14,
-        minY: 20,
-        maxY: 28,
-        type: 'museum'
-    },
-    {
-        id: 'museum-se',
-        name: '✨ SE Holo Wing (#21–#25)',
-        minX: 17,
-        maxX: 30,
-        minY: 20,
-        maxY: 28,
-        type: 'museum'
-    }
+// ============================================================================
+// DISTRICT SUB-ZONES (for 2s arrival ribbon & top-left label)
+// ============================================================================
+export const ZONES: ZoneTrigger[] = [
+    { id: 'zone-nightclub', name: '🪩 Club Neon DJ Stage', minX: 6, maxX: 15, minY: 1, maxY: 5, type: 'nightclub' },
+    { id: 'zone-casino', name: '🎲 High Roller Casino', minX: 5, maxX: 15, minY: 6, maxY: 15, type: 'casino' },
+    { id: 'zone-plaza', name: '⛲ Grand Atrium Plaza', minX: 5, maxX: 16, minY: 16, maxY: 20, type: 'plaza' },
+    { id: 'zone-vault', name: '🍸 West VIP Lounge', minX: 1, maxX: 4, minY: 6, maxY: 15, type: 'vault' },
+    { id: 'zone-arcade', name: '🕹️ Retro Arcade & Alley', minX: 16, maxX: 21, minY: 6, maxY: 15, type: 'arcade' }
 ];
 
+export const FOREST_ZONES: ZoneTrigger[] = [
+    { id: 'forest-campfire', name: '🔥 Bonfire Hot-Take Arena', minX: 8, maxX: 11, minY: 8, maxY: 11, type: 'forest' },
+    { id: 'forest-picnic-nw', name: '⚔️ Sakura Duel Dojo', minX: 4, maxX: 16, minY: 3, maxY: 7, type: 'forest' },
+    { id: 'forest-pond', name: '🏁 Midnight Koi Derby Pond', minX: 3, maxX: 8, minY: 12, maxY: 17, type: 'forest' },
+    { id: 'forest-shrine', name: '🏮 Sky Wish Lantern Shrine', minX: 12, maxX: 17, minY: 12, maxY: 17, type: 'forest' }
+];
+
+export const MUSEUM_ZONES: ZoneTrigger[] = [
+    { id: 'museum-rotunda', name: '🏛️ Grand Rotunda (#11–#15)', minX: 8, maxX: 13, minY: 8, maxY: 13, type: 'museum' },
+    { id: 'museum-nw', name: '🖼️ NW Renaissance (#1–#5)', minX: 1, maxX: 9, minY: 1, maxY: 7, type: 'museum' },
+    { id: 'museum-ne', name: '🧱 NE Voxel Pavilion (#6–#10)', minX: 12, maxX: 20, minY: 1, maxY: 7, type: 'museum' },
+    { id: 'museum-sw', name: '🎨 SW Modern Wing (#16–#20)', minX: 1, maxX: 9, minY: 14, maxY: 20, type: 'museum' },
+    { id: 'museum-se', name: '✨ SE Holo Wing (#21–#25)', minX: 12, maxX: 20, minY: 14, maxY: 20, type: 'museum' }
+];
+
+// ============================================================================
+// COLLISION & SLIDING (ZONE-SIZE AWARE, STRICTLY z = 0)
+// ============================================================================
 export function isWalkable(gx: number, gy: number, radius = 0.2, zone: WorldZone = 'casino'): boolean {
+    const size = getZoneMapSize(zone);
     const colMap =
-        zone === 'forest'
-            ? FOREST_COLLISION_MAP
-            : zone === 'museum'
-              ? MUSEUM_COLLISION_MAP
-              : COLLISION_MAP;
+        zone === 'forest' ? FOREST_COLLISION_MAP : zone === 'museum' ? MUSEUM_COLLISION_MAP : COLLISION_MAP;
 
-    // Allow stepping onto East/West portal tiles at y in 14..17
-    if (zone === 'casino' && (gx >= MAP_SIZE - 2 || gx <= 2) && gy >= 14 && gy <= 18) {
-        return true;
-    }
-    if (zone === 'forest' && gx <= 2 && gy >= 14 && gy <= 18) {
-        return true;
-    }
-    if (zone === 'museum' && gx >= MAP_SIZE - 2 && gy >= 14 && gy <= 18) {
-        return true;
-    }
+    const pMinY = zone === 'forest' ? 8 : 9;
+    const pMaxY = zone === 'forest' ? 12 : 13;
+    if (zone === 'casino' && (gx >= size - 2 || gx <= 2) && gy >= pMinY && gy <= pMaxY) return true;
+    if (zone === 'forest' && gx <= 2 && gy >= pMinY && gy <= pMaxY) return true;
+    if (zone === 'museum' && gx >= size - 2 && gy >= pMinY && gy <= pMaxY) return true;
 
-    if (gx < 1 + radius || gx >= MAP_SIZE - 1 - radius || gy < 1 + radius || gy >= MAP_SIZE - 1 - radius) {
+    if (gx < 1 + radius || gx >= size - 1 - radius || gy < 1 + radius || gy >= size - 1 - radius) {
         return false;
     }
 
@@ -1138,17 +718,14 @@ export function isWalkable(gx: number, gy: number, radius = 0.2, zone: WorldZone
 
     for (let ty = minTy; ty <= maxTy; ty++) {
         for (let tx = minTx; tx <= maxTx; tx++) {
-            if (tx < 0 || tx >= MAP_SIZE || ty < 0 || ty >= MAP_SIZE) return false;
+            if (tx < 0 || tx >= size || ty < 0 || ty >= size) return false;
             if (colMap[ty][tx]) {
                 const closestX = clamp(gx, tx, tx + 1);
                 const closestY = clamp(gy, ty, ty + 1);
-                if (Math.hypot(gx - closestX, gy - closestY) < radius) {
-                    return false;
-                }
+                if (Math.hypot(gx - closestX, gy - closestY) < radius) return false;
             }
         }
     }
-
     return true;
 }
 
@@ -1160,36 +737,32 @@ export function resolveMoveWithSliding(
     radius = 0.22,
     zone: WorldZone = 'casino'
 ): { x: number; y: number; moved: boolean } {
+    const size = getZoneMapSize(zone);
     const colMap =
-        zone === 'forest'
-            ? FOREST_COLLISION_MAP
-            : zone === 'museum'
-              ? MUSEUM_COLLISION_MAP
-              : COLLISION_MAP;
+        zone === 'forest' ? FOREST_COLLISION_MAP : zone === 'museum' ? MUSEUM_COLLISION_MAP : COLLISION_MAP;
     let px = curX;
     let py = curY;
+
+    const pMinY = zone === 'forest' ? 8 : 9;
+    const pMaxY = zone === 'forest' ? 11 : 12;
 
     const curTx = Math.floor(px);
     const curTy = Math.floor(py);
     const inPortalCorridor =
-        (zone === 'casino' && (curTx >= MAP_SIZE - 2 || curTx <= 1) && curTy >= 14 && curTy <= 17) ||
-        (zone === 'forest' && curTx <= 1 && curTy >= 14 && curTy <= 17) ||
-        (zone === 'museum' && curTx >= MAP_SIZE - 2 && curTy >= 14 && curTy <= 17);
+        (zone === 'casino' && (curTx >= size - 2 || curTx <= 1) && curTy >= pMinY && curTy <= pMaxY) ||
+        (zone === 'forest' && curTx <= 1 && curTy >= pMinY && curTy <= pMaxY) ||
+        (zone === 'museum' && curTx >= size - 2 && curTy >= pMinY && curTy <= pMaxY);
 
     if (
         !inPortalCorridor &&
-        (curTx <= 0 ||
-            curTx >= MAP_SIZE - 1 ||
-            curTy <= 0 ||
-            curTy >= MAP_SIZE - 1 ||
-            colMap[curTy]?.[curTx])
+        (curTx <= 0 || curTx >= size - 1 || curTy <= 0 || curTy >= size - 1 || colMap[curTy]?.[curTx])
     ) {
         for (let r = 1; r <= 5; r++) {
             let escaped = false;
             for (let dy = -r; dy <= r && !escaped; dy++) {
                 for (let dx = -r; dx <= r && !escaped; dx++) {
-                    const nx = clamp(curTx + dx, 1, MAP_SIZE - 2);
-                    const ny = clamp(curTy + dy, 1, MAP_SIZE - 2);
+                    const nx = clamp(curTx + dx, 1, size - 2);
+                    const ny = clamp(curTy + dy, 1, size - 2);
                     if (!colMap[ny]?.[nx]) {
                         px = nx + 0.5;
                         py = ny + 0.5;
@@ -1206,14 +779,13 @@ export function resolveMoveWithSliding(
     const stepY = deltaY / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
-        const minXBound =
-            (zone === 'forest' || zone === 'casino') && py >= 14 && py <= 18 ? 0.2 : 1 + radius;
+        const minXBound = (zone === 'forest' || zone === 'casino') && py >= pMinY && py <= pMaxY + 1 ? 0.2 : 1 + radius;
         const maxXBound =
-            (zone === 'casino' || zone === 'museum') && py >= 14 && py <= 18
-                ? MAP_SIZE - 0.2
-                : MAP_SIZE - 1 - radius;
+            (zone === 'casino' || zone === 'museum') && py >= pMinY && py <= pMaxY + 1
+                ? size - 0.2
+                : size - 1 - radius;
         px = clamp(px + stepX, minXBound, maxXBound);
-        py = clamp(py + stepY, 1 + radius, MAP_SIZE - 1 - radius);
+        py = clamp(py + stepY, 1 + radius, size - 1 - radius);
 
         const baseTx = Math.floor(px);
         const baseTy = Math.floor(py);
@@ -1221,7 +793,7 @@ export function resolveMoveWithSliding(
         for (let pass = 0; pass < 2; pass++) {
             for (let ty = baseTy - 1; ty <= baseTy + 1; ty++) {
                 for (let tx = baseTx - 1; tx <= baseTx + 1; tx++) {
-                    if (tx < 0 || tx >= MAP_SIZE || ty < 0 || ty >= MAP_SIZE) continue;
+                    if (tx < 0 || tx >= size || ty < 0 || ty >= size) continue;
                     if (!colMap[ty][tx]) continue;
 
                     const closestX = clamp(px, tx, tx + 1);
@@ -1257,15 +829,24 @@ export function resolveMoveWithSliding(
 }
 
 export function getCurrentZone(gx: number, gy: number, zone: WorldZone = 'casino'): ZoneTrigger | null {
-    const list =
-        zone === 'forest' ? FOREST_ZONES : zone === 'museum' ? MUSEUM_ZONES : ZONES;
+    const list = zone === 'forest' ? FOREST_ZONES : zone === 'museum' ? MUSEUM_ZONES : ZONES;
     for (const z of list) {
-        if (gx >= z.minX && gx <= z.maxX && gy >= z.minY && gy <= z.maxY) {
-            return z;
-        }
+        if (gx >= z.minX && gx <= z.maxX && gy >= z.minY && gy <= z.maxY) return z;
     }
     return null;
 }
+
+// ============================================================================
+// PER-FRAME ANIMATED TILE OVERLAY (no global black diamond borders!)
+// ============================================================================
+const ROULETTE_MAT_META: Record<string, { bg: string; icon: string; label: string }> = {
+    [`${CASINO_ROULETTE_MATS.pepe.x},${CASINO_ROULETTE_MATS.pepe.y}`]: { bg: '#0a5c36', icon: '🐸', label: '3x' },
+    [`${CASINO_ROULETTE_MATS.doge.x},${CASINO_ROULETTE_MATS.doge.y}`]: { bg: '#7a6000', icon: '🐕', label: '4x' },
+    [`${CASINO_ROULETTE_MATS.moon.x},${CASINO_ROULETTE_MATS.moon.y}`]: { bg: '#8b1c1c', icon: '🚀', label: '6x' },
+    [`${CASINO_ROULETTE_MATS.diamond.x},${CASINO_ROULETTE_MATS.diamond.y}`]: { bg: '#1c4d8b', icon: '💎', label: '8x' },
+    [`${CASINO_ROULETTE_MATS.chad.x},${CASINO_ROULETTE_MATS.chad.y}`]: { bg: '#541c8b', icon: '🗿', label: '12x' },
+    [`${CASINO_ROULETTE_MATS.uwu.x},${CASINO_ROULETTE_MATS.uwu.y}`]: { bg: '#8b1c6d', icon: '🦄', label: '25x' }
+};
 
 export function drawRichIsometricTile(
     ctx: CanvasRenderingContext2D,
@@ -1274,454 +855,156 @@ export function drawRichIsometricTile(
     type: TileType,
     gx: number,
     gy: number,
-    timeMs: number
+    timeMs: number,
+    beatEnergy = 0,
+    neonDropActive = false
 ) {
     ctx.save();
+    const isWater = type === TileType.WATER;
+    const isDjRaise =
+        (type === TileType.CHECKER_LIGHT || type === TileType.CHECKER_DARK) && gy <= 3;
+    const cy = isWater ? sy + 6 : isDjRaise ? sy - 4 : sy;
+
     ctx.beginPath();
-    ctx.moveTo(sx, sy - TILE_HEIGHT / 2);
-    ctx.lineTo(sx + TILE_WIDTH / 2, sy);
-    ctx.lineTo(sx, sy + TILE_HEIGHT / 2);
-    ctx.lineTo(sx - TILE_WIDTH / 2, sy);
+    ctx.moveTo(sx, cy - TILE_HEIGHT / 2);
+    ctx.lineTo(sx + TILE_WIDTH / 2, cy);
+    ctx.lineTo(sx, cy + TILE_HEIGHT / 2);
+    ctx.lineTo(sx - TILE_WIDTH / 2, cy);
     ctx.closePath();
 
     switch (type) {
-        case TileType.WOOD_PARQUET: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#b87a3d' : '#a3682f';
-            ctx.fill();
-
-            // Clean isometric hardwood plank seam & warm bevel highlight
-            ctx.strokeStyle = 'rgba(58, 30, 10, 0.24)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            if (isAlt) {
-                ctx.moveTo(sx - TILE_WIDTH / 4, sy - TILE_HEIGHT / 4);
-                ctx.lineTo(sx + TILE_WIDTH / 4, sy + TILE_HEIGHT / 4);
-            } else {
-                ctx.moveTo(sx + TILE_WIDTH / 4, sy - TILE_HEIGHT / 4);
-                ctx.lineTo(sx - TILE_WIDTH / 4, sy + TILE_HEIGHT / 4);
-            }
-            ctx.stroke();
-            break;
-        }
-
-        case TileType.CASINO_FELT: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#6b0d22' : '#5e0a1d';
-            ctx.fill();
-
-            ctx.strokeStyle = 'rgba(255, 215, 0, 0.32)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - 6);
-            ctx.lineTo(sx + 10, sy);
-            ctx.lineTo(sx, sy + 6);
-            ctx.lineTo(sx - 10, sy);
-            ctx.closePath();
-            ctx.stroke();
-
-            ctx.fillStyle = 'rgba(255, 215, 0, 0.5)';
-            ctx.fillRect(sx - 1, sy - 1, 2, 2);
-            break;
-        }
-
-        case TileType.VIP_WALKWAY: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#a6122e' : '#940f28';
-            ctx.fill();
-
-            ctx.strokeStyle = '#ffd700';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 + 3);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 6, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - 3);
-            ctx.lineTo(sx - TILE_WIDTH / 2 + 6, sy);
-            ctx.closePath();
-            ctx.stroke();
-            break;
-        }
-
-        case TileType.GOLD_BORDER: {
-            ctx.fillStyle = '#1d192b';
-            ctx.fill();
-
-            ctx.strokeStyle = 'rgba(255, 215, 0, 0.78)';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 + 3);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 6, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - 3);
-            ctx.lineTo(sx - TILE_WIDTH / 2 + 6, sy);
-            ctx.closePath();
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffd700';
-            ctx.beginPath();
-            ctx.arc(sx, sy, 2, 0, Math.PI * 2);
-            ctx.fill();
-            break;
-        }
-
-        case TileType.DICE_SEAT: {
-            const pulse = 0.7 + 0.3 * Math.sin(timeMs / 240);
-            ctx.fillStyle = '#092b24';
-            ctx.fill();
-
-            ctx.strokeStyle = '#ffd700';
-            ctx.lineWidth = 2;
-            ctx.stroke();
-
-            ctx.fillStyle = `rgba(0, 255, 200, ${0.18 * pulse})`;
-            ctx.strokeStyle = `rgba(0, 255, 255, ${0.9 * pulse})`;
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 + 4);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 8, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - 4);
-            ctx.lineTo(sx - TILE_WIDTH / 2 + 8, sy);
-            ctx.closePath();
-            ctx.fill();
-            ctx.stroke();
-
-            let seatLabel = 'P1';
-            if (gx === 12 && gy === 13) seatLabel = 'P2';
-            else if (gx === 11 && gy === 12) seatLabel = 'P3';
-            else if (gx === 11 && gy === 14) seatLabel = 'P4';
-
-            ctx.fillStyle = '#00ffff';
-            ctx.beginPath();
-            ctx.ellipse(sx, sy, 11, 6.5, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = '#002233';
-            ctx.lineWidth = 1;
-            ctx.stroke();
-
-            ctx.font = 'bold 9px monospace';
-            ctx.fillStyle = '#000000';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(seatLabel, sx, sy + 0.5);
-            break;
-        }
-
-        case TileType.ROULETTE_MAT: {
-            // 6 Distinct Meme Betting Mats at x: 18..20, y: 14..15
-            let memeBg = '#0a5c36';
-            let icon = '\u{1F438}';
-            let label = '3x';
-
-            if (gx === 18 && gy === 14) {
-                memeBg = '#0a5c36';
-                icon = '\u{1F438}';
-                label = '3x';
-            } else if (gx === 19 && gy === 14) {
-                memeBg = '#7a6000';
-                icon = '\u{1F415}';
-                label = '4x';
-            } else if (gx === 20 && gy === 14) {
-                memeBg = '#8b1c1c';
-                icon = '\u{1F680}';
-                label = '6x';
-            } else if (gx === 18 && gy === 15) {
-                memeBg = '#1c4d8b';
-                icon = '\u{1F48E}';
-                label = '8x';
-            } else if (gx === 19 && gy === 15) {
-                memeBg = '#541c8b';
-                icon = '\u{1F5FF}';
-                label = '12x';
-            } else if (gx === 20 && gy === 15) {
-                memeBg = '#8b1c6d';
-                icon = '\u{1F984}';
-                label = '25x';
-            }
-
-            ctx.fillStyle = memeBg;
-            ctx.fill();
-
-            ctx.strokeStyle = '#ffd700';
-            ctx.lineWidth = 1.8;
-            ctx.stroke();
-
-            ctx.font = '11px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(icon, sx - 8, sy);
-
-            ctx.font = 'bold 9px monospace';
-            ctx.fillStyle = '#ffd700';
-            ctx.fillText(label, sx + 9, sy + 0.5);
-            break;
-        }
-
-        case TileType.MARBLE_WHITE: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#f2ede4' : '#e6dfd3';
-            ctx.fill();
-
-            // Clean architectural marble inner bevel (no stone blob or squiggle)
-            ctx.strokeStyle = isAlt
-                ? 'rgba(255, 255, 255, 0.55)'
-                : 'rgba(195, 185, 172, 0.35)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 + 2.5);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 5, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - 2.5);
-            ctx.lineTo(sx - TILE_WIDTH / 2 + 5, sy);
-            ctx.closePath();
-            ctx.stroke();
-            break;
-        }
-
         case TileType.CHECKER_LIGHT: {
-            const beat = Math.sin(timeMs / 200 + (gx + gy) * 0.5);
-            const g = Math.floor(200 + 50 * beat);
-            const b = Math.floor(235 + 20 * beat);
-            ctx.fillStyle = `rgb(15, ${g}, ${b})`;
-            ctx.fill();
+            const energy = Math.max(0, Math.min(1, beatEnergy));
+            if (neonDropActive) {
+                const hue = (timeMs * 0.24 + (gx + gy) * 34) % 360;
+                const lit = 48 + energy * 24;
+                ctx.fillStyle = `hsl(${hue.toFixed(0)}, 96%, ${lit.toFixed(0)}%)`;
+                ctx.fill();
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
+            } else {
+                const beat = Math.sin(timeMs / 210 + (gx + gy) * 0.55);
+                const boost = energy * 38;
+                const r = Math.min(255, Math.floor(18 + boost * 0.9));
+                const g = Math.min(255, Math.floor(190 + 48 * beat + boost));
+                const b = Math.min(255, Math.floor(225 + 25 * beat + boost * 0.6));
+                ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+                ctx.fill();
+            }
             break;
         }
-
         case TileType.CHECKER_DARK: {
-            const beat = Math.cos(timeMs / 200 + (gx + gy) * 0.5);
-            const r = Math.floor(210 + 40 * beat);
-            const b = Math.floor(175 + 65 * beat);
-            ctx.fillStyle = `rgb(${r}, 20, ${b})`;
-            ctx.fill();
+            const energy = Math.max(0, Math.min(1, beatEnergy));
+            if (neonDropActive) {
+                const hue = (timeMs * 0.24 + (gx - gy) * 38 + 180) % 360;
+                const lit = 42 + energy * 24;
+                ctx.fillStyle = `hsl(${hue.toFixed(0)}, 94%, ${lit.toFixed(0)}%)`;
+                ctx.fill();
+                ctx.strokeStyle = 'rgba(255, 240, 120, 0.4)';
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
+            } else {
+                const beat = Math.cos(timeMs / 210 + (gx + gy) * 0.55);
+                const boost = energy * 42;
+                const r = Math.min(255, Math.floor(198 + 42 * beat + boost));
+                const g = Math.min(255, Math.floor(26 + boost * 0.7));
+                const b = Math.min(255, Math.floor(165 + 65 * beat + boost * 0.8));
+                ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+                ctx.fill();
+            }
             break;
         }
-
-        case TileType.STEEL_GRID: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#2c333d' : '#252b34';
-            ctx.fill();
-
-            ctx.fillStyle = '#4e5a6b';
-            ctx.fillRect(sx - 4, sy - 2, 2, 2);
-            ctx.fillRect(sx + 3, sy + 1, 2, 2);
-            break;
-        }
-
         case TileType.WATER: {
             const wave = Math.sin(timeMs / 280 + gx * 0.8 + gy * 0.8);
             const g = Math.floor(165 + 30 * wave);
             const b = Math.floor(225 + 30 * wave);
             ctx.fillStyle = `rgb(0, ${g}, ${b})`;
             ctx.fill();
-
-            // Subtle crisp shoreline foam highlight along top-left/top-right water edge
-            ctx.strokeStyle = 'rgba(205, 250, 255, 0.32)';
+            ctx.strokeStyle = 'rgba(225, 252, 255, 0.55)';
             ctx.lineWidth = 1.2;
             ctx.beginPath();
-            ctx.moveTo(sx - TILE_WIDTH / 2 + 4, sy);
-            ctx.lineTo(sx, sy - TILE_HEIGHT / 2 + 2);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 4, sy);
+            ctx.arc(sx, cy, 6 + wave * 2.5, 0, Math.PI);
             ctx.stroke();
 
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.arc(sx, sy, 7 + wave * 3, 0, Math.PI);
-            ctx.stroke();
-
-            // Render 3D Kenney water lilies on select Koi Pond tiles
-            if ((gx === 9 && gy === 23) || (gx === 13 && gy === 24)) {
-                drawIsoDetailSprite(ctx, 'lily_large', sx, sy, 1.15, wave * 1.2, 0);
-            } else if ((gx === 10 && gy === 25) || (gx === 12 && gy === 22)) {
-                drawIsoDetailSprite(ctx, 'lily_small', sx, sy, 1.1, -wave, 1);
+            if ((gx === 5 && gy === 15) || (gx === 7 && gy === 16)) {
+                drawIsoDetailSprite(ctx, 'lily_large', sx, cy, 1.0, wave * 1.1, 0);
+            } else if (gx === 6 && gy === 14) {
+                drawIsoDetailSprite(ctx, 'lily_small', sx, cy, 0.95, -wave, 1);
             }
             break;
         }
-
-        case TileType.CARPET_PURPLE: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#32124a' : '#2a0e3f';
+        case TileType.DICE_SEAT: {
+            const pulse = 0.72 + 0.28 * Math.sin(timeMs / 240);
+            ctx.fillStyle = '#092b24';
             ctx.fill();
-            break;
-        }
-
-        case TileType.CARPET_TEAL: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#0c3b40' : '#093034';
-            ctx.fill();
-            break;
-        }
-
-        case TileType.WALL_BRICK: {
-            const wallH = 18;
-            ctx.fillStyle = '#252538';
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 - wallH);
-            ctx.lineTo(sx + TILE_WIDTH / 2, sy - wallH);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - wallH);
-            ctx.lineTo(sx - TILE_WIDTH / 2, sy - wallH);
-            ctx.closePath();
-            ctx.fill();
-            ctx.strokeStyle = '#00ffff';
-            ctx.lineWidth = 0.8;
+            ctx.strokeStyle = `rgba(0, 255, 255, ${0.88 * pulse})`;
+            ctx.lineWidth = 1.6;
             ctx.stroke();
 
-            ctx.fillStyle = '#191926';
+            const seatDef = CASINO_DICE_SEATS.find((s) => s.tile.x === gx && s.tile.y === gy);
+            const seatLabel = seatDef ? `P${seatDef.seatIndex + 1}` : 'P';
+            ctx.fillStyle = '#00ffff';
             ctx.beginPath();
-            ctx.moveTo(sx - TILE_WIDTH / 2, sy - wallH);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - wallH);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2);
-            ctx.lineTo(sx - TILE_WIDTH / 2, sy);
-            ctx.closePath();
+            ctx.ellipse(sx, cy, 11, 6.5, 0, 0, Math.PI * 2);
             ctx.fill();
-
-            ctx.fillStyle = '#12121c';
-            ctx.beginPath();
-            ctx.moveTo(sx + TILE_WIDTH / 2, sy - wallH);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - wallH);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2);
-            ctx.lineTo(sx + TILE_WIDTH / 2, sy);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.restore();
-            return;
-        }
-
-        case TileType.GRASS_LUSH:
-        case TileType.GRASS_MEADOW: {
-            const isLush = type === TileType.GRASS_LUSH;
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isLush
-                ? isAlt
-                    ? '#236e38'
-                    : '#1d5e2f'
-                : isAlt
-                  ? '#2b7d42'
-                  : '#256e39';
-            ctx.fill();
-
-            // Crisp grass blade detail tufts
-            ctx.strokeStyle = isLush ? 'rgba(65, 185, 95, 0.65)' : 'rgba(90, 210, 115, 0.65)';
-            ctx.lineWidth = 1.1;
-            const offset = ((gx * 7 + gy * 13) % 5) - 2;
-            ctx.beginPath();
-            ctx.moveTo(sx - 6 + offset, sy + 2);
-            ctx.lineTo(sx - 8 + offset, sy - 3);
-            ctx.moveTo(sx + 5 - offset, sy + 3);
-            ctx.lineTo(sx + 7 - offset, sy - 2);
-            ctx.stroke();
-            break;
-        }
-
-        case TileType.FLOWER_PATCH: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#26733b' : '#206332';
-            ctx.fill();
-
-            // Render real 3D Kenney flower & mushroom sprites on top of the grass diamond
-            const flowerKeys = ['flower_red', 'flower_purple', 'flower_yellow', 'mushroom_red'];
-            const k1 = flowerKeys[(gx * 3 + gy) % flowerKeys.length];
-            const k2 = flowerKeys[(gx + gy * 5 + 1) % flowerKeys.length];
-            const drewSprite = drawIsoDetailSprite(ctx, k1, sx, sy, 1.15, -7, -2);
-            drawIsoDetailSprite(ctx, k2, sx, sy, 1.05, 7, 2);
-
-            if (!drewSprite) {
-                const flowerColors = ['#ff80ab', '#ffd740', '#80d8ff', '#ffffff'];
-                ctx.fillStyle = flowerColors[(gx * 3 + gy) % flowerColors.length];
-                ctx.beginPath();
-                ctx.arc(sx - 7, sy - 1, 2.2, 0, Math.PI * 2);
-                ctx.fill();
-            }
-            break;
-        }
-
-        case TileType.STONE_PATH: {
-            const isAlt = (gx + gy) % 2 === 0;
-            ctx.fillStyle = isAlt ? '#746e62' : '#686256';
-            ctx.fill();
-
-            // Crisp vector cobblestone stepping stones
-            ctx.fillStyle = isAlt ? '#968f80' : '#8a8375';
-            ctx.strokeStyle = 'rgba(42, 38, 32, 0.45)';
+            ctx.strokeStyle = '#002233';
             ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.ellipse(sx - 6, sy - 1, 7.5, 4, 0, 0, Math.PI * 2);
-            ctx.fill();
             ctx.stroke();
-
-            ctx.fillStyle = isAlt ? '#878072' : '#968f80';
-            ctx.beginPath();
-            ctx.ellipse(sx + 6, sy + 2, 6, 3.2, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
+            ctx.font = 'bold 9px monospace';
+            ctx.fillStyle = '#000000';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(seatLabel, sx, cy + 0.5);
             break;
         }
-
+        case TileType.ROULETTE_MAT: {
+            const meta = ROULETTE_MAT_META[`${gx},${gy}`] || { bg: '#0a5c36', icon: '🐸', label: '3x' };
+            ctx.fillStyle = meta.bg;
+            ctx.fill();
+            ctx.strokeStyle = '#ffd700';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.font = '11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(meta.icon, sx - 8, cy);
+            ctx.font = 'bold 9px monospace';
+            ctx.fillStyle = '#ffd700';
+            ctx.fillText(meta.label, sx + 9, cy + 0.5);
+            break;
+        }
         case TileType.FOREST_PORTAL: {
             const pulse = 0.65 + 0.35 * Math.sin(timeMs / 220);
             ctx.fillStyle = '#0d3d28';
             ctx.fill();
-
             ctx.strokeStyle = `rgba(0, 255, 136, ${0.9 * pulse})`;
             ctx.lineWidth = 2;
             ctx.stroke();
-
-            ctx.fillStyle = `rgba(0, 255, 160, ${0.25 * pulse})`;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 + 3);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 6, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - 3);
-            ctx.lineTo(sx - TILE_WIDTH / 2 + 6, sy);
-            ctx.closePath();
-            ctx.fill();
-
             ctx.font = 'bold 9px monospace';
             ctx.fillStyle = '#a7ffeb';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(gx === 0 ? '← CASINO' : 'WOODS →', sx, sy);
+            ctx.fillText(gx === 0 ? '← CASINO' : 'PARK →', sx, cy);
             break;
         }
-
         case TileType.MUSEUM_PORTAL: {
             const pulse = 0.65 + 0.35 * Math.sin(timeMs / 220);
             ctx.fillStyle = '#24123b';
             ctx.fill();
-
             ctx.strokeStyle = `rgba(255, 215, 0, ${0.92 * pulse})`;
             ctx.lineWidth = 2;
             ctx.stroke();
-
-            ctx.fillStyle = `rgba(224, 176, 255, ${0.28 * pulse})`;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy - TILE_HEIGHT / 2 + 3);
-            ctx.lineTo(sx + TILE_WIDTH / 2 - 6, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 - 3);
-            ctx.lineTo(sx - TILE_WIDTH / 2 + 6, sy);
-            ctx.closePath();
-            ctx.fill();
-
             ctx.font = 'bold 9px monospace';
             ctx.fillStyle = '#ffe57f';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(gx === 0 ? '← MUSEUM' : 'CASINO →', sx, sy);
+            ctx.fillText(gx === 0 ? '← MUSEUM' : 'CASINO →', sx, cy);
             break;
         }
-
         default:
-            ctx.fillStyle = '#111111';
-            ctx.fill();
+            break;
     }
-
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.36)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-    ctx.beginPath();
-    ctx.moveTo(sx - TILE_WIDTH / 2, sy);
-    ctx.lineTo(sx, sy - TILE_HEIGHT / 2);
-    ctx.lineTo(sx + TILE_WIDTH / 2, sy);
-    ctx.stroke();
 
     ctx.restore();
 }
@@ -1734,92 +1017,13 @@ export class StaticFloorCache {
     public height = 0;
 
     public build(zone: WorldZone = 'casino') {
-        if (typeof document === 'undefined') return;
-
-        const tiles =
-            zone === 'forest'
-                ? FOREST_TILES
-                : zone === 'museum'
-                  ? MUSEUM_TILES
-                  : WORLD_TILES;
-        const padX = TILE_WIDTH * 2;
-        const padY = TILE_HEIGHT * 3;
-        this.width = MAP_SIZE * TILE_WIDTH + padX * 2;
-        this.height = MAP_SIZE * TILE_HEIGHT + padY * 2;
-        this.originX = this.width / 2;
-        this.originY = padY;
-
-        const c = document.createElement('canvas');
-        c.width = this.width;
-        c.height = this.height;
-        const ctx = c.getContext('2d');
-        if (!ctx) return;
-
-        // Sculpted 3D Floating-Island Foundation Skirt along SW (x=0) and SE (y=MAP_SIZE-1) outer edges
-        const skirtH = 16;
-        const leftSkirtCol =
-            zone === 'forest' ? '#2c422c' : zone === 'museum' ? '#3d345c' : '#231b3d';
-        const rightSkirtCol =
-            zone === 'forest' ? '#1e2e20' : zone === 'museum' ? '#292242' : '#161028';
-        const trimStroke =
-            zone === 'forest'
-                ? 'rgba(105, 240, 174, 0.35)'
-                : zone === 'museum'
-                  ? 'rgba(255, 215, 0, 0.4)'
-                  : 'rgba(0, 229, 255, 0.32)';
-
-        // Left SW outer cliff face (y === MAP_SIZE - 1, x from 0..MAP_SIZE-1)
-        for (let x = 0; x < MAP_SIZE; x++) {
-            const gx = x + 0.5;
-            const gy = MAP_SIZE - 0.5;
-            const sx = (gx - gy) * (TILE_WIDTH / 2) + this.originX;
-            const sy = (gx + gy) * (TILE_HEIGHT / 2) + this.originY;
-            ctx.fillStyle = leftSkirtCol;
-            ctx.beginPath();
-            ctx.moveTo(sx - TILE_WIDTH / 2, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 + skirtH);
-            ctx.lineTo(sx - TILE_WIDTH / 2, sy + skirtH);
-            ctx.closePath();
-            ctx.fill();
-            ctx.strokeStyle = trimStroke;
-            ctx.lineWidth = 1;
-            ctx.stroke();
-        }
-
-        // Right SE outer cliff face (x === MAP_SIZE - 1, y from 0..MAP_SIZE-1)
-        for (let y = 0; y < MAP_SIZE; y++) {
-            const gx = MAP_SIZE - 0.5;
-            const gy = y + 0.5;
-            const sx = (gx - gy) * (TILE_WIDTH / 2) + this.originX;
-            const sy = (gx + gy) * (TILE_HEIGHT / 2) + this.originY;
-            ctx.fillStyle = rightSkirtCol;
-            ctx.beginPath();
-            ctx.moveTo(sx + TILE_WIDTH / 2, sy);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2);
-            ctx.lineTo(sx, sy + TILE_HEIGHT / 2 + skirtH);
-            ctx.lineTo(sx + TILE_WIDTH / 2, sy + skirtH);
-            ctx.closePath();
-            ctx.fill();
-            ctx.strokeStyle = trimStroke;
-            ctx.lineWidth = 1;
-            ctx.stroke();
-        }
-
-        for (let y = 0; y < MAP_SIZE; y++) {
-            for (let x = 0; x < MAP_SIZE; x++) {
-                const tileType = tiles[y][x];
-                if (!tileType) continue;
-
-                const gx = x + 0.5;
-                const gy = y + 0.5;
-                const sx = (gx - gy) * (TILE_WIDTH / 2) + this.originX;
-                const sy = (gx + gy) * (TILE_HEIGHT / 2) + this.originY;
-
-                drawRichIsometricTile(ctx, sx, sy, tileType, x, y, 0);
-            }
-        }
-
-        this.canvas = c;
+        const tiles = zone === 'forest' ? FOREST_TILES : zone === 'museum' ? MUSEUM_TILES : WORLD_TILES;
+        const baked = bakeStaticZoneFloor(zone, tiles);
+        if (!baked) return;
+        this.canvas = baked.canvas;
+        this.originX = baked.originX;
+        this.originY = baked.originY;
+        this.width = baked.width;
+        this.height = baked.height;
     }
 }

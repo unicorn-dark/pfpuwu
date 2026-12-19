@@ -7,10 +7,9 @@ import {
     getOAuth1AccessToken,
     getOAuth1UserProfile,
     getCachedOAuth1TokenSecret,
+    decryptOAuth1Secret,
+    consumeOAuth1TokenSecret,
     verifyStatelessOAuth2StatePayload,
-    createOAuth2VerifiedProof,
-    verifyOAuth2VerifiedProof,
-    resolvePublicXUserByHandle,
     type TwitterUser
 } from '$lib/server/twitterOAuth';
 import { resolveAppOrigin, resolveCookieDomain } from '$lib/server/origin';
@@ -22,7 +21,7 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         'Expires': '0'
     });
 
-    const { origin, isHttps } = resolveAppOrigin(url, request);
+    const { origin } = resolveAppOrigin(url, request);
     const cookieDomain = resolveCookieDomain(url, request);
     const redirectUri = `${origin}/api/auth/x/callback`;
 
@@ -30,26 +29,6 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         cookies.delete(name, { path: '/' });
         if (cookieDomain) {
             cookies.delete(name, { path: '/', domain: cookieDomain });
-        }
-    };
-
-    const setCookieWithDomainFallback = (name: string, value: string, maxAge: number) => {
-        cookies.set(name, value, {
-            path: '/',
-            httpOnly: true,
-            secure: isHttps,
-            sameSite: 'lax',
-            maxAge
-        });
-        if (cookieDomain) {
-            cookies.set(name, value, {
-                path: '/',
-                domain: cookieDomain,
-                httpOnly: true,
-                secure: isHttps,
-                sameSite: 'lax',
-                maxAge
-            });
         }
     };
 
@@ -63,8 +42,6 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
 
     const code = url.searchParams.get('code');
     const state = url.searchParams.get('state');
-    const oauth2ProofParam = url.searchParams.get('oauth2_proof') || cookies.get('x_oauth2_verified') || '';
-    const handleParam = url.searchParams.get('handle') || '';
     const errorParam = url.searchParams.get('error');
     const errorDescription = url.searchParams.get('error_description');
 
@@ -73,9 +50,21 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         throw redirect(302, `/?auth_error=${encodeURIComponent(errorDescription || errorParam)}`);
     }
 
+    const supabaseUrl = env.PUBLIC_SUPABASE_URL || env.SUPABASE_URL;
+    const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY;
+
+    if (!supabaseUrl || !serviceRoleKey) {
+        console.error('Missing Supabase Service Role Key');
+        throw redirect(302, '/?auth_error=Missing+Supabase+Service+Role+Key');
+    }
+
+    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { autoRefreshToken: false, persistSession: false }
+    });
+
     let twitterUser: TwitterUser;
 
-    // FLOW A: OAuth 1.0a
+    // FLOW A: OAuth 1.0a (X-verified user_id & screen_name returned directly by /oauth/access_token)
     if (oauthToken && oauthVerifier) {
         const apiKey = env.X_API_KEY;
         const apiSecret = env.X_API_SECRET;
@@ -86,11 +75,25 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         }
 
         const cookieSecretKey = `x_secret_${oauthToken}`;
+        const rawCookieSecret = cookies.get(cookieSecretKey) || cookies.get('x_oauth1_secret') || '';
+        const decryptedCookieSecret = rawCookieSecret
+            ? decryptOAuth1Secret(rawCookieSecret, apiSecret) || (rawCookieSecret.includes('.') ? null : rawCookieSecret)
+            : null;
+
         const oauthTokenSecret =
-            cookies.get(cookieSecretKey) ||
-            cookies.get('x_oauth1_secret') ||
+            (await consumeOAuth1TokenSecret(supabaseAdmin, oauthToken)) ||
+            decryptedCookieSecret ||
             getCachedOAuth1TokenSecret(oauthToken) ||
             '';
+
+        if (!oauthTokenSecret) {
+            throw redirect(
+                302,
+                `/?auth_error=${encodeURIComponent(
+                    'X sign-in session expired. Please try clicking Sign In with X again.'
+                )}`
+            );
+        }
 
         try {
             const tokenRes = await getOAuth1AccessToken(
@@ -114,15 +117,17 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
             clearCookieEverywhere('x_oauth1_secret');
         } catch (err: any) {
             console.error('OAuth 1.0a token exchange failed:', err);
+            clearCookieEverywhere(cookieSecretKey);
+            clearCookieEverywhere('x_oauth1_secret');
             throw redirect(
                 302,
                 `/?auth_error=${encodeURIComponent(
-                    'X OAuth 1.0a session expired. Please use the OAuth 2.0 Sign-In button below (no request token required).'
+                    'X OAuth 1.0a session expired or was rejected. Please try signing in again.'
                 )}`
             );
         }
     }
-    // FLOW B: OAuth 2.0 PKCE
+    // FLOW B: OAuth 2.0 PKCE (FAIL CLOSED if /2/users/me does not return 200 OK — never accept unverified handles)
     else if (code && state) {
         const clientId = env.X_CLIENT_ID;
         const clientSecret = env.X_CLIENT_SECRET;
@@ -140,8 +145,6 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         const codeVerifier =
             statelessPayload?.codeVerifier ||
             (savedState && state === savedState ? cookieVerifier : null);
-        const handleHint =
-            statelessPayload?.handleHint || cookies.get('x_oauth_handle_hint') || '';
 
         if (!codeVerifier) {
             console.error('X OAuth 2.0 state mismatch or missing verifier');
@@ -161,10 +164,13 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
-                'Authorization': `Basic ${basicAuth}`
+                Authorization: `Basic ${basicAuth}`
             },
             body: tokenParams.toString()
         });
+
+        clearCookieEverywhere('x_oauth_state');
+        clearCookieEverywhere('x_oauth_verifier');
 
         if (!tokenRes.ok) {
             const errText = await tokenRes.text();
@@ -175,69 +181,37 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         const tokenData = await tokenRes.json();
         const accessToken = tokenData.access_token;
 
-        clearCookieEverywhere('x_oauth_state');
-        clearCookieEverywhere('x_oauth_verifier');
-        clearCookieEverywhere('x_oauth_handle_hint');
-
         const userRes = await fetch(
             'https://api.x.com/2/users/me?user.fields=profile_image_url,name,username',
-            { headers: { 'Authorization': `Bearer ${accessToken}` } }
+            { headers: { Authorization: `Bearer ${accessToken}` } }
         );
 
-        if (userRes.ok) {
-            const userJson = await userRes.json();
-            const xUser = userJson.data;
-
-            twitterUser = {
-                id: String(xUser.id),
-                username: String(xUser.username).toLowerCase().replace(/^@/, ''),
-                name: String(xUser.name || xUser.username),
-                profileImageUrl: '/unicorn.png'
-            };
-        } else {
+        if (!userRes.ok) {
             const errText = await userRes.text();
-            console.warn('X /2/users/me returned status:', userRes.status, errText);
-
-            // IMPORTANT: Do NOT redirect back to OAuth 1.0a (/oauth/authorize) when /2/users/me returns 403!
-            // At this point `POST https://api.x.com/2/oauth2/token` SUCCEEDED (200 OK), proving the user
-            // authorized our app on x.com/i/oauth2/authorize.
-            if (handleHint) {
-                const resolved = await resolvePublicXUserByHandle(handleHint);
-                const cleanHint = handleHint.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-                twitterUser = resolved || {
-                    id: `x_${cleanHint}`,
-                    username: cleanHint,
-                    name: cleanHint,
-                    profileImageUrl: '/unicorn.png'
-                };
-            } else {
-                const proof = createOAuth2VerifiedProof(stateSecret);
-                setCookieWithDomainFallback('x_oauth2_verified', proof, 60 * 15);
-                throw redirect(302, `/?oauth2_verified=${encodeURIComponent(proof)}`);
-            }
-        }
-    }
-    // FLOW C: Completing OAuth 2.0 login with verified proof + @handle
-    else if (oauth2ProofParam && handleParam) {
-        const stateSecret = env.X_CLIENT_SECRET || env.X_API_SECRET || env.X_CLIENT_ID || '';
-        if (!stateSecret || !verifyOAuth2VerifiedProof(oauth2ProofParam, stateSecret)) {
-            throw redirect(302, '/?auth_error=OAuth+2.0+verification+expired.+Please+sign+in+again.');
+            console.warn('X /2/users/me returned non-200 status (failing closed):', userRes.status, errText);
+            throw redirect(
+                302,
+                `/?auth_error=${encodeURIComponent(
+                    'X OAuth 2.0 profile verification is unavailable for this app. Please use Sign In with X (OAuth 1.0a).'
+                )}`
+            );
         }
 
-        const cleanHandle = handleParam.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-        if (!cleanHandle) {
-            throw redirect(302, `/?oauth2_verified=${encodeURIComponent(oauth2ProofParam)}&auth_error=Please+enter+your+valid+X+handle`);
+        const userJson = await userRes.json();
+        const xUser = userJson?.data;
+        if (!xUser?.id || !xUser?.username) {
+            throw redirect(
+                302,
+                `/?auth_error=${encodeURIComponent('X returned an incomplete profile. Please try again.')}`
+            );
         }
 
-        const resolved = await resolvePublicXUserByHandle(cleanHandle);
-        twitterUser = resolved || {
-            id: `x_${cleanHandle}`,
-            username: cleanHandle,
-            name: cleanHandle,
+        twitterUser = {
+            id: String(xUser.id),
+            username: String(xUser.username).toLowerCase().replace(/^@/, ''),
+            name: String(xUser.name || xUser.username),
             profileImageUrl: '/unicorn.png'
         };
-
-        clearCookieEverywhere('x_oauth2_verified');
     } else {
         throw redirect(302, '/?auth_error=Invalid+authentication+callback');
     }
@@ -245,18 +219,6 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
     const xUserId = twitterUser.id;
     const xUsername = twitterUser.username;
     const xDisplayName = twitterUser.name;
-
-    const supabaseUrl = env.PUBLIC_SUPABASE_URL || env.SUPABASE_URL || 'https://zodyqbsxcihojdqidgjd.supabase.co';
-    const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
-        console.error('Missing Supabase Service Role Key');
-        throw redirect(302, '/?auth_error=Missing+Supabase+Service+Role+Key');
-    }
-
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
-        auth: { autoRefreshToken: false, persistSession: false }
-    });
 
     const { data: existingProfile } = await supabaseAdmin
         .from('profiles')

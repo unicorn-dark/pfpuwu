@@ -70,27 +70,88 @@ RING_OPTIONS.sort((a, b) => {
     return parseInt(a.id) - parseInt(b.id);
 });
 
-// Global in-memory image cache shared between BIOS loader and PFP Maker
+// Global in-memory image cache shared between BIOS loader, PFP Maker, and UwU World.
+// Bounded LRU cache prevents unbounded RGBA memory growth on mobile Safari.
+const MAX_TRAIT_CACHE = 96;
 export const traitImageCache = new Map<string, HTMLImageElement>();
+const traitInflightPromises = new Map<string, Promise<HTMLImageElement | null>>();
 
-export function getCachedTraitImage(src: string): Promise<HTMLImageElement | null> {
+/**
+ * Maps a full-res `/traits/.../*.png` URL to the compact `256x256` WebP runtime sprite
+ * under `/traits-256/.../*.webp`. Non-trait URLs pass through unchanged.
+ */
+export function toRuntimeTraitUrl(src: string): string {
+    if (!src) return src;
+    if (src.startsWith('/traits/') && /\.png$/i.test(src)) {
+        return src.replace(/^\/traits\//, '/traits-256/').replace(/\.png$/i, '.webp');
+    }
+    return src;
+}
+
+function lruGet(key: string): HTMLImageElement | undefined {
+    const val = traitImageCache.get(key);
+    if (val) {
+        traitImageCache.delete(key);
+        traitImageCache.set(key, val);
+    }
+    return val;
+}
+
+function lruSet(key: string, img: HTMLImageElement): void {
+    if (traitImageCache.has(key)) {
+        traitImageCache.delete(key);
+    } else if (traitImageCache.size >= MAX_TRAIT_CACHE) {
+        const oldestKey = traitImageCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            traitImageCache.delete(oldestKey);
+        }
+    }
+    traitImageCache.set(key, img);
+}
+
+function loadSingleTraitUrl(url: string): Promise<HTMLImageElement | null> {
+    return new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = url;
+    });
+}
+
+export function getCachedTraitImage(
+    src: string,
+    options?: { hd?: boolean }
+): Promise<HTMLImageElement | null> {
     if (!src) return Promise.resolve(null);
-    const cached = traitImageCache.get(src);
+    const useHd = Boolean(options?.hd);
+    const targetUrl = useHd ? src : toRuntimeTraitUrl(src);
+
+    const cached = lruGet(targetUrl);
     if (cached) return Promise.resolve(cached);
 
     if (typeof window === "undefined") return Promise.resolve(null);
 
-    return new Promise((resolve) => {
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.onload = () => {
-            traitImageCache.set(src, img);
-            resolve(img);
-        };
-        img.onerror = () => {
-            console.warn(`Failed to load: ${src}`);
-            resolve(null);
-        };
-        img.src = src;
-    });
+    const inflight = traitInflightPromises.get(targetUrl);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+        try {
+            let img = await loadSingleTraitUrl(targetUrl);
+            if (!img && targetUrl !== src) {
+                img = await loadSingleTraitUrl(src);
+            }
+            if (img) {
+                lruSet(targetUrl, img);
+            } else {
+                console.warn(`Failed to load: ${src}`);
+            }
+            return img;
+        } finally {
+            traitInflightPromises.delete(targetUrl);
+        }
+    })();
+
+    traitInflightPromises.set(targetUrl, promise);
+    return promise;
 }

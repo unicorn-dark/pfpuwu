@@ -2,11 +2,11 @@
 // Procedural Web Audio API Casino Foley & Suspense Synthesizer
 import { get } from 'svelte/store';
 import { soundEnabled, soundVolume } from '$lib/utils/audio';
+import { audioHub } from '$lib/game/audio/audioHub';
 
 export class CasinoAudioEngine {
 	private ctx: AudioContext | null = null;
 	private master: GainNode | null = null;
-	private compressor: DynamicsCompressorNode | null = null;
 	private whiteNoise: AudioBuffer | null = null;
 	private localMuted = false;
 
@@ -20,25 +20,16 @@ export class CasinoAudioEngine {
 
 	private ensureAudio(): { ctx: AudioContext; out: GainNode } | null {
 		if (typeof window === 'undefined' || this.isMuted()) return null;
-		const AudioCtx =
-			window.AudioContext ||
-			(window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-		if (!AudioCtx) return null;
+		const shared = audioHub.getContext();
+		if (!shared) return null;
 
-		if (!this.ctx) {
-			this.ctx = new AudioCtx();
-			this.compressor = this.ctx.createDynamicsCompressor();
-			this.compressor.threshold.setValueAtTime(-16, this.ctx.currentTime);
-			this.compressor.knee.setValueAtTime(14, this.ctx.currentTime);
-			this.compressor.ratio.setValueAtTime(5, this.ctx.currentTime);
-			this.compressor.attack.setValueAtTime(0.004, this.ctx.currentTime);
-			this.compressor.release.setValueAtTime(0.18, this.ctx.currentTime);
-
+		if (this.ctx !== shared) {
+			this.ctx = shared;
 			this.master = this.ctx.createGain();
 			const vol = Math.min(1.0, Math.max(0.15, get(soundVolume) * 0.85));
 			this.master.gain.setValueAtTime(vol, this.ctx.currentTime);
-			this.master.connect(this.compressor);
-			this.compressor.connect(this.ctx.destination);
+			const sfxBus = audioHub.sfxBus;
+			this.master.connect(sfxBus || this.ctx.destination);
 
 			const len = Math.floor(this.ctx.sampleRate * 1.2);
 			this.whiteNoise = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
@@ -48,9 +39,7 @@ export class CasinoAudioEngine {
 			}
 		}
 
-		if (this.ctx.state === 'suspended') {
-			this.ctx.resume().catch(() => {});
-		}
+		audioHub.unlock();
 
 		if (this.master) {
 			const vol = Math.min(1.0, Math.max(0.15, get(soundVolume) * 0.85));
@@ -512,6 +501,70 @@ export class CasinoAudioEngine {
 		const t = ctx.currentTime;
 		this.noiseBurst(ctx, out, t, 0.014, 'highpass', 3800, 3.0, 0.08);
 		this.tone(ctx, out, t, 0.022, 'sine', 1400, 900, 0.05);
+	}
+
+	/** 28. Heartbeat Lub-Dub Thump (trigger squeeze & Sudden Death tension) */
+	public playHeartbeatThump(intensity = 1) {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		const gain = Math.max(0.5, Math.min(1.5, intensity)) * 0.24;
+		this.tone(ctx, out, t, 0.14, 'sine', 62, 36, gain);
+		this.tone(ctx, out, t + 0.17, 0.16, 'sine', 56, 32, gain * 0.78);
+	}
+
+	/** 29. Crisp Hammer Cock (twin metallic sear clicks) */
+	public playHammerCock() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.noiseBurst(ctx, out, t, 0.018, 'highpass', 2200, 4.0, 0.16);
+		this.tone(ctx, out, t, 0.018, 'triangle', 1200, 820, 0.08);
+		this.noiseBurst(ctx, out, t + 0.042, 0.024, 'highpass', 3100, 4.5, 0.2);
+		this.tone(ctx, out, t + 0.042, 0.022, 'triangle', 1550, 980, 0.09);
+	}
+
+	/** 30. Sawed-Off Barrel Rasp + Steel Snap */
+	public playSawBarrel() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		this.noiseBurst(ctx, out, t, 0.09, 'bandpass', 950, 3.0, 0.22);
+		this.noiseBurst(ctx, out, t + 0.08, 0.11, 'bandpass', 1800, 3.5, 0.24);
+		this.tone(ctx, out, t + 0.18, 0.09, 'sawtooth', 240, 75, 0.18);
+		this.noiseBurst(ctx, out, t + 0.18, 0.04, 'highpass', 2800, 2.5, 0.2);
+	}
+
+	/** 31. Handcuffs Metallic Ratchet Lock */
+	public playCuffsLock() {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		const freqs = [1650, 1900, 2150];
+		freqs.forEach((f, idx) => {
+			const at = t + idx * 0.036;
+			this.noiseBurst(ctx, out, at, 0.022, 'bandpass', f, 5.0, 0.18);
+			this.tone(ctx, out, at, 0.025, 'square', f * 0.55, f * 0.4, 0.05);
+		});
+	}
+
+	/** 32. Staggered Brass/Plastic Shell Drop Clink */
+	public playShellDrop(isLive: boolean) {
+		const audio = this.ensureAudio();
+		if (!audio) return;
+		const { ctx, out } = audio;
+		const t = ctx.currentTime;
+		if (isLive) {
+			this.tone(ctx, out, t, 0.06, 'triangle', 740, 520, 0.11);
+			this.tone(ctx, out, t, 0.045, 'sine', 1480, 1180, 0.06);
+		} else {
+			this.tone(ctx, out, t, 0.055, 'triangle', 1120, 860, 0.09);
+			this.tone(ctx, out, t, 0.04, 'sine', 2240, 1780, 0.05);
+		}
 	}
 }
 

@@ -17,6 +17,7 @@
         initialHeight = 300,
         minWidth = 250,
         minHeight = 150,
+        initialMaximized = false,
         children
     } = $props();
 
@@ -24,16 +25,26 @@
     const vw = isBrowser ? window.innerWidth : 1024;
     const vh = isBrowser ? window.innerHeight : 768;
 
-    let width = $state(Math.min(initialWidth, vw));
-    let height = $state(Math.min(initialHeight, vh - 35));
-
+    const restoredWidth = Math.min(initialWidth, Math.max(minWidth, vw - 24));
+    const restoredHeight = Math.min(initialHeight, Math.max(minHeight, vh - 48));
     const stagger = ((zIndex % 5) - 2) * 16;
-    let left = $state(Math.max(0, Math.floor(vw / 2 - width / 2 + stagger)));
-    let top = $state(Math.max(0, Math.floor((vh - 35) / 2 - height / 2 + stagger)));
+    const restoredLeft = Math.max(0, Math.floor(vw / 2 - restoredWidth / 2 + stagger));
+    const restoredTop = Math.max(0, Math.floor((vh - 35) / 2 - restoredHeight / 2 + stagger));
+    const startMaximized = Boolean(initialMaximized && isBrowser && vw > 768);
+
+    let width = $state(startMaximized ? vw : restoredWidth);
+    let height = $state(startMaximized ? vh - 35 : restoredHeight);
+    let left = $state(startMaximized ? 0 : restoredLeft);
+    let top = $state(startMaximized ? 0 : restoredTop);
 
     // --- MAXIMIZE LOGIC ---
-    let isMaximized = $state(false);
-    let preMaxState = { top: 0, left: 0, width: 0, height: 0 };
+    let isMaximized = $state(startMaximized);
+    let preMaxState = {
+        top: restoredTop,
+        left: restoredLeft,
+        width: restoredWidth,
+        height: restoredHeight
+    };
 
     function toggleMaximize() {
         if (!isMaximized) {

@@ -13,8 +13,10 @@
 		activeStation: ParkStationId;
 		chips: number;
 		roundLocked?: boolean;
+		escTrigger?: number;
 		onSwitchStation: (station: ParkStationId) => void;
 		onClose: () => void;
+		onForceLeave?: () => void;
 		children?: Snippet;
 	}
 
@@ -22,10 +24,44 @@
 		activeStation,
 		chips,
 		roundLocked = false,
+		escTrigger = 0,
 		onSwitchStation,
 		onClose,
+		onForceLeave,
 		children
 	}: Props = $props();
+
+	let showLeaveConfirm = $state(false);
+	let lastHandledEscTrigger = 0;
+
+	$effect(() => {
+		if (!roundLocked) showLeaveConfirm = false;
+	});
+
+	$effect(() => {
+		if (escTrigger > lastHandledEscTrigger) {
+			lastHandledEscTrigger = escTrigger;
+			if (roundLocked) {
+				showLeaveConfirm = !showLeaveConfirm;
+			} else {
+				onClose();
+			}
+		}
+	});
+
+	function requestClose() {
+		if (roundLocked) {
+			showLeaveConfirm = true;
+			return;
+		}
+		onClose();
+	}
+
+	function confirmForfeitLeave() {
+		showLeaveConfirm = false;
+		onForceLeave?.();
+		onClose();
+	}
 
 	let mood = $state<ParkMood>('idle');
 	let sfxMuted = $state(false);
@@ -370,12 +406,12 @@
 	class="park-backdrop"
 	onclick={(e) => {
 		e.stopPropagation();
-		if (e.target === e.currentTarget && !roundLocked) onClose();
+		if (e.target === e.currentTarget) requestClose();
 	}}
 >
 	<div
 		bind:this={stageEl}
-		class="park-cabinet mood-{mood}"
+		class="park-cabinet station-{activeStation} mood-{mood}"
 		style="transform: translate3d({shakeOffset.x}px, {shakeOffset.y}px, 0);"
 		onclick={(e) => e.stopPropagation()}
 	>
@@ -400,7 +436,7 @@
 					type="button"
 					class="win98-title-btn"
 					title="Leave station (ESC)"
-					onclick={onClose}
+					onclick={requestClose}
 				>
 					✕
 				</button>
@@ -446,9 +482,27 @@
 						</span>
 					{/each}
 				</div>
-				<button type="button" class="leave-btn" onclick={onClose}>Leave [ESC]</button>
+				<button type="button" class="leave-btn" onclick={requestClose}>Leave [ESC]</button>
 			</div>
 		</header>
+
+		{#if showLeaveConfirm && roundLocked}
+			<div class="leave-confirm-bar" role="alert">
+				<span>⚠️ Duel in progress — leaving forfeits your active wager!</span>
+				<div class="leave-confirm-actions">
+					<button
+						type="button"
+						class="confirm-stay-btn"
+						onclick={() => (showLeaveConfirm = false)}
+					>
+						Keep Fighting
+					</button>
+					<button type="button" class="confirm-leave-btn" onclick={confirmForfeitLeave}>
+						Forfeit &amp; Leave
+					</button>
+				</div>
+			</div>
+		{/if}
 
 		<!-- Main Park Station Content -->
 		<main class="park-stage-body">
@@ -478,8 +532,7 @@
 		align-items: center;
 		justify-content: center;
 		padding: 6px;
-		background: rgba(6, 5, 16, 0.72);
-		backdrop-filter: blur(2px);
+		background: rgba(6, 5, 16, 0.80);
 		animation: fadeIn 140ms ease-out;
 	}
 
@@ -510,6 +563,62 @@
 		overflow: hidden;
 		color: #000000;
 		will-change: transform;
+	}
+
+	.park-cabinet.station-dojo {
+		width: min(880px, 98%);
+		height: min(620px, 96%);
+	}
+
+	@container mmo (max-width: 640px) {
+		.park-cabinet.station-dojo {
+			width: 99%;
+			height: 98%;
+		}
+	}
+
+	.leave-confirm-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		flex-wrap: wrap;
+		margin: 4px 6px 0;
+		padding: 5px 8px;
+		background: #7f1d1d;
+		color: #fef08a;
+		border: 2px solid #ff5252;
+		font-size: 11px;
+		font-weight: 800;
+		flex-shrink: 0;
+	}
+
+	.leave-confirm-actions {
+		display: flex;
+		gap: 5px;
+	}
+
+	.confirm-stay-btn,
+	.confirm-leave-btn {
+		padding: 3px 8px;
+		font-family: inherit;
+		font-size: 10.5px;
+		font-weight: 900;
+		cursor: pointer;
+		border-top: 2px solid #ffffff;
+		border-left: 2px solid #ffffff;
+		border-right: 2px solid #404040;
+		border-bottom: 2px solid #404040;
+	}
+
+	.confirm-stay-btn {
+		background: #d4d0c8;
+		color: #000000;
+	}
+
+	.confirm-leave-btn {
+		background: #dc2626;
+		color: #ffffff;
 	}
 
 	.park-cabinet.mood-tension {

@@ -22,7 +22,6 @@
         type IsoDirection
     } from "$lib/game/isometric/isoMath";
     import {
-        MAP_SIZE,
         WORLD_TILES,
         WORLD_OBJECTS,
         COLLISION_MAP,
@@ -38,10 +37,25 @@
         StaticFloorCache,
         drawRichIsometricTile,
         resolveMoveWithSliding,
-        getCurrentZone,
-        type WorldObject,
         type WorldZone
     } from "$lib/game/isometric/worldMap";
+    import {
+        ZONE_SPAWNS,
+        ZONE_META,
+        CASINO_STATIONS,
+        CASINO_DICE_SEATS,
+        HOUSE_DEALERS,
+        getZoneMapSize,
+        getPortalTransition,
+        findStationAtTile,
+        findNearestStation,
+        getNearestMuseumPedestal as findNearestMuseumPed,
+        getDistanceToStation,
+        getHoverLabelForTile
+    } from "$lib/game/isometric/stationRegistry";
+    import { WorldSimulation, type ActiveStationId } from "$lib/game/isometric/worldSimulation";
+    import { drawWorldObject } from "$lib/game/isometric/worldRenderer";
+    import WorldMinimap from "./WorldMinimap.svelte";
     import { playPaperFlick, playPop } from "$lib/utils/audio";
     import {
         MUSEUM_GALLERY_FEE,
@@ -49,6 +63,8 @@
         isMuseumCuratorAdmin,
         createEmptyMuseumState,
         loadMuseumState,
+        applyMuseumDeltaEvent,
+        syncArtworkRowToNormalizedTable,
         saveArtworkToPersonalVault,
         exhibitArtworkOnSpot,
         submitArtworkToCuratorQueue,
@@ -66,8 +82,8 @@
         type ArtworkItem,
         type MuseumStateSnapshot
     } from "$lib/game/activities/museumArt";
-    import { findPath, type Point } from "$lib/game/isometric/pathfinding";
-    import { preloadIsoAssets, drawIsoObjectSprite } from "$lib/game/isometric/isoAssetLoader";
+    import { findPath } from "$lib/game/isometric/pathfinding";
+    import { preloadIsoAssets } from "$lib/game/isometric/isoAssetLoader";
     import {
         drawCachedGlow,
         drawCachedBackdrop,
@@ -83,6 +99,34 @@
     import { WorldNetworkManager, type DojoPvPEvent, type DojoPvPLobby } from "$lib/game/network/worldNetwork";
     import { ProximityVoiceManager } from "$lib/game/audio/proximityVoice";
     import { casinoAudio } from "$lib/game/audio/casinoAudio";
+    import { audioHub } from "$lib/game/audio/audioHub";
+    import { clubAudio } from "$lib/game/audio/clubAudioEngine";
+    import {
+        CLUB_HYPE_EMOJIS,
+        DJ_TIP_AMOUNT,
+        NEON_DROP_COST,
+        NEON_DROP_DURATION_MS,
+        applyHypeBoost,
+        clampFilterNorm,
+        clampTempoRatio,
+        decayHype,
+        dequeueNextTrack,
+        enqueueTrack,
+        getClubPadDef,
+        isNeonDropActive,
+        isPointOnDancefloor,
+        removeQueuedTrack,
+        type ClubPadId
+    } from "$lib/game/activities/clubNeon";
+    import ClubDeckModal from "./ClubDeckModal.svelte";
+    import ArcadeCabinetsModal from "./ArcadeCabinetsModal.svelte";
+    import {
+        ARCADE_CHAMPION_BONUS,
+        ARCADE_TARGET_PAYOUT,
+        ARCADE_TOKEN_COST,
+        getDailyPeriodKey,
+        type ArcadeCabinetId
+    } from "$lib/game/activities/arcadeEngine";
     import type { CasinoGameId } from "./casino/casinoTypes";
     import {
         RetroSynthesizer,
@@ -92,10 +136,6 @@
         BETTABLE_ROULETTE_SECTORS,
         DJ_TRACKS,
         RETRO_PALETTE_16,
-        CAMPFIRE_TRIVIA_BANK,
-        CAMPFIRE_ICEBREAKER_BANK,
-        KOI_POND_SPECIMENS,
-        type KoiSpecimen,
         type MusicGenre,
         type DiceSeat,
         type PlayerScore,
@@ -106,10 +146,12 @@
         DAILY_REWARD_AMOUNT,
         getDailyRewardStatus,
         loadOrInitPlayerStats,
+        saveLocalPlayerStats,
         syncPlayerStatsToSupabase,
         upsertPlayerInLocalLeaderboardCache,
         fetchLeaderboard,
         executeUwuTransfer,
+        claimDailyRewardRpc,
         loadSavedGraffitiWall,
         saveGraffitiWallState,
         loadActiveWishLanterns,
@@ -130,6 +172,10 @@
         loadArcadeLeaderboards,
         submitArcadeHighScore,
         mergeArcadeLeaderboardMaps,
+        createEmptyCabinetBoards,
+        loadCabinetBoards,
+        submitCabinetScore,
+        type ArcadeCabinetBoards,
         type PlayerEconomyStats,
         type WishLanternRecord,
         type LanternColor,
@@ -143,7 +189,23 @@
     } from "$lib/game/economy/worldEconomy";
     import type { ParkStationId } from "./park/parkTypes";
 
-    let { isMinimized = false }: { isMinimized?: boolean } = $props();
+    let {
+        isMinimized = false,
+        isFocused = true
+    }: { isMinimized?: boolean; isFocused?: boolean } = $props();
+
+    let cachedCtx: CanvasRenderingContext2D | null = null;
+    let currentCanvasDpr = 1;
+    let lastVoiceUpdateMs = 0;
+    let lastGraffitiSyncReplyMs = 0;
+    let dojoBoardDirty = false;
+    let derbyRecordsDirty = false;
+
+    function ensureWorldMusicStarted() {
+        if (!$userProfile || !isMusicPlaying || clubAudio.isPlaying()) return;
+        audioHub.unlock();
+        clubAudio.playTrack(currentTrackId);
+    }
 
     let canvasElement: HTMLCanvasElement | null = $state(null);
     let containerElement: HTMLDivElement | null = $state(null);
@@ -237,30 +299,66 @@
     const forestFloorCache = new StaticFloorCache();
     const museumFloorCache = new StaticFloorCache();
 
-    // Active World Zone ('casino' | 'forest' | 'museum')
+    // Non-Reactive 60 FPS Simulation Container (zero Svelte DOM reconciliations while walking!)
+    const sim = new WorldSimulation();
+    let zoneCounts = $state<{ casino: number; forest: number; museum: number }>({
+        casino: 1,
+        forest: 0,
+        museum: 0
+    });
+    let showAtlasModal = $state(false);
+    let districtRibbonText = $state("");
+    let districtRibbonTimer: number | null = null;
+    let lastVoiceReconcileMs = 0;
+
+    // Active World Zone ('casino' | 'forest' | 'museum') — discrete snapshot synced from sim
     let currentZone = $state<WorldZone>("casino");
 
     // Svelte 5 Reactivity Version Counters
     let diceTick = $state(0);
     let rouletteTick = $state(0);
 
-    // Local Player State — Spawn on the wide-open Central VIP Crosswalk (15.5, 16.5)
+    // Local Player Identity & Discrete Social State (hot coords live on `sim`!)
     let activeSessionUserId = $state("");
     let isLoggingInWithX = $state(false);
     let myId = $state("");
     let myUsername = $state("");
-    let myX = $state(15.5);
-    let myY = $state(16.5);
-    let myDir = $state<IsoDirection>("NW");
-    let isWalking = $state(false);
-    let isDancing = $state(false);
     let currentDanceIndex = $state(0);
     let isSpeaking = $state(false);
-    let walkAnimTick = $state(0);
     let speechBubble = $state<{ text: string; expiresAt: number } | undefined>(undefined);
     let currentEmote = $state<{ icon: string; expiresAt: number } | undefined>(undefined);
     let hasVaultCrown = $state(false);
     let hasHighRollerCrown = $state(false);
+
+    function showDistrictRibbon(name: string) {
+        districtRibbonText = name;
+        if (districtRibbonTimer) clearTimeout(districtRibbonTimer);
+        districtRibbonTimer = window.setTimeout(() => {
+            districtRibbonText = "";
+        }, 2100);
+    }
+
+    function refreshZoneCounts() {
+        if (networkManager) {
+            zoneCounts = networkManager.getZonePlayerCounts(sim.zone);
+        } else {
+            zoneCounts = {
+                casino: sim.zone === "casino" ? 1 : 0,
+                forest: sim.zone === "forest" ? 1 : 0,
+                museum: sim.zone === "museum" ? 1 : 0
+            };
+        }
+    }
+
+    function requireXAuth(reason?: string): boolean {
+        if ($userProfile) return true;
+        authModalReason.set(
+            reason ||
+                "Sign in with 𝕏 to join live players, chat, save your $UWU balance, and play stations."
+        );
+        showAuthModal.set(true);
+        return false;
+    }
 
     // Economy, Balances, Wins/Losses & 24h Daily Reward State
     let chips = $state(2500);
@@ -291,9 +389,7 @@
     // Transparent Unicorn House Dealer Avatar Data URL
     let dealerAvatarSrc = $state("/traits/body/classic.png");
 
-    // Camera, Zoom & Viewport
-    let cameraX = $state(0);
-    let cameraY = $state(0);
+    // Camera Zoom & Viewport (hot cameraX/cameraY live on `sim`!)
     let cameraZoom = $state(1.0);
     let canvasWidth = $state(860);
     let canvasHeight = $state(580);
@@ -302,33 +398,25 @@
     let lastProxX = -999;
     let lastProxY = -999;
 
-    // Navigation & Waypoints
-    let activeWaypoints: Point[] = [];
-    let pendingInteractionTarget: string | null = null;
-    let waypointStuckFrames = 0;
-
     // UI & Status
     let onlineCount = $state(1);
-    let currentZoneName = $state("🎲 Casino Lounge");
+    let currentZoneName = $state(ZONE_META.casino.name);
+    let nearbyPrompt = $state("");
     let chatInput = $state("");
     let chatInputEl: HTMLInputElement | null = $state(null);
     let isChatFocused = $state(false);
     let recentChatLog = $state<Array<{ user: string; text: string; ts: number }>>([]);
     let isMusicPlaying = $state(true);
     let currentTrackId = $state(5); // Start on Ibiza Terrace Deep Organ Groove
-    const DJ_GENRE_FILTERS: Array<MusicGenre | "All"> = [
-        "All",
-        "Lo-Fi",
-        "Synthwave",
-        "House",
-        "Techno",
-        "DnB",
-        "Chiptune",
-        "Classical",
-        "Ambient"
-    ];
-    let selectedGenreFilter = $state<MusicGenre | "All">("All");
-    let roomHype = $state(42);
+    let activeDjUser = $state("Club Neon");
+    let clubHype = $state(24);
+    let clubTrackQueue = $state<number[]>([]);
+    let neonDropEndsAt = $state(0);
+    let djFilterNorm = $state(0);
+    let djTempoRatio = $state(1);
+    let lastClubShockwaveMs = 0;
+    let clubFloatingReacts: Array<{ x: number; y: number; emoji: string; bornMs: number }> = [];
+    let clubBarAdvanceCounter = 0;
     let isMuted = $state(false);
     let hasMicPermission = $state(false);
     let statusNotice = $state("");
@@ -339,7 +427,6 @@
     let showGraffitiModal = $state(false);
     let showDJModal = $state(false);
     let showArcadeModal = $state(false);
-    let showTravelMenu = $state(false);
     let showHubMenu = $state(false);
     let showAudioMenu = $state(false);
     let showEmoteMenu = $state(false);
@@ -361,19 +448,7 @@
     let graffitiSaveTimeout: number | null = null;
 
     // Active Proximity Game Station (Strictly ONE station active at a time)
-    let activeStation = $state<
-        | "none"
-        | "dice"
-        | "roulette"
-        | "blackjack"
-        | "slots"
-        | "crash"
-        | "mines"
-        | "campfire"
-        | "picnic"
-        | "fishing"
-        | "fireflies"
-    >("none");
+    let activeStation = $state<ActiveStationId>("none");
     let isSeatedAtDiceTable = $state(false);
     let myDiceSeatIndex = $state(-1);
     let amIReady = $state(false);
@@ -478,10 +553,11 @@
     });
 
     function openCasinoSeat(game: CasinoGameId) {
+        if (!requireXAuth("Sign in with 𝕏 to sit at Casino tables and wager $UWU.")) return;
         if (!dealerAvatarSrc) dealerAvatarSrc = getTransparentDealerDataUrl();
         ensureCasinoSuiteLoaded();
         openCasinoTable = game;
-        activeWaypoints = [];
+        sim.clearWaypoints();
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
         casinoAudio.playChipClack(1);
     }
@@ -502,6 +578,8 @@
     const PAPER_WISH_COOLDOWN_MS = 20 * 60 * 1000;
     let openParkStation = $state<ParkStationId | null>(null);
     let parkSpaceTrigger = $state(0);
+    let parkEscTrigger = $state(0);
+    let parkForceForfeitTrigger = $state(0);
     let parkRoundLocked = $state(false);
     let sakuraDebates = $state<BonfireDebateRecord[]>([]);
     let dojoLeaderboard = $state<DojoLeaderboardEntry[]>([]);
@@ -522,6 +600,7 @@
             avatarUrl: p.avatarUrl,
             zone: p.zone
         }));
+        refreshZoneCounts();
     }
 
     const paperCooldownRemainingSec = $derived.by(() => {
@@ -539,9 +618,10 @@
     });
 
     function openParkSeat(station: ParkStationId) {
+        if (!requireXAuth("Sign in with 𝕏 to join Sakura Park stations & duels.")) return;
         ensureParkSuiteLoaded();
         openParkStation = station;
-        activeWaypoints = [];
+        sim.clearWaypoints();
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
         casinoAudio.playChipClack(1);
         if (station === "wishes") {
@@ -553,13 +633,23 @@
             refreshOnlineWorldPlayers();
             const cutoff = Date.now() - 18000;
             openDojoPvpTables = openDojoPvpTables.filter((t) => t.ts >= cutoff);
-            loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
+            if (dojoBoardDirty || dojoLeaderboard.length === 0) {
+                dojoBoardDirty = false;
+                loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
+            }
         } else if (station === "derby") {
-            loadKoiDerbyRecords().then((r) => (derbyRecords = r));
+            if (derbyRecordsDirty || derbyRecords.length === 0) {
+                derbyRecordsDirty = false;
+                loadKoiDerbyRecords().then((r) => (derbyRecords = r));
+            }
         }
     }
 
-    function closeParkSeat() {
+    function closeParkSeat(force = false) {
+        if (parkRoundLocked && !force) {
+            parkEscTrigger++;
+            return;
+        }
         openParkStation = null;
         parkRoundLocked = false;
     }
@@ -573,150 +663,22 @@
     let minesSafeClicks = $state(0);
     let minesMessage = $state("Uncover glowing gems and cash out anytime!");
 
-    // --- 90s RETRO ARCADE CENTER STATE (Hardcore Base Difficulty + Persistent High Score Boards) ---
-    type ArcadeGameId = "mines" | "brick" | "snake" | "coin" | "whack";
-    let activeArcadeTab = $state<ArcadeGameId>("brick");
-    let arcadePlayMode = $state<"free" | "token">("free");
-    const ARCADE_TOKEN_COST = 100;
-    const ARCADE_TOKEN_PAYOUT = 200; // 2.0x skill challenge reward for beating hardcore arcade targets
-    let arcadeBestScores = $state<Record<ArcadeGameId, number>>({
-        mines: 0,
-        brick: 0,
-        snake: 0,
-        coin: 0,
-        whack: 0
-    });
-    let arcadeLeaderboards = $state<ArcadeLeaderboardMap>({
-        brick: [],
-        snake: [],
-        coin: [],
-        whack: []
+    // --- 2-CABINET ANTI-SATURATION ARCADE STATE ---
+    let activeArcadeCabinet = $state<ArcadeCabinetId>("snake");
+    let arcadeBoards = $state<ArcadeCabinetBoards>(createEmptyCabinetBoards(getDailyPeriodKey()));
+    const arcadeChampions = $derived({
+        snake: (() => {
+            const top = arcadeBoards.daily.snake[0] || arcadeBoards.alltime.snake[0];
+            return top ? { username: top.username, avatarUrl: top.avatar_url, score: top.score } : null;
+        })(),
+        breaker: (() => {
+            const top = arcadeBoards.daily.breaker[0] || arcadeBoards.alltime.breaker[0];
+            return top ? { username: top.username, avatarUrl: top.avatar_url, score: top.score } : null;
+        })()
     });
 
-    // Arcade Game 2: Neon Brick Breaker (Hardcore Arkanoid: 48px paddle, fast ball, armored top row)
-    interface ArcadeBrick {
-        x: number;
-        y: number;
-        w: number;
-        h: number;
-        color: string;
-        pts: number;
-        hp: number;
-        alive: boolean;
-    }
-    let brickPhase = $state<"idle" | "playing" | "won" | "lost">("idle");
-    let brickScore = $state(0);
-    let brickLives = $state(3);
-    let brickPaddleX = $state(136);
-    const BRICK_PADDLE_WIDTH = 48;
-    let brickBall = $state({ x: 160, y: 190, vx: 4.1, vy: -4.4 });
-    let brickList = $state<ArcadeBrick[]>([]);
-    let brickTimerId: number | null = null;
-    const BRICK_TARGET_SCORE = 600;
-
-    // Arcade Game 3: Cyber Snake 1998 (Fast 78ms tick + Glitch Firewall Obstacles)
-    let snakePhase = $state<"idle" | "playing" | "won" | "lost">("idle");
-    let snakeScore = $state(0);
-    let snakeBody = $state<Array<{ x: number; y: number }>>([
-        { x: 8, y: 6 },
-        { x: 7, y: 6 },
-        { x: 6, y: 6 }
-    ]);
-    let snakeHazards = $state<Array<{ x: number; y: number }>>([
-        { x: 3, y: 2 },
-        { x: 12, y: 2 },
-        { x: 3, y: 9 },
-        { x: 12, y: 9 },
-        { x: 8, y: 3 },
-        { x: 8, y: 9 }
-    ]);
-    let snakeDir = $state<{ x: number; y: number }>({ x: 1, y: 0 });
-    let snakeNextDir = { x: 1, y: 0 };
-    let snakeFood = $state<{ x: number; y: number; kind: "orb" | "unicorn" }>({ x: 12, y: 6, kind: "orb" });
-    let snakeTimerId: number | null = null;
-    const SNAKE_TARGET_SCORE = 450;
-
-    // Arcade Game 4: Cyber Coin Rush (High-Speed 25s Rain Catcher)
-    interface FallingArcadeItem {
-        id: number;
-        x: number;
-        y: number;
-        vy: number;
-        icon: string;
-        pts: number;
-        isBomb: boolean;
-    }
-    let coinPhase = $state<"idle" | "playing" | "done">("idle");
-    let coinScore = $state(0);
-    let coinTimeLeft = $state(25);
-    let coinBasketX = $state(137);
-    const COIN_BASKET_WIDTH = 46;
-    let coinItems = $state<FallingArcadeItem[]>([]);
-    let coinTimerId: number | null = null;
-    let coinCountdownId: number | null = null;
-    const COIN_TARGET_SCORE = 500;
-
-    // Arcade Game 5: Whack-A-Glitch (High-Speed 20s 3x3 Cyber Terminal Reflex)
-    interface GlitchCell {
-        kind: "empty" | "bug" | "golden" | "bomb";
-        expiresAt: number;
-    }
-    let whackPhase = $state<"idle" | "playing" | "done">("idle");
-    let whackScore = $state(0);
-    let whackTimeLeft = $state(20);
-    let whackGrid = $state<GlitchCell[]>(
-        Array.from({ length: 9 }, () => ({ kind: "empty", expiresAt: 0 }))
-    );
-    let whackTimerId: number | null = null;
-    let whackCountdownId: number | null = null;
-    const WHACK_TARGET_SCORE = 480;
-
-    // --- WHISPERING WOODS SOCIAL ACTIVITIES (NON-GAMBLING) ---
-    // 1. Campfire Story & Trivia Circle
-    let campfireMode = $state<"trivia" | "icebreaker">("trivia");
-    let campfireQuestionIndex = $state(0);
-    let campfireRevealed = $state(false);
-    let campfireVotes = $state<Record<number, string[]>>({});
-    let myCampfireVote = $state<number | null>(null);
-    let campfireCustomStory = $state("");
-    let campfireStories = $state<Array<{ user: string; text: string }>>([
-        { user: "UnicornGuide", text: "Welcome to the Whispering Woods! Gather by the warmth of the fire 🔥" }
-    ]);
-
-    // 2. Woodland Tea & Berry Picnic
-    const PICNIC_TREATS = [
-        { id: "matcha", icon: "🍵", name: "Forest Matcha Tea", vibe: "+15 Cozy Vibes" },
-        { id: "dango", icon: "🍡", name: "Hanami Sweet Dango", vibe: "+20 Sweet Vibes" },
-        { id: "pie", icon: "🥧", name: "Wild Berry Tart", vibe: "+25 Warm Vibes" },
-        { id: "bento", icon: "🍱", name: "Woodland Picnic Bento", vibe: "+30 Friendly Vibes" }
-    ];
-    let picnicComboCount = $state(0);
-    let picnicRecentFeed = $state<string[]>(["🧺 Share tea & treats with friends around the grove!"]);
-
-    // 3. Peaceful Koi Pond Catch & Release
-    let fishingState = $state<"idle" | "waiting" | "bite" | "caught">("idle");
-    let fishingHookTimer: number | null = null;
-    let caughtKoi = $state<KoiSpecimen | null>(null);
-    let koiCollection = $state<string[]>([]);
-
-    // 4. Wild Firefly Hunting, Net Catcher Minigame & 24-Hour Sky Wish Lantern Sanctuary
-    interface WildFirefly {
-        id: number;
-        anchorX: number;
-        anchorY: number;
-        x: number;
-        y: number;
-        phase: number;
-        speed: number;
-        color: string;
-        respawnUntil: number;
-    }
-    let wildFireflies: WildFirefly[] = [
-        { id: 1, anchorX: 20.9, anchorY: 22.1, x: 20.9, y: 22.1, phase: 0.2, speed: 1.3, color: "#ccff66", respawnUntil: 0 },
-        { id: 2, anchorX: 23.1, anchorY: 22.1, x: 23.1, y: 22.1, phase: 1.8, speed: 1.5, color: "#ffd700", respawnUntil: 0 },
-        { id: 3, anchorX: 21.0, anchorY: 23.9, x: 21.0, y: 23.9, phase: 3.4, speed: 1.4, color: "#00ffcc", respawnUntil: 0 },
-        { id: 4, anchorX: 23.1, anchorY: 23.9, x: 23.1, y: 23.9, phase: 4.9, speed: 1.6, color: "#ccff66", respawnUntil: 0 }
-    ];
+    // --- SAKURA PARK / WILD FIREFLY HUNTING, NET CATCHER MINIGAME & 24-HOUR SKY WISH LANTERN SANCTUARY ---
+    // (wildFireflies live on non-reactive `sim`!)
     let activeWildFireflyId = $state<number | null>(null);
     let fireflyJarCount = $state(0);
 
@@ -755,20 +717,6 @@
         { id: "emerald", label: "🌿 Forest Glow", hex: "#66ff99", border: "#00cc66" },
         { id: "violet", label: "🔮 Mystic Violet", hex: "#cc88ff", border: "#9933ff" }
     ];
-
-    let hoveredTile = $state<{ x: number; y: number } | null>(null);
-
-    interface Particle {
-        x: number;
-        y: number;
-        vx: number;
-        vy: number;
-        color: string;
-        size: number;
-        life: number;
-        maxLife: number;
-    }
-    let particles: Particle[] = [];
 
     const keysPressed: Record<string, boolean> = {};
     let isJoystickActive = $state(false);
@@ -890,11 +838,211 @@
         }
     }
 
-    const filteredDJTracks = $derived(
-        selectedGenreFilter === "All"
-            ? DJ_TRACKS
-            : DJ_TRACKS.filter((t) => t.genre === selectedGenreFilter)
-    );
+    $effect(() => {
+        if (typeof window === "undefined") return;
+        clubAudio.onBarCompleted = () => {
+            if (clubTrackQueue.length === 0) return;
+            clubBarAdvanceCounter++;
+            if (clubBarAdvanceCounter >= 16) {
+                clubBarAdvanceCounter = 0;
+                handleClubPlayNextQueued();
+            }
+        };
+        const timer = window.setInterval(() => {
+            const dropLive = isNeonDropActive(neonDropEndsAt, Date.now());
+            let dancers = 0;
+            if (currentZone === "casino") {
+                if (sim.isDancing && isPointOnDancefloor(sim.x, sim.y)) dancers++;
+                const remotes = networkManager?.getRemotePlayers("casino") || [];
+                for (const r of remotes) {
+                    if (r.isDancing && isPointOnDancefloor(r.x, r.y)) dancers++;
+                }
+            }
+            clubHype = decayHype(clubHype, 1.0, dancers, dropLive);
+        }, 1000);
+        return () => {
+            window.clearInterval(timer);
+            clubAudio.onBarCompleted = null;
+        };
+    });
+
+    function spawnClubFloatEmoji(emoji: string) {
+        clubFloatingReacts.push({
+            x: 10.5 + (Math.random() - 0.5) * 3.2,
+            y: 2.3 + (Math.random() - 0.5) * 1.1,
+            emoji,
+            bornMs: performance.now()
+        });
+        if (clubFloatingReacts.length > 24) {
+            clubFloatingReacts = clubFloatingReacts.slice(-24);
+        }
+    }
+
+    function handleClubDropTrack(trackId: number) {
+        currentTrackId = trackId;
+        activeDjUser = myUsername || "Club Neon";
+        isMusicPlaying = true;
+        clubAudio.setMusicMute(false);
+        audioHub.unlock();
+        clubAudio.playTrack(trackId);
+        clubBarAdvanceCounter = 0;
+        clubHype = applyHypeBoost(clubHype, 6);
+        spawnClubFloatEmoji("🪩");
+        networkManager?.broadcastDJTrack(trackId, activeDjUser);
+    }
+
+    function handleClubTogglePlay() {
+        isMusicPlaying = !isMusicPlaying;
+        clubAudio.setMusicMute(!isMusicPlaying);
+        if (isMusicPlaying) {
+            audioHub.unlock();
+            clubAudio.playTrack(currentTrackId);
+        }
+    }
+
+    function handleClubEnqueueTrack(trackId: number) {
+        const next = enqueueTrack(clubTrackQueue, trackId);
+        if (next === clubTrackQueue) return;
+        clubTrackQueue = next;
+        networkManager?.broadcastClubFx({
+            kind: "queue_sync",
+            queue: clubTrackQueue,
+            djUser: activeDjUser,
+            ts: Date.now()
+        });
+    }
+
+    function handleClubRemoveQueuedTrack(idx: number) {
+        clubTrackQueue = removeQueuedTrack(clubTrackQueue, idx);
+        networkManager?.broadcastClubFx({
+            kind: "queue_sync",
+            queue: clubTrackQueue,
+            djUser: activeDjUser,
+            ts: Date.now()
+        });
+    }
+
+    function handleClubPlayNextQueued() {
+        const { nextTrackId, remaining } = dequeueNextTrack(clubTrackQueue);
+        clubTrackQueue = remaining;
+        if (nextTrackId !== null) {
+            handleClubDropTrack(nextTrackId);
+            networkManager?.broadcastClubFx({
+                kind: "queue_sync",
+                queue: clubTrackQueue,
+                djUser: activeDjUser,
+                ts: Date.now()
+            });
+        }
+    }
+
+    function handleClubTriggerPad(padId: ClubPadId) {
+        const def = getClubPadDef(padId);
+        clubAudio.triggerPad(padId);
+        lastClubShockwaveMs = performance.now();
+        clubHype = applyHypeBoost(clubHype, def.hypeBoost);
+        spawnClubFloatEmoji(def.icon);
+        networkManager?.broadcastClubFx({
+            kind: "pad",
+            padId,
+            user: myUsername,
+            ts: Date.now()
+        });
+    }
+
+    function handleClubVinylScratch() {
+        clubAudio.triggerVinylScratch();
+        lastClubShockwaveMs = performance.now();
+        clubHype = applyHypeBoost(clubHype, 4);
+        spawnClubFloatEmoji("💿");
+    }
+
+    function handleClubFilterChange(norm: number) {
+        const clamped = clampFilterNorm(norm);
+        djFilterNorm = clamped;
+        audioHub.setDjFilter(clamped);
+        networkManager?.broadcastClubFx({
+            kind: "filter",
+            filterNorm: clamped,
+            tempoRatio: djTempoRatio,
+            user: myUsername,
+            ts: Date.now()
+        });
+    }
+
+    function handleClubTempoChange(ratio: number) {
+        const clamped = clampTempoRatio(ratio);
+        djTempoRatio = clamped;
+        clubAudio.setTempoRatio(clamped);
+        networkManager?.broadcastClubFx({
+            kind: "filter",
+            filterNorm: djFilterNorm,
+            tempoRatio: clamped,
+            user: myUsername,
+            ts: Date.now()
+        });
+    }
+
+    function handleTriggerNeonDrop() {
+        if (!requireXAuth("Sign in with 𝕏 to launch a Club Neon Drop.")) return;
+        if (isNeonDropActive(neonDropEndsAt)) return;
+        if (chips < NEON_DROP_COST) {
+            showToast(`💸 Need ${NEON_DROP_COST} $UWU to unleash a Neon Drop!`, 3000);
+            return;
+        }
+        recordGameOutcome(-NEON_DROP_COST, "neutral", 0);
+        neonDropEndsAt = Date.now() + NEON_DROP_DURATION_MS;
+        clubHype = 100;
+        activeDjUser = myUsername || activeDjUser;
+        lastClubShockwaveMs = performance.now();
+        clubAudio.triggerPad("drop");
+        triggerConfettiCelebration();
+        spawnClubFloatEmoji("⚡");
+        showToast(`⚡ @${myUsername} unleashed a 15s NEON DROP at Club Neon!`, 5000);
+        networkManager?.broadcastClubFx({
+            kind: "neon_drop",
+            user: myUsername,
+            trackId: currentTrackId,
+            durationMs: NEON_DROP_DURATION_MS,
+            ts: Date.now()
+        });
+    }
+
+    function handleClubSendHype() {
+        const emoji = CLUB_HYPE_EMOJIS[Math.floor(Math.random() * CLUB_HYPE_EMOJIS.length)];
+        clubHype = applyHypeBoost(clubHype, 7);
+        spawnClubFloatEmoji(emoji);
+        networkManager?.broadcastClubFx({
+            kind: "hype",
+            user: myUsername,
+            emoji,
+            ts: Date.now()
+        });
+    }
+
+    async function handleClubTipDj() {
+        if (!requireXAuth("Sign in with 𝕏 to tip the DJ.")) return;
+        const target = activeDjUser.replace(/^@/, "").toLowerCase();
+        if (!target || target === myUsername.replace(/^@/, "").toLowerCase()) return;
+        if (chips < DJ_TIP_AMOUNT) {
+            showToast(`💸 Need ${DJ_TIP_AMOUNT} $UWU to tip @${target}!`, 3000);
+            return;
+        }
+        const res = await executeUwuTransfer(
+            buildMyEconomySnapshot(),
+            target,
+            DJ_TIP_AMOUNT,
+            "Club Neon DJ Tip 🪩"
+        );
+        if (!res.ok) {
+            showToast(res.error || "Could not send DJ tip.", 3200);
+            return;
+        }
+        chips = Math.max(0, Math.round(res.newBalance));
+        if (res.record) networkManager?.broadcastUwuTransfer(res.record);
+        showToast(`💸 Tipped @${target} ${DJ_TIP_AMOUNT} $UWU for the set!`, 4000);
+        handleClubSendHype();
+    }
 
     function showToast(msg: string, duration = 4500) {
         statusNotice = msg;
@@ -944,20 +1092,32 @@
         if (url) dealerAvatarSrc = url;
     }
 
-    function claimDailyReward() {
+    async function claimDailyReward() {
+        if (!requireXAuth("Sign in with 𝕏 to claim your daily 1,000 $UWU reward.")) return;
         refreshDailyRewardStatus();
         if (!dailyStatus.canClaim) {
             showToast(`⏳ Daily Reward (+1,000 $UWU) resets in ${dailyStatus.formattedRemaining}!`, 4000);
             return;
         }
+        const res = await claimDailyRewardRpc(chips);
+        if (!res.ok) {
+            if (res.lastDailyClaim) {
+                lastDailyClaimIso = res.lastDailyClaim;
+                refreshDailyRewardStatus();
+            }
+            showToast(res.error || "⏳ Daily Reward is not ready yet.", 4000);
+            return;
+        }
         synth.playWinFanfare();
         triggerConfettiCelebration();
-        lastDailyClaimIso = new Date().toISOString();
-        chips += DAILY_REWARD_AMOUNT;
+        lastDailyClaimIso = res.lastDailyClaim || new Date().toISOString();
+        chips = res.newBalance;
         refreshDailyRewardStatus();
 
         const snap = buildMyEconomySnapshot();
-        syncPlayerStatsToSupabase(snap);
+        if (res.usedFallback) {
+            syncPlayerStatsToSupabase(snap);
+        }
         networkManager?.broadcastStats(snap);
         showToast(`🎁 Claimed Daily Reward: +${DAILY_REWARD_AMOUNT.toLocaleString()} $UWU Chips!`, 5000);
     }
@@ -984,6 +1144,7 @@
     });
 
     function openSendUwuModal(prefillUsername = "") {
+        if (!requireXAuth("Sign in with 𝕏 to tip $UWU chips to other players.")) return;
         transferRecipient = prefillUsername ? prefillUsername.replace(/^@/, "") : "";
         transferAmount = 100;
         transferNote = "";
@@ -1087,17 +1248,8 @@
         loadMuseumState(username).then((mState) => {
             museumState = mState;
         });
-        loadArcadeLeaderboards().then((boards) => {
-            arcadeLeaderboards = boards;
-            const myClean = (username || myUsername).replace(/^@/, "").toLowerCase();
-            if (myClean) {
-                for (const gKey of ["brick", "snake", "coin", "whack"] as const) {
-                    const mine = boards[gKey]?.find((e) => e.username.toLowerCase() === myClean);
-                    if (mine && mine.score > arcadeBestScores[gKey]) {
-                        arcadeBestScores = { ...arcadeBestScores, [gKey]: mine.score };
-                    }
-                }
-            }
+        loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+            arcadeBoards = boards;
         });
     }
 
@@ -1141,9 +1293,9 @@
             id: myId,
             username: myUsername,
             avatarUrl,
-            x: myX,
-            y: myY,
-            dir: myDir,
+            x: sim.x,
+            y: sim.y,
+            dir: sim.dir,
             isWalking: false,
             isDancing: false,
             danceMove: DANCE_MOVES[currentDanceIndex].id,
@@ -1152,7 +1304,7 @@
             chips,
             wins: myWins,
             losses: myLosses,
-            zone: currentZone
+            zone: sim.zone
         };
 
         networkManager = new WorldNetworkManager(myId, initialAvatar);
@@ -1160,14 +1312,20 @@
             onlineCount = count;
             refreshOnlineWorldPlayers();
         };
-        networkManager.onPeerJoined = (peerId, isNewArrival) => {
-            voiceManager?.connectToPeer(peerId, true);
+        networkManager.onPeerJoined = (_peerId, _isNewArrival) => {
+            // Proximity-gated WebRTC (max 6 same-zone peers within 14 tiles) reconciles automatically
             refreshOnlineWorldPlayers();
-            if (isNewArrival) {
-                broadcastAuthoritativeGraffitiIfReady();
+            if (voiceManager && networkManager) {
+                voiceManager.reconcileProximityPeers(
+                    { x: sim.x, y: sim.y },
+                    networkManager.getRemotePositions(sim.zone)
+                );
             }
         };
         networkManager.onGraffitiSyncRequested = () => {
+            const now = Date.now();
+            if (now - lastGraffitiSyncReplyMs < 2500) return;
+            lastGraffitiSyncReplyMs = now;
             broadcastAuthoritativeGraffitiIfReady();
         };
         networkManager.onPeerLeft = (peerId) => {
@@ -1196,51 +1354,36 @@
             }
         };
         networkManager.onUwuTransferReceived = (rec) => {
+            const amt = Number(rec?.amount || 0);
+            if (!Number.isFinite(amt) || amt <= 0) return;
             const myClean = myUsername.replace(/^@/, "").toLowerCase();
             if (rec.recipient_username.toLowerCase() === myClean) {
-                chips += rec.amount;
-                const snap = buildMyEconomySnapshot();
-                syncPlayerStatsToSupabase(snap);
-                networkManager?.broadcastStats(snap);
+                // Never mutate balance directly from untrusted Realtime broadcast: refresh authoritative DB row
+                const avatarUrl = toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits);
+                loadOrInitPlayerStats(myId, myUsername, avatarUrl, $userProfile?.x_display_name).then((loaded) => {
+                    chips = loaded.chips;
+                    myWins = loaded.wins;
+                    myLosses = loaded.losses;
+                    myNetProfit = loaded.net_profit;
+                    myHighScore = loaded.high_score;
+                    lastDailyClaimIso = loaded.last_daily_claim;
+                });
                 triggerConfettiCelebration();
                 synth.playWinFanfare();
                 showToast(
-                    `💸 You received +${rec.amount.toLocaleString()} $UWU from @${rec.sender_username}${rec.note ? `: "${rec.note}"` : ""}!`,
+                    `💸 You received +${amt.toLocaleString()} $UWU from @${rec.sender_username}${rec.note ? `: "${rec.note}"` : ""}!`,
                     7000
                 );
             } else {
                 showToast(
-                    `💸 @${rec.sender_username} tipped @${rec.recipient_username} +${rec.amount.toLocaleString()} $UWU!`,
+                    `💸 @${rec.sender_username} tipped @${rec.recipient_username} +${amt.toLocaleString()} $UWU!`,
                     4500
                 );
             }
         };
         networkManager.onForestEventReceived = (payload) => {
             if (!payload) return;
-            if (payload.kind === "campfire_vote") {
-                const votes = { ...campfireVotes };
-                const arr = votes[payload.optionIdx] ? [...votes[payload.optionIdx]] : [];
-                if (!arr.includes(payload.user)) arr.push(payload.user);
-                votes[payload.optionIdx] = arr;
-                campfireVotes = votes;
-            } else if (payload.kind === "campfire_next") {
-                campfireQuestionIndex = payload.questionIndex;
-                campfireRevealed = false;
-                campfireVotes = {};
-                myCampfireVote = null;
-            } else if (payload.kind === "campfire_story") {
-                campfireStories = [...campfireStories.slice(-8), { user: payload.user, text: payload.text }];
-                showToast(`🔥 @${payload.user} shared a campfire story!`, 4000);
-            } else if (payload.kind === "picnic_treat") {
-                picnicComboCount++;
-                picnicRecentFeed = [
-                    `${payload.icon} @${payload.user} shared ${payload.name}!`,
-                    ...picnicRecentFeed.slice(0, 4)
-                ];
-                showToast(`${payload.icon} @${payload.user} shared ${payload.name} at the Picnic!`, 3500);
-            } else if (payload.kind === "koi_caught") {
-                showToast(`🐟 @${payload.user} caught & admired a ${payload.koiName} at the Koi Pond!`, 4000);
-            } else if (payload.kind === "firefly_wish") {
+            if (payload.kind === "firefly_wish") {
                 if (payload.lantern) {
                     const exists = wishLanterns.some((l) => l.id === payload.lantern.id);
                     if (!exists) {
@@ -1281,22 +1424,21 @@
                 }
                 if (payload.notice) showToast(payload.notice, 4200);
             } else if (payload.kind === "dojo_win") {
-                loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
+                dojoBoardDirty = true;
                 if (payload.headline) {
                     showToast(`⚔️ SAKURA DOJO: @${payload.user} — ${payload.headline}!`, 4500);
                 }
             } else if (payload.kind === "koi_derby_win") {
-                loadKoiDerbyRecords().then((r) => (derbyRecords = r));
+                derbyRecordsDirty = true;
                 showToast(`🏁 KOI DERBY: @${payload.user} cashed ${Number(payload.payout || 0).toLocaleString()} $UWU on ${payload.koiName}!`, 4500);
             } else if (payload.kind === "arcade_highscore") {
                 if (payload.gameId && payload.entry) {
-                    const gId = payload.gameId as ArcadeScoreGameId;
-                    arcadeLeaderboards = mergeArcadeLeaderboardMaps(arcadeLeaderboards, {
-                        [gId]: [payload.entry]
+                    loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+                        arcadeBoards = boards;
                     });
                     if (payload.isRecord) {
                         showToast(
-                            `🕹️ NEW ARCADE #1 RECORD: @${payload.entry.username} scored ${payload.entry.score} PTS on ${payload.gameLabel || gId}!`,
+                            `🕹️ NEW ARCADE #1 RECORD: @${payload.entry.username} scored ${payload.entry.score} PTS on ${payload.gameLabel || payload.gameId}!`,
                             5500
                         );
                     }
@@ -1336,16 +1478,18 @@
                         );
                     }
                 }
-            } else if (payload.kind === "pvp_lobby_cancel" || payload.kind === "pvp_start") {
+            } else if (payload.kind === "pvp_lobby_cancel") {
                 openDojoPvpTables = openDojoPvpTables.filter((t) => t.matchId !== payload.matchId);
+            } else if (payload.kind === "pvp_server_sync") {
+                if (payload.view?.status === "active" || payload.view?.status === "finished") {
+                    openDojoPvpTables = openDojoPvpTables.filter((t) => t.matchId !== payload.matchId);
+                }
             }
             incomingDojoPvpEvent = { seq: ++dojoPvpSeq, event: payload };
         };
         networkManager.onMuseumEventReceived = (payload) => {
             if (!payload) return;
-            if (payload.snapshot) {
-                museumState = mergeMuseumSnapshots(museumState, payload.snapshot);
-            }
+            museumState = applyMuseumDeltaEvent(museumState, payload);
             if (payload.kind === "exhibit_published" && payload.user) {
                 showToast(
                     `🏛️ @${payload.user} exhibited "${payload.title || "Artwork"}" on Spot #${payload.spotNumber}!`,
@@ -1370,9 +1514,46 @@
         };
         networkManager.onDJTrackChanged = (trackId, djUser) => {
             currentTrackId = trackId;
-            if (isMusicPlaying) synth.playTrack(trackId);
+            if (djUser) activeDjUser = djUser;
+            clubBarAdvanceCounter = 0;
+            if (isMusicPlaying) clubAudio.playTrack(trackId);
             const tr = DJ_TRACKS.find((t) => t.id === trackId);
             showToast(`🪩 DJ @${djUser} dropped [${tr?.genre || "Club"}] ${tr?.title || ""}!`, 4500);
+        };
+        networkManager.onClubFxReceived = (ev) => {
+            if (!ev) return;
+            if (ev.kind === "pad") {
+                if (ev.user !== myUsername && currentZone === "casino") {
+                    clubAudio.triggerPad(ev.padId);
+                    lastClubShockwaveMs = performance.now();
+                    spawnClubFloatEmoji(getClubPadDef(ev.padId).icon);
+                }
+                clubHype = applyHypeBoost(clubHype, getClubPadDef(ev.padId).hypeBoost);
+            } else if (ev.kind === "neon_drop") {
+                neonDropEndsAt = Date.now() + ev.durationMs;
+                clubHype = 100;
+                if (ev.user) activeDjUser = ev.user;
+                lastClubShockwaveMs = performance.now();
+                if (currentZone === "casino") {
+                    clubAudio.triggerPad("drop");
+                    triggerConfettiCelebration();
+                    spawnClubFloatEmoji("⚡");
+                }
+                showToast(`⚡ DJ @${ev.user} unleashed a 15s NEON DROP at Club Neon!`, 5000);
+            } else if (ev.kind === "hype") {
+                clubHype = applyHypeBoost(clubHype, 7);
+                if (currentZone === "casino") spawnClubFloatEmoji(ev.emoji || "🔥");
+            } else if (ev.kind === "filter") {
+                if (ev.user !== myUsername && currentZone === "casino") {
+                    djFilterNorm = clampFilterNorm(ev.filterNorm);
+                    djTempoRatio = clampTempoRatio(ev.tempoRatio);
+                    audioHub.setDjFilter(djFilterNorm);
+                    clubAudio.setTempoRatio(djTempoRatio);
+                }
+            } else if (ev.kind === "queue_sync") {
+                clubTrackQueue = Array.isArray(ev.queue) ? ev.queue.slice(0, 3) : [];
+                if (ev.djUser) activeDjUser = ev.djUser;
+            }
         };
         networkManager.onGraffitiPixel = (x, y, color, brush = 1) => {
             paintGraffitiPixelLocal(x, y, color, brush, false);
@@ -1418,7 +1599,8 @@
         networkManager.onRouletteSpinResult = (winner) => {
             if (!rouletteManager.isSpinning) {
                 const targetIdx = ROULETTE_SECTORS.findIndex((s) => s.id === winner.id);
-                rouletteManager.spin(targetIdx !== -1 ? targetIdx : undefined);
+                // Mark as remote sync so clients never re-broadcast and trigger an infinite ping-pong loop
+                rouletteManager.spin(targetIdx !== -1 ? targetIdx : undefined, true);
                 syncRouletteReactiveState();
             }
         };
@@ -1434,16 +1616,17 @@
         voiceManager = new ProximityVoiceManager(myId);
         voiceManager.onLocalSpeakingChange = (speaking) => {
             isSpeaking = speaking;
+            sim.isSpeaking = speaking;
             networkManager?.broadcastPosition(
-                myX,
-                myY,
-                myDir,
-                isWalking,
-                isDancing,
+                sim.x,
+                sim.y,
+                sim.dir,
+                sim.isWalking,
+                sim.isDancing,
                 isSpeaking,
                 DANCE_MOVES[currentDanceIndex].id,
                 true,
-                currentZone
+                sim.zone
             );
         };
         voiceManager.onSignalingMessage = (toUserId, payload) => {
@@ -1464,17 +1647,42 @@
         }
     });
 
+    $effect(() => {
+        if (!isFocused || isMinimized) {
+            for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+        }
+    });
+
+    $effect(() => {
+        rouletteManager.setActive(
+            currentZone === "casino" && !isMinimized && isFocused && Boolean($userProfile)
+        );
+    });
+
     onMount(() => {
+        // Wire discrete non-reactive simulation -> Svelte HUD snapshot emitter
+        sim.onHudChange = (snap) => {
+            const zoneChanged = snap.currentZoneName !== currentZoneName;
+            currentZone = snap.zone;
+            activeStation = snap.activeStation;
+            nearbyPrompt = snap.nearbyPrompt;
+            currentZoneName = snap.currentZoneName;
+            if (zoneChanged) {
+                showDistrictRibbon(snap.currentZoneName);
+            }
+        };
+
+        // Lazy-build zone floor caches: build only active Casino zone on mount
         floorCache.build("casino");
-        forestFloorCache.build("forest");
-        museumFloorCache.build("museum");
         preloadIsoAssets(() => {
-            forestFloorCache.build("forest");
+            if (forestFloorCache.canvas) {
+                forestFloorCache.build("forest");
+            }
         });
         initPersistentGraffitiCanvas();
         dealerAvatarSrc = getTransparentDealerDataUrl();
 
-        // Load persistent world state once on mount (deduplicated with startAuthenticatedWorldSession)
+        // Load persistent world state once on mount (read-only preview data, zero WebSockets!)
         ensureInitialWorldDataLoaded(myUsername);
 
         diceManager.onStateChanged = () => {
@@ -1491,9 +1699,8 @@
         }, 15000);
 
         updateCanvasDimensions();
-        const initCam = gridToScreen(myX, myY, 0, 0, 0, canvasWidth, canvasHeight);
-        cameraX = initCam.x - canvasWidth / 2;
-        cameraY = initCam.y - canvasHeight / 2;
+        sim.snapCamera(canvasWidth, canvasHeight);
+        refreshZoneCounts();
 
         if (typeof ResizeObserver !== "undefined" && containerElement) {
             resizeObserver = new ResizeObserver(() => updateCanvasDimensions());
@@ -1529,11 +1736,13 @@
             syncRouletteReactiveState();
         };
 
-        rouletteManager.onSpinFinished = (winner) => {
+        rouletteManager.onSpinFinished = (winner, isRemoteSync) => {
             rouletteTick++;
             rouletteLastWinner = winner;
             syncRouletteReactiveState();
-            networkManager?.broadcastRouletteSpin(winner);
+            if (!isRemoteSync) {
+                networkManager?.broadcastRouletteSpin(winner);
+            }
 
             if (lockedRouletteBetId && lockedRouletteWager > 0) {
                 const betId = lockedRouletteBetId;
@@ -1594,15 +1803,16 @@
         }
         resizeObserver?.disconnect();
         if (noticeTimeout) clearTimeout(noticeTimeout);
+        if (districtRibbonTimer) clearTimeout(districtRibbonTimer);
         if (dailyClockInterval) clearInterval(dailyClockInterval);
         if (crashTimerId) cancelAnimationFrame(crashTimerId);
         if (slotFallbackTimer) clearTimeout(slotFallbackTimer);
         for (const t of bjDealerTimers) clearTimeout(t);
         bjDealerTimers = [];
         if (graffitiSaveTimeout) clearTimeout(graffitiSaveTimeout);
-        if (fishingHookTimer) clearTimeout(fishingHookTimer);
-        stopAllArcadeTimers();
         stopFireflyCatcherTimers();
+        clubAudio.onBarCompleted = null;
+        clubAudio.stop();
         synth.stop();
         diceManager.destroy();
         rouletteManager.destroy();
@@ -1616,17 +1826,20 @@
         canvasWidth = Math.max(320, Math.floor(rect.width));
         canvasHeight = Math.max(280, Math.floor(rect.height));
 
-        // Cap DPR (1.5x mobile / 2x desktop) to prevent excessive mobile GPU fill-rate
+        // Cap DPR (1.5x mobile / 2x desktop) and share with renderScene so allocation matches transform
         const rawDpr = window.devicePixelRatio || 1;
-        const dpr = Math.min(rawDpr, window.innerWidth <= 768 ? 1.5 : 2);
+        currentCanvasDpr = Math.min(rawDpr, canvasWidth <= 768 ? 1.5 : 2);
         canvasElement.style.width = `${canvasWidth}px`;
         canvasElement.style.height = `${canvasHeight}px`;
-        canvasElement.width = Math.round(canvasWidth * dpr);
-        canvasElement.height = Math.round(canvasHeight * dpr);
+        canvasElement.width = Math.round(canvasWidth * currentCanvasDpr);
+        canvasElement.height = Math.round(canvasHeight * currentCanvasDpr);
+        cachedCtx = canvasElement.getContext("2d");
     }
 
     function setCameraZoom(nextZoom: number) {
-        cameraZoom = Math.max(0.8, Math.min(1.4, Math.round(nextZoom * 20) / 20));
+        const clamped = Math.max(0.75, Math.min(1.4, Math.round(nextZoom * 20) / 20));
+        cameraZoom = clamped;
+        sim.cameraZoom = clamped;
     }
 
     function handleCanvasWheel(e: WheelEvent) {
@@ -1635,7 +1848,6 @@
     }
 
     function closeAllHudPopovers() {
-        showTravelMenu = false;
         showHubMenu = false;
         showAudioMenu = false;
         showEmoteMenu = false;
@@ -1662,9 +1874,21 @@
     }
 
     function handleKeyDown(e: KeyboardEvent) {
-        if (!$userProfile) return;
+        if (!isFocused || isMinimized) return;
+        ensureWorldMusicStarted();
         if (isTypingInTextInput(e)) {
             for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+            return;
+        }
+
+        if ((e.key === "m" || e.key === "M") && openCasinoTable === null && openParkStation === null && !showMuseumModal && !showArcadeModal && !showDJModal && !showGraffitiModal) {
+            e.preventDefault();
+            showAtlasModal = !showAtlasModal;
+            return;
+        }
+        if (showAtlasModal && e.code === "Escape") {
+            e.preventDefault();
+            showAtlasModal = false;
             return;
         }
 
@@ -1692,43 +1916,8 @@
             return;
         }
 
-        // If 90s Retro Arcade Center Modal is open, route arrow/WASD keys to the active arcade mini-game!
-        if (showArcadeModal) {
-            const code = e.code;
-            const key = e.key.toLowerCase();
-            if (activeArcadeTab === "brick") {
-                if (code === "ArrowLeft" || code === "KeyA" || key === "a") {
-                    e.preventDefault();
-                    brickPaddleX = Math.max(8, brickPaddleX - 24);
-                } else if (code === "ArrowRight" || code === "KeyD" || key === "d") {
-                    e.preventDefault();
-                    brickPaddleX = Math.min(320 - BRICK_PADDLE_WIDTH - 8, brickPaddleX + 24);
-                }
-            } else if (activeArcadeTab === "snake") {
-                if (code === "ArrowUp" || code === "KeyW" || key === "w") {
-                    e.preventDefault();
-                    setSnakeDirection(0, -1);
-                } else if (code === "ArrowDown" || code === "KeyS" || key === "s") {
-                    e.preventDefault();
-                    setSnakeDirection(0, 1);
-                } else if (code === "ArrowLeft" || code === "KeyA" || key === "a") {
-                    e.preventDefault();
-                    setSnakeDirection(-1, 0);
-                } else if (code === "ArrowRight" || code === "KeyD" || key === "d") {
-                    e.preventDefault();
-                    setSnakeDirection(1, 0);
-                }
-            } else if (activeArcadeTab === "coin") {
-                if (code === "ArrowLeft" || code === "KeyA" || key === "a") {
-                    e.preventDefault();
-                    coinBasketX = Math.max(8, coinBasketX - 24);
-                } else if (code === "ArrowRight" || code === "KeyD" || key === "d") {
-                    e.preventDefault();
-                    coinBasketX = Math.min(320 - COIN_BASKET_WIDTH - 8, coinBasketX + 24);
-                }
-            }
-            return;
-        }
+        // Arcade modal manages its own keyboard & touch loop inside ArcadeCabinetsModal
+        if (showArcadeModal) return;
 
         // If First-Person Casino Stage Modal is open, route ESC to Stand Up and SPACE to primary table action
         if (openCasinoTable !== null) {
@@ -1748,7 +1937,7 @@
             for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
             if (e.code === "Escape") {
                 e.preventDefault();
-                closeParkSeat();
+                closeParkSeat(false);
             } else if (e.code === "Space" && !e.repeat) {
                 e.preventDefault();
                 parkSpaceTrigger++;
@@ -1760,6 +1949,7 @@
 
         if (e.code === "Space" && !e.repeat) {
             e.preventDefault();
+            if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
             ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
             return;
         }
@@ -1787,8 +1977,7 @@
             ["w", "a", "s", "d"].includes(key)
         ) {
             e.preventDefault();
-            activeWaypoints = [];
-            pendingInteractionTarget = null;
+            sim.clearWaypoints();
         }
     }
 
@@ -1813,193 +2002,163 @@
     function setDanceByIndex(idx: number) {
         currentDanceIndex = idx;
         const move = DANCE_MOVES[idx];
-        isDancing = true;
-        roomHype = Math.min(100, roomHype + 8);
+        sim.isDancing = true;
+        sim.danceMove = move.id;
+        clubHype = applyHypeBoost(clubHype, 8);
         showToast(`✨ Dance Move: ${move.icon} ${move.label} (Keys 1-6)`, 2500);
 
         networkManager?.broadcastPosition(
-            myX,
-            myY,
-            myDir,
-            isWalking,
-            isDancing,
+            sim.x,
+            sim.y,
+            sim.dir,
+            sim.isWalking,
+            sim.isDancing,
             isSpeaking,
             move.id,
             true,
-            currentZone
+            sim.zone
         );
     }
 
     function triggerEmote(emote: string) {
+        if (!requireXAuth("Sign in with 𝕏 to broadcast emotes to other players.")) return;
         synth.playChipSfx();
         currentEmote = { icon: emote, expiresAt: Date.now() + 5000 };
         networkManager?.broadcastEmote(emote);
     }
 
     function switchWorldZone(targetZone: WorldZone, spawnX: number, spawnY: number, notice?: string) {
-        currentZone = targetZone;
         const resolved = resolveMoveWithSliding(spawnX, spawnY, 0, 0, 0.22, targetZone);
-        myX = resolved.x;
-        myY = resolved.y;
-        activeWaypoints = [];
-        pendingInteractionTarget = null;
+        sim.setZoneAndSpawn(targetZone, resolved.x, resolved.y, canvasWidth, canvasHeight);
+        currentZone = targetZone;
         activeStation = "none";
         openCasinoTable = null;
         openParkStation = null;
 
-        const cam = gridToScreen(myX, myY, 0, 0, 0, canvasWidth, canvasHeight);
-        cameraX = cam.x - canvasWidth / 2;
-        cameraY = cam.y - canvasHeight / 2;
-
         if (targetZone === "forest") {
-            currentTrackId = 11; // Sakura Park Night Courtyard (Ambient)
-            if (isMusicPlaying) synth.playTrack(11);
-            showToast(notice || "🌸 Entered Sakura Park — Sky Shrine, Hot Takes, Duel Dojo & Koi Derby!", 4500);
+            if (!forestFloorCache.canvas) forestFloorCache.build("forest");
+            currentTrackId = 11;
+            if (isMusicPlaying) clubAudio.playTrack(11);
+            showDistrictRibbon("🌸 Sakura Park");
+            if (notice) showToast(notice, 3500);
         } else if (targetZone === "museum") {
-            currentTrackId = 9; // Nocturne in Cyber Minor (Classical Gallery Vibe)
-            if (isMusicPlaying) synth.playTrack(9);
+            if (!museumFloorCache.canvas) museumFloorCache.build("museum");
+            currentTrackId = 10;
+            if (isMusicPlaying) clubAudio.playTrack(10);
             loadMuseumState(myUsername).then((mState) => {
                 museumState = mState;
             });
-            showToast(
-                notice ||
-                    "🏛️ Entered the UwU Grand Art Museum — Click any of the 25 Pedestals to Inspect or Exhibit 2D & 3D Art!",
-                5000
-            );
+            showDistrictRibbon("🏛️ Grand Art Museum");
+            if (notice) showToast(notice, 3500);
         } else {
             if (currentTrackId >= 9) currentTrackId = 3;
-            if (isMusicPlaying) synth.playTrack(currentTrackId);
-            showToast(notice || "🎲 Returned to the High Roller Casino Lounge!", 4000);
+            if (isMusicPlaying) clubAudio.playTrack(currentTrackId);
+            showDistrictRibbon("🎲 High Roller Casino");
+            if (notice) showToast(notice, 3000);
         }
 
+        // Two-tier Realtime: swap active zone channel cleanly + reconcile voice mesh
+        networkManager?.setZone(targetZone);
+        refreshZoneCounts();
+        if (voiceManager && networkManager) {
+            voiceManager.reconcileProximityPeers(
+                { x: sim.x, y: sim.y },
+                networkManager.getRemotePositions(targetZone)
+            );
+        }
         networkManager?.broadcastPosition(
-            myX,
-            myY,
-            myDir,
+            sim.x,
+            sim.y,
+            sim.dir,
             false,
-            isDancing,
+            sim.isDancing,
             isSpeaking,
             DANCE_MOVES[currentDanceIndex].id,
             true,
-            currentZone
+            targetZone
         );
     }
 
     function teleportTo(gx: number, gy: number, zoneTitle: string, targetZone: WorldZone = "casino") {
         showGuideModal = false;
-        showTravelMenu = false;
-        if (currentZone !== targetZone) {
+        showAtlasModal = false;
+        if (sim.zone !== targetZone) {
             switchWorldZone(targetZone, gx, gy, `⚡ Teleported to ${zoneTitle}!`);
             return;
         }
-        const resolved = resolveMoveWithSliding(gx, gy, 0, 0, 0.22, currentZone);
-        myX = resolved.x;
-        myY = resolved.y;
-        activeWaypoints = [];
-        pendingInteractionTarget = null;
-        showToast(`⚡ Teleported to ${zoneTitle}!`, 3000);
+        const resolved = resolveMoveWithSliding(gx, gy, 0, 0, 0.22, sim.zone);
+        sim.x = resolved.x;
+        sim.y = resolved.y;
+        sim.clearWaypoints();
+        sim.snapCamera(canvasWidth, canvasHeight);
+        showDistrictRibbon(zoneTitle);
         networkManager?.broadcastPosition(
-            myX,
-            myY,
-            myDir,
+            sim.x,
+            sim.y,
+            sim.dir,
             false,
-            isDancing,
+            sim.isDancing,
             isSpeaking,
             DANCE_MOVES[currentDanceIndex].id,
             true,
-            currentZone
+            sim.zone
         );
     }
 
     function handleInteraction() {
-        if (currentZone === "casino") {
-            if (gridDistance(myX, myY, 16.0, 2.5) <= 3.2) {
+        if (sim.zone === "casino") {
+            const nearest = findNearestStation("casino", sim.x, sim.y, false);
+            if (!nearest) return;
+            if (nearest.id === "dj") {
+                if (!requireXAuth("Sign in with 𝕏 to use the Club Neon DJ Turntable.")) return;
                 showDJModal = true;
                 return;
             }
-            if (gridDistance(myX, myY, 27.5, 12.5) <= 3.5) {
-                openArcadeModal("brick");
+            if (nearest.id === "arcade") {
+                openArcadeModal(sim.x >= 18.5 ? "breaker" : "snake");
                 return;
             }
-            if (gridDistance(myX, myY, 27.5, 15.5) <= 3.5) {
+            if (nearest.id === "graffiti") {
                 openGraffitiModal();
                 return;
             }
-            if (openCasinoTable === null && isCasinoStationId(activeStation)) {
-                openCasinoSeat(activeStation);
+            if (openCasinoTable === null && isCasinoStationId(nearest.id)) {
+                openCasinoSeat(nearest.id);
                 return;
             }
-            if (activeStation === "dice") {
-                startInstantSoloDiceDuel();
-                return;
-            }
-            if (activeStation === "roulette") {
-                spinRouletteWithBet();
-                return;
-            }
-            if (activeStation === "blackjack") {
-                if (bjPhase === "betting" || bjPhase === "done") dealBlackjackHand();
-                return;
-            }
-            if (activeStation === "slots") {
-                spinSlotMachine();
-                return;
-            }
-            if (activeStation === "crash") {
+            if (activeStation === "dice") startInstantSoloDiceDuel();
+            else if (activeStation === "roulette") spinRouletteWithBet();
+            else if (activeStation === "blackjack" && (bjPhase === "betting" || bjPhase === "done")) dealBlackjackHand();
+            else if (activeStation === "slots") spinSlotMachine();
+            else if (activeStation === "crash") {
                 if (crashPhase === "flying") cashOutRocketCrash();
                 else startRocketCrash();
-                return;
-            }
-            if (activeStation === "mines") {
+            } else if (activeStation === "mines") {
                 if (minesPhase === "playing" && minesSafeClicks > 0) cashOutCyberMines();
                 else if (minesPhase !== "playing") startCyberMines();
-                return;
             }
-        } else if (currentZone === "museum") {
-            const nearestPed = getNearestMuseumPedestal(myX, myY, 3.3);
+        } else if (sim.zone === "museum") {
+            const nearestPed = findNearestMuseumPed(sim.x, sim.y, 3.3);
             if (nearestPed) {
                 openMuseumSpotInspector(nearestPed.spotNumber, "inspect");
                 return;
             }
             openMuseumSpotInspector(activeMuseumSpot || 1, "studio");
-            return;
         } else {
-            if (activeStation === "campfire") {
-                openParkSeat("debates");
-                return;
-            }
-            if (activeStation === "picnic") {
-                openParkSeat("dojo");
-                return;
-            }
-            if (activeStation === "fishing") {
-                openParkSeat("derby");
-                return;
-            }
-            if (activeStation === "fireflies") {
-                openParkSeat("wishes");
-                return;
-            }
+            if (activeStation === "campfire") openParkSeat("debates");
+            else if (activeStation === "picnic") openParkSeat("dojo");
+            else if (activeStation === "fishing") openParkSeat("derby");
+            else if (activeStation === "fireflies") openParkSeat("wishes");
         }
-    }
-
-    function getNearestMuseumPedestal(px: number, py: number, maxDist = 2.8) {
-        let best: (typeof MUSEUM_PEDESTAL_LOCATIONS)[number] | null = null;
-        let bestDist = Infinity;
-        for (const ped of MUSEUM_PEDESTAL_LOCATIONS) {
-            const d = gridDistance(px, py, ped.x, ped.y);
-            if (d <= maxDist && d < bestDist) {
-                bestDist = d;
-                best = ped;
-            }
-        }
-        return best;
     }
 
     function openMuseumSpotInspector(
         spotNumber: number,
         tab: "inspect" | "studio" | "vault" | "queue" = "inspect"
     ) {
+        if (tab !== "inspect" && !requireXAuth("Sign in with 𝕏 to create or exhibit art in the Museum.")) {
+            return;
+        }
         activeMuseumSpot = spotNumber;
         museumModalTab = tab;
         void ensureMuseumModalLoaded();
@@ -2011,6 +2170,7 @@
     }
 
     async function handleSaveArtworkToVault(artwork: ArtworkItem) {
+        if (!requireXAuth("Sign in with 𝕏 to save artwork to your Personal Vault.")) return;
         if (!myUsername) return;
         const res = await saveArtworkToPersonalVault(artwork, museumState);
         museumState = res.snapshot;
@@ -2019,6 +2179,7 @@
     }
 
     async function handleExhibitArtworkOnSpot(artwork: ArtworkItem, spotNumber: number) {
+        if (!requireXAuth("Sign in with 𝕏 to exhibit artwork on a Museum pedestal.")) return;
         if (!myUsername) return;
         const isCurator = isMuseumCuratorAdmin(myUsername);
         const currentMySpot = findPlayerActiveSpot(myUsername, museumState);
@@ -2039,6 +2200,8 @@
         }
 
         museumState = res.snapshot;
+        const exhibitedArt = museumState.spots[spotNumber] || artwork;
+        void syncArtworkRowToNormalizedTable(exhibitedArt, "exhibited", spotNumber, myUsername);
         synth.playWinFanfare();
         triggerConfettiCelebration();
         networkManager?.broadcastMuseumEvent({
@@ -2046,7 +2209,7 @@
             user: myUsername,
             spotNumber,
             title: artwork.title,
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            artwork: exhibitedArt
         });
         showToast(
             `🏛️ "${artwork.title}" is now exhibited on Museum Pedestal Spot #${spotNumber}!`,
@@ -2055,14 +2218,16 @@
     }
 
     async function handleSubmitArtworkToQueue(artwork: ArtworkItem) {
+        if (!requireXAuth("Sign in with 𝕏 to submit artwork to the Curator Queue.")) return;
         if (!myUsername) return;
         museumState = await submitArtworkToCuratorQueue(artwork, museumState);
+        void syncArtworkRowToNormalizedTable(artwork, "pending", null, myUsername);
         synth.playNatureChimeSfx();
         networkManager?.broadcastMuseumEvent({
             kind: "queue_submitted",
             user: myUsername,
             title: artwork.title,
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            artwork: museumState.artworksById[artwork.id] || artwork
         });
         showToast(
             `⏳ Submitted "${artwork.title}" to the Undecided Queue for Curator @0xsha3!`,
@@ -2084,6 +2249,9 @@
         }
         museumState = res.snapshot;
         const approvedArt = museumState.spots[spotNumber];
+        if (approvedArt) {
+            void syncArtworkRowToNormalizedTable(approvedArt, "exhibited", spotNumber, myUsername);
+        }
         synth.playWinFanfare();
         triggerConfettiCelebration();
         networkManager?.broadcastMuseumEvent({
@@ -2091,7 +2259,7 @@
             user: approvedArt?.artistUsername || myUsername,
             spotNumber,
             title: approvedArt?.title || "Artwork",
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            artwork: approvedArt
         });
         showToast(
             `👑 Approved & placed "${approvedArt?.title || "Artwork"}" onto Spot #${spotNumber}!`,
@@ -2104,7 +2272,7 @@
         museumState = await removeArtworkFromCuratorQueue(artworkId, myUsername, museumState);
         networkManager?.broadcastMuseumEvent({
             kind: "queue_updated",
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            artworkId
         });
     }
 
@@ -2114,8 +2282,7 @@
         synth.playChipSfx();
         networkManager?.broadcastMuseumEvent({
             kind: "spot_vacated",
-            spotNumber,
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            spotNumber
         });
         showToast(
             `📦 Vacated Spot #${spotNumber} — Artwork remains safely in its creator's Personal Art Vault!`,
@@ -2129,11 +2296,12 @@
         synth.playChipSfx();
         networkManager?.broadcastMuseumEvent({
             kind: "vault_updated",
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            artworkId
         });
     }
 
     async function handleToggleMuseumLike(artworkId: string) {
+        if (!requireXAuth("Sign in with 𝕏 to applaud Museum exhibits.")) return;
         if (!myUsername) return;
         const res = await toggleMuseumArtworkLike(artworkId, myUsername, museumState);
         museumState = res.snapshot;
@@ -2143,7 +2311,8 @@
             kind: "exhibit_applauded",
             user: myUsername,
             title: art?.title,
-            snapshot: compactMuseumSnapshotForNetwork(museumState)
+            artworkId,
+            likes: art?.likes || []
         });
     }
 
@@ -2169,8 +2338,8 @@
                 id: myId,
                 username: myUsername,
                 avatarUrl: myCompactAvatar,
-                x: myX,
-                y: myY
+                x: sim.x,
+                y: sim.y
             },
             ...(networkManager?.getRemotePlayers() || [])
         ];
@@ -2194,9 +2363,9 @@
             return;
         }
 
-        myX = seat.coord.x;
-        myY = seat.coord.y;
-        activeWaypoints = [];
+        sim.x = seat.coord.x;
+        sim.y = seat.coord.y;
+        sim.clearWaypoints();
         diceManager.assignPlayerToSeat(
             {
                 id: myId,
@@ -2227,9 +2396,9 @@
         if (!diceManager.isPlayerSeated(myId)) {
             const firstOpen = diceManager.seats.find((s) => !s.occupant);
             if (firstOpen) {
-                myX = firstOpen.coord.x;
-                myY = firstOpen.coord.y;
-                activeWaypoints = [];
+                sim.x = firstOpen.coord.x;
+                sim.y = firstOpen.coord.y;
+                sim.clearWaypoints();
             }
         }
         syncLocalPlayerIntoDiceRoster();
@@ -2264,9 +2433,9 @@
                 return;
             }
             const targetSeat = diceManager.seats[firstOpenIdx];
-            myX = targetSeat.coord.x;
-            myY = targetSeat.coord.y;
-            activeWaypoints = [];
+            sim.x = targetSeat.coord.x;
+            sim.y = targetSeat.coord.y;
+            sim.clearWaypoints();
             diceManager.assignPlayerToSeat(
                 {
                     id: myId,
@@ -2332,12 +2501,15 @@
         activeRouletteBet = betId;
         synth.playChipSfx();
         if (fromCanvasTile) {
-            // Only walk toward the Roulette pit if the player is currently outside the Roulette station radius
-            if (gridDistance(myX, myY, 19.5, 14.0) > 2.3) {
-                activeWaypoints = findPath(myX, myY, 19.5, 14.2, COLLISION_MAP, MAP_SIZE);
-                waypointStuckFrames = 0;
+            const rx = CASINO_STATIONS.roulette.interactX ?? CASINO_STATIONS.roulette.x;
+            const ry = CASINO_STATIONS.roulette.interactY ?? CASINO_STATIONS.roulette.y;
+            if (gridDistance(sim.x, sim.y, rx, ry) > 2.3) {
+                sim.setWaypoints(
+                    findPath(sim.x, sim.y, rx, ry + 0.2, COLLISION_MAP, getZoneMapSize("casino")),
+                    "roulette"
+                );
             } else {
-                activeWaypoints = [];
+                sim.clearWaypoints();
             }
         }
     }
@@ -2728,9 +2900,6 @@
         minesRevealed = nextGrid;
         minesPhase = "cashed_out";
         recordGameOutcome(payout, "win", payout - minesBetAmount);
-        if ( payout - minesBetAmount > arcadeBestScores.mines ) {
-            arcadeBestScores = { ...arcadeBestScores, mines: payout - minesBetAmount };
-        }
         if (mult >= 2.2) {
             triggerConfettiCelebration();
             hasHighRollerCrown = true;
@@ -2739,556 +2908,84 @@
         minesMessage = `💰 CASHED OUT at ${mult.toFixed(2)}x! Won +${payout} $UWU (${minesSafeClicks} Gems)!`;
     }
 
-    // --- 7. MULTI-GAME 90s RETRO ARCADE CENTER ENGINE (5 PLAYABLE GAMES) ---
-    function stopAllArcadeTimers() {
-        if (brickTimerId) {
-            clearInterval(brickTimerId);
-            brickTimerId = null;
-        }
-        if (snakeTimerId) {
-            clearInterval(snakeTimerId);
-            snakeTimerId = null;
-        }
-        if (coinTimerId) {
-            clearInterval(coinTimerId);
-            coinTimerId = null;
-        }
-        if (coinCountdownId) {
-            clearInterval(coinCountdownId);
-            coinCountdownId = null;
-        }
-        if (whackTimerId) {
-            clearInterval(whackTimerId);
-            whackTimerId = null;
-        }
-        if (whackCountdownId) {
-            clearInterval(whackCountdownId);
-            whackCountdownId = null;
-        }
-    }
-
-    function openArcadeModal(defaultTab: ArcadeGameId = "brick") {
-        stopAllArcadeTimers();
-        activeArcadeTab = defaultTab;
+    // --- 7. 2-CABINET ANTI-SATURATION ARCADE HANDLERS ---
+    function openArcadeModal(defaultCab?: ArcadeCabinetId) {
+        if (!requireXAuth("Sign in with 𝕏 to play Retro Arcade & climb leaderboards.")) return;
+        activeArcadeCabinet = defaultCab ?? (sim.x >= 18.5 ? "breaker" : "snake");
         showArcadeModal = true;
-        loadArcadeLeaderboards().then((boards) => {
-            arcadeLeaderboards = boards;
+        loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+            arcadeBoards = boards;
         });
     }
 
     function closeArcadeModal() {
-        stopAllArcadeTimers();
         showArcadeModal = false;
     }
 
-    function selectArcadeTab(tab: ArcadeGameId) {
-        stopAllArcadeTimers();
-        activeArcadeTab = tab;
-        synth.playChipSfx();
-    }
-
     function payArcadeEntryIfTokenMode(): boolean {
-        if (arcadePlayMode === "free") return true;
         if (!ensureEnoughChips(ARCADE_TOKEN_COST)) return false;
         recordGameOutcome(-ARCADE_TOKEN_COST, "neutral", 0);
         return true;
     }
 
-    async function settleArcadeGameResult(
-        gameId: ArcadeGameId,
-        finalScore: number,
-        targetScore: number,
-        gameLabel: string
-    ) {
-        if (finalScore > arcadeBestScores[gameId]) {
-            arcadeBestScores = { ...arcadeBestScores, [gameId]: finalScore };
-        }
-        if (arcadePlayMode === "token") {
-            if (finalScore >= targetScore) {
-                recordGameOutcome(ARCADE_TOKEN_PAYOUT, "win", finalScore);
+    async function handleArcadeRunCompleted(result: {
+        gameId: ArcadeCabinetId;
+        score: number;
+        targetScore: number;
+        playMode: "free" | "token";
+        ghostJson: Record<string, unknown> | null;
+    }) {
+        const gameLabel = result.gameId === "snake" ? "Hyper Snake '98" : "Neon Breaker Overdrive";
+        const res = await submitCabinetScore({
+            gameId: result.gameId,
+            dailyPeriod: getDailyPeriodKey(),
+            userId: myId || myUsername,
+            username: myUsername,
+            avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
+            score: result.score,
+            ghostJson: result.ghostJson
+        });
+        arcadeBoards = res.boards;
+
+        if (result.playMode === "token") {
+            if (result.score >= result.targetScore) {
+                const bounty = res.beatDailyChampion || res.isNewDailyRecord ? ARCADE_CHAMPION_BONUS : 0;
+                const payout = ARCADE_TARGET_PAYOUT + bounty;
+                recordGameOutcome(payout, "win", result.score);
                 synth.playWinFanfare();
                 triggerConfettiCelebration();
                 showToast(
-                    `🕹️ ${gameLabel} TARGET BEAT (${finalScore} >= ${targetScore})! Won +${ARCADE_TOKEN_PAYOUT} $UWU (2.0x)!`,
+                    bounty > 0
+                        ? `👑 ${gameLabel} CHAMPION BOUNTY! Won +${payout} $UWU (${result.score} pts)!`
+                        : `🕹️ ${gameLabel} TARGET BEAT (${result.score} >= ${result.targetScore})! Won +${payout} $UWU!`,
                     6000
                 );
             } else {
-                recordGameOutcome(0, "loss", finalScore);
+                recordGameOutcome(0, "loss", result.score);
                 showToast(
-                    `🕹️ ${gameLabel} Score: ${finalScore}/${targetScore}. Needed ${targetScore} pts to win the ${ARCADE_TOKEN_PAYOUT} $UWU prize!`,
+                    `🕹️ ${gameLabel} Score: ${result.score}/${result.targetScore}. Needed ${result.targetScore} pts for ${ARCADE_TARGET_PAYOUT} $UWU.`,
                     4500
                 );
             }
-        } else {
-            if (finalScore >= targetScore) {
-                synth.playWinFanfare();
-                showToast(`🕹️ High Score on ${gameLabel}: ${finalScore} pts!`, 3500);
-            }
+        } else if (res.isNewDailyRecord && result.score > 0) {
+            synth.playWinFanfare();
+            showToast(`👑 NEW DAILY #1 on ${gameLabel}: ${result.score} PTS!`, 4500);
         }
 
-        // Persist to Global Arcade Leaderboard if score > 0
-        if (finalScore > 0 && gameId !== "mines" && myUsername) {
-            const entry = {
-                user_id: myId || myUsername,
-                username: myUsername.replace(/^@/, "").toLowerCase(),
-                score: Math.round(finalScore),
-                updated_at: new Date().toISOString()
-            };
-            const res = await submitArcadeHighScore(gameId as ArcadeScoreGameId, entry);
-            arcadeLeaderboards = res.leaderboards;
-            if (res.isNewPersonalBest) {
-                networkManager?.broadcastForestEvent({
-                    kind: "arcade_highscore",
-                    gameId,
-                    gameLabel,
-                    entry,
-                    isRecord: res.isNewGlobalRecord
-                });
-                if (res.isNewGlobalRecord) {
-                    triggerConfettiCelebration();
-                    showToast(
-                        `👑 NEW #1 ALL-TIME RECORD on ${gameLabel}: ${finalScore} PTS!`,
-                        5500
-                    );
-                }
-            }
-        }
-    }
-
-    // Arcade Game 2: Neon Brick Breaker (Hardcore Arkanoid: 48px paddle, fast ball, armored top row)
-    function startBrickBreaker() {
-        stopAllArcadeTimers();
-        if (!payArcadeEntryIfTokenMode()) return;
-        synth.playChipSfx();
-
-        const rowColors = ["#ff0055", "#ff7700", "#ffd700", "#00ff88", "#00ffff"];
-        const rowPts = [40, 30, 25, 20, 15];
-        const bricks: ArcadeBrick[] = [];
-        for (let r = 0; r < 5; r++) {
-            for (let c = 0; c < 7; c++) {
-                bricks.push({
-                    x: 12 + c * 43,
-                    y: 20 + r * 16,
-                    w: 39,
-                    h: 11,
-                    color: rowColors[r],
-                    pts: rowPts[r],
-                    hp: r === 0 ? 2 : 1, // Top crimson row is armored (requires 2 hits)
-                    alive: true
-                });
-            }
-        }
-        brickList = bricks;
-        brickScore = 0;
-        brickLives = 3;
-        brickPaddleX = 136;
-        brickBall = { x: 160, y: 185, vx: 3.9 * (Math.random() > 0.5 ? 1 : -1), vy: -4.2 };
-        brickPhase = "playing";
-
-        brickTimerId = window.setInterval(() => {
-            if (brickPhase !== "playing") return;
-            let bx = brickBall.x + brickBall.vx;
-            let by = brickBall.y + brickBall.vy;
-            let vx = brickBall.vx;
-            let vy = brickBall.vy;
-
-            if (bx <= 7 || bx >= 313) {
-                vx = -vx;
-                bx = Math.max(7, Math.min(313, bx));
-            }
-            if (by <= 8) {
-                vy = Math.abs(vy);
-                by = 8;
-            }
-
-            // Paddle collision (y = 204..214, width = BRICK_PADDLE_WIDTH = 48)
-            const halfPaddle = BRICK_PADDLE_WIDTH / 2;
-            if (
-                vy > 0 &&
-                by >= 198 &&
-                by <= 212 &&
-                bx >= brickPaddleX - 4 &&
-                bx <= brickPaddleX + BRICK_PADDLE_WIDTH + 4
-            ) {
-                const hitOffset = (bx - (brickPaddleX + halfPaddle)) / halfPaddle; // -1..1
-                vx = hitOffset * 4.9;
-                vy = -Math.max(4.0, Math.min(5.8, Math.abs(vy) * 1.02));
-                by = 197;
-                synth.playSlotTickSfx(360);
-            }
-
-            // Brick collision
-            let hitBrick = false;
-            const updated = brickList.map((b) => {
-                if (!b.alive || hitBrick) return b;
-                if (bx >= b.x - 4 && bx <= b.x + b.w + 4 && by >= b.y - 4 && by <= b.y + b.h + 4) {
-                    hitBrick = true;
-                    vy = -vy;
-                    if (b.hp > 1) {
-                        brickScore += 15;
-                        synth.playSlotTickSfx(440);
-                        return { ...b, hp: b.hp - 1, color: "#ff66aa" };
-                    }
-                    brickScore += b.pts;
-                    synth.playSlotTickSfx(520 + b.pts * 6);
-                    return { ...b, hp: 0, alive: false };
-                }
-                return b;
-            });
-            if (hitBrick) brickList = updated;
-
-            if (brickList.every((b) => !b.alive)) {
-                brickPhase = "won";
-                brickScore += brickLives * 60;
-                stopAllArcadeTimers();
-                settleArcadeGameResult("brick", brickScore, BRICK_TARGET_SCORE, "Neon Brick Breaker");
-                return;
-            }
-
-            if (by > 226) {
-                brickLives--;
-                synth.playDiceRollSfx();
-                if (brickLives <= 0) {
-                    brickPhase = "lost";
-                    stopAllArcadeTimers();
-                    settleArcadeGameResult("brick", brickScore, BRICK_TARGET_SCORE, "Neon Brick Breaker");
-                    return;
-                } else {
-                    bx = brickPaddleX + halfPaddle;
-                    by = 190;
-                    vx = 3.9 * (Math.random() > 0.5 ? 1 : -1);
-                    vy = -4.2;
-                }
-            }
-
-            brickBall = { x: bx, y: by, vx, vy };
-        }, 20);
-    }
-
-    function handleBrickPointerMove(e: MouseEvent | TouchEvent) {
-        const el = e.currentTarget as HTMLElement;
-        if (!el) return;
-        const rect = el.getBoundingClientRect();
-        const clientX = "touches" in e ? e.touches[0].clientX : e.clientX;
-        const relX = ((clientX - rect.left) / rect.width) * 320;
-        brickPaddleX = Math.max(8, Math.min(320 - BRICK_PADDLE_WIDTH - 8, relX - BRICK_PADDLE_WIDTH / 2));
-    }
-
-    // Arcade Game 3: Cyber Snake 1998 (Fast 78ms tick + Glitch Firewall Obstacles)
-    function spawnSnakeFood(currentBody: Array<{ x: number; y: number }>) {
-        for (let attempt = 0; attempt < 60; attempt++) {
-            const fx = Math.floor(Math.random() * 16);
-            const fy = Math.floor(Math.random() * 12);
-            const onBody = currentBody.some((seg) => seg.x === fx && seg.y === fy);
-            const onHazard = snakeHazards.some((h) => h.x === fx && h.y === fy);
-            if (!onBody && !onHazard) {
-                snakeFood = { x: fx, y: fy, kind: Math.random() < 0.28 ? "unicorn" : "orb" };
-                return;
-            }
-        }
-    }
-
-    function setSnakeDirection(dx: number, dy: number) {
-        if (snakeDir.x === -dx && snakeDir.y === -dy) return;
-        snakeNextDir = { x: dx, y: dy };
-    }
-
-    function startCyberSnake() {
-        stopAllArcadeTimers();
-        if (!payArcadeEntryIfTokenMode()) return;
-        synth.playChipSfx();
-
-        const initBody = [
-            { x: 7, y: 6 },
-            { x: 6, y: 6 },
-            { x: 5, y: 6 }
-        ];
-        snakeBody = initBody;
-        snakeDir = { x: 1, y: 0 };
-        snakeNextDir = { x: 1, y: 0 };
-        snakeScore = 0;
-        spawnSnakeFood(initBody);
-        snakePhase = "playing";
-
-        snakeTimerId = window.setInterval(() => {
-            if (snakePhase !== "playing") return;
-            snakeDir = snakeNextDir;
-            const head = snakeBody[0];
-            const nx = head.x + snakeDir.x;
-            const ny = head.y + snakeDir.y;
-
-            const hitHazard = snakeHazards.some((h) => h.x === nx && h.y === ny);
-            if (
-                nx < 0 ||
-                nx >= 16 ||
-                ny < 0 ||
-                ny >= 12 ||
-                hitHazard ||
-                snakeBody.some((s) => s.x === nx && s.y === ny)
-            ) {
-                snakePhase = snakeScore >= SNAKE_TARGET_SCORE ? "won" : "lost";
-                synth.playDiceRollSfx();
-                stopAllArcadeTimers();
-                settleArcadeGameResult("snake", snakeScore, SNAKE_TARGET_SCORE, "Cyber Snake 1998");
-                return;
-            }
-
-            const nextBody = [{ x: nx, y: ny }, ...snakeBody];
-            if (nx === snakeFood.x && ny === snakeFood.y) {
-                const pts = snakeFood.kind === "unicorn" ? 80 : 35;
-                snakeScore += pts;
-                synth.playSlotTickSfx(snakeFood.kind === "unicorn" ? 760 : 520);
-                spawnSnakeFood(nextBody);
-            } else {
-                nextBody.pop();
-            }
-            snakeBody = nextBody;
-        }, 78);
-    }
-
-    // Arcade Game 4: Cyber Coin Rush (Fast-Paced 25s Falling Catcher)
-    function startCoinRush() {
-        stopAllArcadeTimers();
-        if (!payArcadeEntryIfTokenMode()) return;
-        synth.playChipSfx();
-
-        coinScore = 0;
-        coinTimeLeft = 25;
-        coinBasketX = 137;
-        coinItems = [];
-        coinPhase = "playing";
-        let nextItemId = 1;
-
-        coinTimerId = window.setInterval(() => {
-            if (coinPhase !== "playing") return;
-            if (Math.random() < 0.25) {
-                const roll = Math.random();
-                let icon = "🪙";
-                let pts = 25;
-                let isBomb = false;
-                if (roll < 0.30) {
-                    icon = "💣";
-                    pts = -65;
-                    isBomb = true;
-                } else if (roll < 0.42) {
-                    icon = "💀";
-                    pts = -95;
-                    isBomb = true;
-                } else if (roll < 0.64) {
-                    icon = "💎";
-                    pts = 50;
-                } else if (roll < 0.74) {
-                    icon = "🦄";
-                    pts = 85;
-                }
-                coinItems = [
-                    ...coinItems,
-                    {
-                        id: nextItemId++,
-                        x: 16 + Math.random() * 288,
-                        y: -12,
-                        vy: 4.5 + Math.random() * 3.1,
-                        icon,
-                        pts,
-                        isBomb
-                    }
-                ];
-            }
-
-            const halfBasket = COIN_BASKET_WIDTH / 2;
-            const remaining: FallingArcadeItem[] = [];
-            for (const item of coinItems) {
-                const ny = item.y + item.vy;
-                if (
-                    ny >= 184 &&
-                    ny <= 214 &&
-                    Math.abs(item.x - (coinBasketX + halfBasket)) <= halfBasket + 4
-                ) {
-                    coinScore = Math.max(0, coinScore + item.pts);
-                    if (item.isBomb) synth.playDiceRollSfx();
-                    else synth.playSlotTickSfx(540);
-                } else if (ny < 226) {
-                    remaining.push({ ...item, y: ny });
-                }
-            }
-            coinItems = remaining;
-        }, 20);
-
-        coinCountdownId = window.setInterval(() => {
-            if (coinPhase !== "playing") return;
-            coinTimeLeft--;
-            if (coinTimeLeft <= 0) {
-                coinPhase = "done";
-                stopAllArcadeTimers();
-                settleArcadeGameResult("coin", coinScore, COIN_TARGET_SCORE, "Cyber Coin Rush");
-            }
-        }, 1000);
-    }
-
-    function handleCoinPointerMove(e: MouseEvent | TouchEvent) {
-        const el = e.currentTarget as HTMLElement;
-        if (!el) return;
-        const rect = el.getBoundingClientRect();
-        const clientX = "touches" in e ? e.touches[0].clientX : e.clientX;
-        const relX = ((clientX - rect.left) / rect.width) * 320;
-        coinBasketX = Math.max(8, Math.min(320 - COIN_BASKET_WIDTH - 8, relX - COIN_BASKET_WIDTH / 2));
-    }
-
-    // Arcade Game 5: Whack-A-Glitch (Fast 20s 3x3 Cyber Terminal Reflex)
-    function startWhackAGlitch() {
-        stopAllArcadeTimers();
-        if (!payArcadeEntryIfTokenMode()) return;
-        synth.playChipSfx();
-
-        whackScore = 0;
-        whackTimeLeft = 20;
-        whackGrid = Array.from({ length: 9 }, () => ({ kind: "empty", expiresAt: 0 }));
-        whackPhase = "playing";
-
-        whackTimerId = window.setInterval(() => {
-            if (whackPhase !== "playing") return;
-            const now = Date.now();
-            const next = whackGrid.map((cell) =>
-                cell.expiresAt > 0 && now > cell.expiresAt ? { kind: "empty" as const, expiresAt: 0 } : cell
-            );
-            const emptyIndices = next.map((c, idx) => (c.kind === "empty" ? idx : -1)).filter((idx) => idx !== -1);
-            if (emptyIndices.length > 0 && Math.random() < 0.78) {
-                const pickIdx = emptyIndices[Math.floor(Math.random() * emptyIndices.length)];
-                const r = Math.random();
-                const kind: GlitchCell["kind"] = r < 0.34 ? "bomb" : r < 0.56 ? "golden" : "bug";
-                next[pickIdx] = { kind, expiresAt: now + 590 };
-            }
-            whackGrid = next;
-        }, 185);
-
-        whackCountdownId = window.setInterval(() => {
-            if (whackPhase !== "playing") return;
-            whackTimeLeft--;
-            if (whackTimeLeft <= 0) {
-                whackPhase = "done";
-                stopAllArcadeTimers();
-                settleArcadeGameResult("whack", whackScore, WHACK_TARGET_SCORE, "Whack-A-Glitch");
-            }
-        }, 1000);
-    }
-
-    function whackCell(idx: number) {
-        if (whackPhase !== "playing") return;
-        const cell = whackGrid[idx];
-        if (!cell || cell.kind === "empty") return;
-
-        const next = [...whackGrid];
-        next[idx] = { kind: "empty", expiresAt: 0 };
-        whackGrid = next;
-
-        if (cell.kind === "bomb") {
-            whackScore = Math.max(0, whackScore - 65);
-            synth.playDiceRollSfx();
-        } else if (cell.kind === "golden") {
-            whackScore += 70;
-            synth.playSlotTickSfx(780);
-        } else {
-            whackScore += 35;
-            synth.playSlotTickSfx(520);
-        }
-    }
-
-    // --- WHISPERING WOODS SOCIAL ACTIVITIES (NON-GAMBLING) ---
-    function voteCampfireOption(optionIdx: number) {
-        myCampfireVote = optionIdx;
-        campfireRevealed = true;
-        synth.playNatureChimeSfx();
-        const votes = { ...campfireVotes };
-        const arr = votes[optionIdx] ? [...votes[optionIdx]] : [];
-        if (!arr.includes(myUsername)) arr.push(myUsername);
-        votes[optionIdx] = arr;
-        campfireVotes = votes;
-        networkManager?.broadcastForestEvent({
-            kind: "campfire_vote",
-            user: myUsername,
-            optionIdx
-        });
-    }
-
-    function nextCampfirePrompt() {
-        synth.playNatureChimeSfx();
-        const bankLen =
-            campfireMode === "trivia" ? CAMPFIRE_TRIVIA_BANK.length : CAMPFIRE_ICEBREAKER_BANK.length;
-        campfireQuestionIndex = (campfireQuestionIndex + 1) % bankLen;
-        campfireRevealed = false;
-        campfireVotes = {};
-        myCampfireVote = null;
-        networkManager?.broadcastForestEvent({
-            kind: "campfire_next",
-            questionIndex: campfireQuestionIndex
-        });
-    }
-
-    function postCampfireStory() {
-        const text = campfireCustomStory.trim();
-        if (!text) return;
-        campfireCustomStory = "";
-        synth.playNatureChimeSfx();
-        campfireStories = [...campfireStories.slice(-8), { user: myUsername, text }];
-        speechBubble = { text: `🔥 ${text}`, expiresAt: Date.now() + 6500 };
-        networkManager?.broadcastChat(`🔥 ${text}`);
-        networkManager?.broadcastForestEvent({
-            kind: "campfire_story",
-            user: myUsername,
-            text
-        });
-    }
-
-    function sharePicnicTreat(treat: (typeof PICNIC_TREATS)[number]) {
-        synth.playNatureChimeSfx();
-        picnicComboCount++;
-        picnicRecentFeed = [`${treat.icon} You shared ${treat.name} (${treat.vibe})!`, ...picnicRecentFeed.slice(0, 4)];
-        triggerEmote(treat.icon);
-        networkManager?.broadcastForestEvent({
-            kind: "picnic_treat",
-            user: myUsername,
-            icon: treat.icon,
-            name: treat.name
-        });
-    }
-
-    function castFishingLine() {
-        if (fishingState === "waiting") return;
-        if (fishingState === "bite") {
-            // Reel in the Koi!
-            if (fishingHookTimer) clearTimeout(fishingHookTimer);
-            const specimen = KOI_POND_SPECIMENS[Math.floor(Math.random() * KOI_POND_SPECIMENS.length)];
-            caughtKoi = specimen;
-            fishingState = "caught";
-            if (!koiCollection.includes(specimen.id)) {
-                koiCollection = [...koiCollection, specimen.id];
-            }
-            synth.playNatureChimeSfx();
-            triggerEmote(specimen.icon);
-            showToast(`🐟 Caught & admired a ${specimen.rarity} ${specimen.name}!`, 4500);
+        if (res.isNewPersonalBest && result.score > 0 && myUsername) {
             networkManager?.broadcastForestEvent({
-                kind: "koi_caught",
-                user: myUsername,
-                koiName: `${specimen.icon} ${specimen.name}`
+                kind: "arcade_highscore",
+                gameId: result.gameId,
+                gameLabel,
+                entry: {
+                    user_id: myId || myUsername,
+                    username: myUsername.replace(/^@/, "").toLowerCase(),
+                    score: Math.round(result.score),
+                    updated_at: new Date().toISOString()
+                },
+                isRecord: res.isNewDailyRecord
             });
-            return;
         }
-
-        // Start casting
-        caughtKoi = null;
-        fishingState = "waiting";
-        synth.playNatureChimeSfx();
-        if (fishingHookTimer) clearTimeout(fishingHookTimer);
-        fishingHookTimer = window.setTimeout(() => {
-            fishingState = "bite";
-            synth.playNatureChimeSfx();
-            fishingHookTimer = window.setTimeout(() => {
-                if (fishingState === "bite") {
-                    fishingState = "idle";
-                    showToast("🐟 The Koi swam away gently! Cast your line again.", 3000);
-                }
-            }, 3500);
-        }, 1800 + Math.random() * 1800);
     }
 
     // --- INTERACTIVE WILD FIREFLY NET CATCHER MINIGAME & 24-HOUR SKY WISH LANTERNS ---
@@ -3465,14 +3162,14 @@
                 stopFireflyCatcherTimers();
                 persistFireflyJarCount(fireflyJarCount + 1);
                 if (activeWildFireflyId !== null) {
-                    const wf = wildFireflies.find((f) => f.id === activeWildFireflyId);
+                    const wf = sim.wildFireflies.find((f) => f.id === activeWildFireflyId);
                     if (wf) wf.respawnUntil = Date.now() + 14000;
                 }
                 triggerEmote("✨");
                 for (let i = 0; i < 20; i++) {
-                    particles.push({
-                        x: myX + (Math.random() - 0.5) * 3,
-                        y: myY + (Math.random() - 0.5) * 3,
+                    sim.particles.push({
+                        x: sim.x + (Math.random() - 0.5) * 3,
+                        y: sim.y + (Math.random() - 0.5) * 3,
                         vx: (Math.random() - 0.5) * 0.09,
                         vy: (Math.random() - 0.5) * 0.09,
                         color: "#ccff66",
@@ -3748,12 +3445,55 @@
         });
     }
 
-    function handleSettleDojoLoss() {
+    function handleSyncChipsFromServer(nextChips: number) {
+        if (!Number.isFinite(nextChips)) return;
+        chips = Math.max(0, Math.round(nextChips));
+        const snap = buildMyEconomySnapshot();
+        saveLocalPlayerStats(snap);
+        networkManager?.broadcastStats(snap);
+    }
+
+    function handleSettleDojoLoss(skipLocalChipUpdate = false) {
         dojoWinStreak = 0;
+        if (skipLocalChipUpdate) {
+            myLosses++;
+            const snap = buildMyEconomySnapshot();
+            saveLocalPlayerStats(snap);
+            networkManager?.broadcastStats(snap);
+            return;
+        }
         recordGameOutcome(0, "loss", 0);
     }
 
-    async function handleSettlePvPWin(payout: number, wager: number, opponentUsername: string) {
+    async function handleSettlePvPWin(
+        payout: number,
+        wager: number,
+        opponentUsername: string,
+        serverChips?: number
+    ) {
+        if (typeof serverChips === "number") {
+            const net = Math.max(0, Math.round(payout - wager));
+            chips = Math.max(0, Math.round(serverChips));
+            myWins++;
+            myNetProfit = Math.round(myNetProfit + net);
+            if (net > myHighScore) myHighScore = net;
+            const snap = buildMyEconomySnapshot();
+            saveLocalPlayerStats(snap);
+            networkManager?.broadcastStats(snap);
+            dojoWinStreak += 1;
+            triggerConfettiCelebration();
+            if (myUsername) {
+                dojoLeaderboard = await recordDojoVictory(myUsername, "revolver", dojoWinStreak, net);
+            }
+            networkManager?.broadcastForestEvent({
+                kind: "dojo_win",
+                user: myUsername,
+                game: "revolver",
+                payout,
+                headline: `PvP Duel vs @${opponentUsername}`
+            });
+            return;
+        }
         await handleSettleDojoWin("revolver", payout, wager, `PvP Duel vs @${opponentUsername}`);
     }
 
@@ -3798,22 +3538,22 @@
         const rawY = e.clientY - rect.top;
         const screenX = (rawX - canvasWidth / 2) / cameraZoom + canvasWidth / 2;
         const screenY = (rawY - canvasHeight / 2) / cameraZoom + canvasHeight / 2;
-        const grid = screenToGrid(screenX, screenY, cameraX, cameraY, canvasWidth, canvasHeight);
+        const grid = screenToGrid(screenX, screenY, sim.cameraX, sim.cameraY, canvasWidth, canvasHeight);
         const gx = Math.floor(grid.x);
         const gy = Math.floor(grid.y);
-        if (gx >= 0 && gx < MAP_SIZE && gy >= 0 && gy < MAP_SIZE) {
-            hoveredTile = { x: gx, y: gy };
+        const size = getZoneMapSize(sim.zone);
+        if (gx >= 0 && gx < size && gy >= 0 && gy < size) {
+            sim.hoveredTile = { x: gx, y: gy };
         } else {
-            hoveredTile = null;
+            sim.hoveredTile = null;
         }
     }
 
     function handleCanvasPointerLeave() {
-        hoveredTile = null;
+        sim.hoveredTile = null;
     }
 
     function handleCanvasPointerDown(e: MouseEvent | TouchEvent) {
-        if (!$userProfile) return;
         if (!canvasElement || e.target !== canvasElement) return;
 
         closeAllHudPopovers();
@@ -3835,145 +3575,96 @@
         const screenX = (rawX - canvasWidth / 2) / cameraZoom + canvasWidth / 2;
         const screenY = (rawY - canvasHeight / 2) / cameraZoom + canvasHeight / 2;
 
-        const gridPos = screenToGrid(screenX, screenY, cameraX, cameraY, canvasWidth, canvasHeight);
+        const gridPos = screenToGrid(screenX, screenY, sim.cameraX, sim.cameraY, canvasWidth, canvasHeight);
         const gx = Math.floor(gridPos.x);
         const gy = Math.floor(gridPos.y);
+        const activeSize = getZoneMapSize(sim.zone);
+        const activeCollision =
+            sim.zone === "forest"
+                ? FOREST_COLLISION_MAP
+                : sim.zone === "museum"
+                  ? MUSEUM_COLLISION_MAP
+                  : COLLISION_MAP;
 
-        if (currentZone === "casino") {
-            // 1. Direct click on Roulette Betting Mats or Wheel
+        if (sim.zone === "casino") {
             const clickedSector = BETTABLE_ROULETTE_SECTORS.find((s) => s.tile.x === gx && s.tile.y === gy);
             if (clickedSector) {
                 selectRouletteSector(clickedSector.id, true);
-                if (gridDistance(myX, myY, 19.5, 14.0) <= 3.0) {
+                const rx = CASINO_STATIONS.roulette.interactX ?? CASINO_STATIONS.roulette.x;
+                const ry = CASINO_STATIONS.roulette.interactY ?? CASINO_STATIONS.roulette.y;
+                if (gridDistance(sim.x, sim.y, rx, ry) <= CASINO_STATIONS.roulette.interactRadius + 0.5) {
                     openCasinoSeat("roulette");
-                } else {
-                    pendingInteractionTarget = "roulette";
                 }
                 return;
             }
 
-            // 2. Direct click on Dice Seats
             const clickedSeatIdx = diceManager.seats.findIndex((s) => s.tile.x === gx && s.tile.y === gy);
             if (clickedSeatIdx !== -1) {
+                if (!requireXAuth("Sign in with 𝕏 to sit at the Craps table.")) return;
                 sitAtDiceSeat(clickedSeatIdx);
                 openCasinoSeat("dice");
                 return;
             }
 
-            // 3. Direct click on interactive 3D world objects
-            pendingInteractionTarget = null;
-            if (gx >= 26 && gx <= 28 && gy === 15) {
-                if (gridDistance(myX, myY, 27.5, 15.5) <= 3.5) {
-                    openGraffitiModal();
+            const clickedStation = findStationAtTile("casino", gx, gy);
+            if (clickedStation) {
+                const dist = getDistanceToStation(clickedStation, sim.x, sim.y);
+                if (dist <= clickedStation.interactRadius + 0.8) {
+                    if (clickedStation.id === "graffiti") openGraffitiModal();
+                    else if (clickedStation.id === "arcade") openArcadeModal(sim.x >= 18.5 ? "breaker" : "snake");
+                    else if (clickedStation.id === "dj") {
+                        if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
+                    } else if (isCasinoStationId(clickedStation.id)) {
+                        openCasinoSeat(clickedStation.id);
+                    }
                     return;
                 }
-                pendingInteractionTarget = "graffiti";
-            } else if (gx >= 26 && gx <= 28 && gy === 12) {
-                if (gridDistance(myX, myY, 27.5, 12.5) <= 3.8) {
-                    openArcadeModal("brick");
-                    return;
-                }
-                pendingInteractionTarget = "arcade";
-            } else if ((gx === 27 || gx === 28) && gy === 19) {
-                if (gridDistance(myX, myY, 27.5, 19.5) <= 3.0) {
-                    openCasinoSeat("mines");
-                    return;
-                }
-                pendingInteractionTarget = "mines";
-            } else if ((gx === 15 || gx === 16) && gy === 12) {
-                if (gridDistance(myX, myY, 15.5, 12.5) <= 2.8) {
-                    openCasinoSeat("crash");
-                    return;
-                }
-                pendingInteractionTarget = "crash";
-            } else if ((gx === 20 || gx === 21) && gy === 19) {
-                if (gridDistance(myX, myY, 21.0, 19.5) <= 2.8) {
-                    openCasinoSeat("slots");
-                    return;
-                }
-                pendingInteractionTarget = "slots";
-            } else if ((gx === 11 || gx === 12) && gy === 19) {
-                if (gridDistance(myX, myY, 11.5, 19.5) <= 2.8) {
-                    openCasinoSeat("blackjack");
-                    return;
-                }
-                pendingInteractionTarget = "blackjack";
-            } else if (gx === 19 && gy === 12) {
-                if (gridDistance(myX, myY, 19.5, 14.0) <= 3.0) {
-                    openCasinoSeat("roulette");
-                    return;
-                }
-                pendingInteractionTarget = "roulette";
-            } else if ((gx === 15 || gx === 16) && gy === 2) {
-                if (gridDistance(myX, myY, 16.0, 2.5) <= 3.5) {
-                    showDJModal = true;
-                    return;
-                }
-                pendingInteractionTarget = "dj";
+                sim.setWaypoints(
+                    findPath(sim.x, sim.y, clickedStation.teleport.x, clickedStation.teleport.y, activeCollision, activeSize),
+                    clickedStation.pendingTarget
+                );
+                return;
             }
-        } else if (currentZone === "museum") {
-            pendingInteractionTarget = null;
-            const clickedPed = getNearestMuseumPedestal(gridPos.x, gridPos.y, 1.35);
+        } else if (sim.zone === "museum") {
+            const clickedPed = findNearestMuseumPed(gridPos.x, gridPos.y, 1.35);
             if (clickedPed) {
-                if (gridDistance(myX, myY, clickedPed.x, clickedPed.y) <= 3.3) {
+                if (gridDistance(sim.x, sim.y, clickedPed.x, clickedPed.y) <= 3.3) {
                     openMuseumSpotInspector(clickedPed.spotNumber, "inspect");
                     return;
                 }
-                pendingInteractionTarget = `museum_spot_${clickedPed.spotNumber}`;
-                activeWaypoints = findPath(
-                    myX,
-                    myY,
-                    clickedPed.x,
-                    Math.min(28.5, clickedPed.y + 0.9),
-                    MUSEUM_COLLISION_MAP,
-                    MAP_SIZE
+                sim.setWaypoints(
+                    findPath(
+                        sim.x,
+                        sim.y,
+                        clickedPed.x,
+                        Math.min(activeSize - 2, clickedPed.y + 0.9),
+                        MUSEUM_COLLISION_MAP,
+                        activeSize
+                    ),
+                    `museum_spot_${clickedPed.spotNumber}`
                 );
-                waypointStuckFrames = 0;
                 return;
             }
         } else {
-            pendingInteractionTarget = null;
-            if (gx >= 14 && gx <= 17 && gy >= 14 && gy <= 17) {
-                if (gridDistance(myX, myY, 16.0, 16.0) <= 3.6) {
-                    openParkSeat("debates");
+            const clickedStation = findStationAtTile("forest", gx, gy);
+            if (clickedStation) {
+                const dist = getDistanceToStation(clickedStation, sim.x, sim.y);
+                if (dist <= clickedStation.interactRadius + 0.7) {
+                    if (clickedStation.id === "campfire") openParkSeat("debates");
+                    else if (clickedStation.id === "picnic") openParkSeat("dojo");
+                    else if (clickedStation.id === "fishing") openParkSeat("derby");
+                    else if (clickedStation.id === "fireflies") openParkSeat("wishes");
                     return;
                 }
-                pendingInteractionTarget = "park_debates";
-            } else if (
-                (gx >= 9 && gx <= 11 && gy >= 8 && gy <= 10) ||
-                (gx >= 22 && gx <= 24 && gy >= 9 && gy <= 11)
-            ) {
-                if (
-                    gridDistance(myX, myY, 10.0, 9.0) <= 3.3 ||
-                    gridDistance(myX, myY, 23.0, 10.0) <= 3.3
-                ) {
-                    openParkSeat("dojo");
-                    return;
-                }
-                pendingInteractionTarget = "park_dojo";
-            } else if (gx >= 9 && gx <= 13 && gy >= 20 && gy <= 25) {
-                if (gridDistance(myX, myY, 11.0, 22.0) <= 3.5) {
-                    openParkSeat("derby");
-                    return;
-                }
-                pendingInteractionTarget = "park_derby";
-            } else if (gx >= 21 && gx <= 23 && gy >= 21 && gy <= 24) {
-                if (gridDistance(myX, myY, 22.0, 23.0) <= 3.6) {
-                    openParkSeat("wishes");
-                    return;
-                }
-                pendingInteractionTarget = "park_wishes";
+                sim.setWaypoints(
+                    findPath(sim.x, sim.y, clickedStation.teleport.x, clickedStation.teleport.y, activeCollision, activeSize),
+                    clickedStation.pendingTarget
+                );
+                return;
             }
         }
 
-        const activeCollision =
-            currentZone === "forest"
-                ? FOREST_COLLISION_MAP
-                : currentZone === "museum"
-                  ? MUSEUM_COLLISION_MAP
-                  : COLLISION_MAP;
-        activeWaypoints = findPath(myX, myY, gridPos.x, gridPos.y, activeCollision, MAP_SIZE);
-        waypointStuckFrames = 0;
+        sim.setWaypoints(findPath(sim.x, sim.y, gridPos.x, gridPos.y, activeCollision, activeSize), null);
     }
 
     // Mobile Virtual Joystick
@@ -3983,7 +3674,7 @@
         isJoystickActive = true;
         joystickOrigin = { x: touch.clientX, y: touch.clientY };
         joystickOffset = { x: 0, y: 0 };
-        activeWaypoints = [];
+        sim.clearWaypoints();
     }
 
     function handleJoystickMove(e: TouchEvent) {
@@ -4082,7 +3773,7 @@
     }
 
     function openGraffitiModal() {
-        if (!$userProfile) return;
+        if (!requireXAuth("Sign in with 𝕏 to paint on the Global Graffiti Wall.")) return;
         showGraffitiModal = true;
         setTimeout(() => {
             if (!graffitiCanvas || !persistentGraffitiCanvas) return;
@@ -4159,9 +3850,9 @@
 
     function triggerConfettiCelebration() {
         for (let i = 0; i < 85; i++) {
-            particles.push({
-                x: myX + (Math.random() - 0.5) * 5,
-                y: myY + (Math.random() - 0.5) * 5,
+            sim.particles.push({
+                x: sim.x + (Math.random() - 0.5) * 5,
+                y: sim.y + (Math.random() - 0.5) * 5,
                 vx: (Math.random() - 0.5) * 0.16,
                 vy: (Math.random() - 0.5) * 0.16,
                 color: ["#ff00ff", "#00ffff", "#ffff00", "#00ff88", "#ff3366", "#ffffff", "#ffd700"][
@@ -4175,6 +3866,7 @@
     }
 
     function sendChatMessage() {
+        if (!requireXAuth("Sign in with 𝕏 to chat with nearby players.")) return;
         if (!chatInput.trim()) return;
         const text = chatInput.trim();
         chatInput = "";
@@ -4189,8 +3881,17 @@
         const deltaSec = Math.min(0.1, (now - lastFrameTime) / 1000);
         lastFrameTime = now;
 
+        const isOpaqueStageOpen =
+            openCasinoTable !== null ||
+            openParkStation !== null ||
+            showMuseumModal ||
+            showArcadeModal ||
+            showDJModal ||
+            showGraffitiModal ||
+            showAtlasModal;
         const hidden =
             isMinimized ||
+            isOpaqueStageOpen ||
             (typeof document !== "undefined" && document.hidden);
         if (!hidden) {
             updatePhysics(deltaSec);
@@ -4201,12 +3902,13 @@
     }
 
     function updatePhysics(deltaSec: number) {
-        if (!$userProfile) return;
         let moveX = 0;
         let moveY = 0;
         const speed = 4.8;
 
         if (
+            isFocused &&
+            !isMinimized &&
             !isTypingInTextInput() &&
             !showArcadeModal &&
             !showGraffitiModal &&
@@ -4214,6 +3916,7 @@
             !showGuideModal &&
             !showLeaderboardModal &&
             !showFireflyCatcherModal &&
+            !showAtlasModal &&
             openParkStation === null &&
             !showMuseumModal
         ) {
@@ -4234,7 +3937,7 @@
                 moveY -= 1;
             }
             if (moveX !== 0 || moveY !== 0) {
-                activeWaypoints = [];
+                sim.clearWaypoints();
             }
         }
 
@@ -4243,34 +3946,35 @@
             const jy = joystickOffset.y / 45;
             moveX = (jx + jy) * 0.95;
             moveY = (jy - jx) * 0.95;
-            activeWaypoints = [];
+            sim.clearWaypoints();
         }
 
-        if (activeWaypoints.length > 0 && moveX === 0 && moveY === 0) {
-            const nextPt = activeWaypoints[0];
-            const dx = nextPt.x - myX;
-            const dy = nextPt.y - myY;
+        if (sim.activeWaypoints.length > 0 && moveX === 0 && moveY === 0) {
+            const nextPt = sim.activeWaypoints[0];
+            const dx = nextPt.x - sim.x;
+            const dy = nextPt.y - sim.y;
             const dist = Math.hypot(dx, dy);
 
-            if (dist <= 0.22 || (activeWaypoints.length === 1 && dist <= 0.36 && waypointStuckFrames > 2)) {
-                activeWaypoints.shift();
-                waypointStuckFrames = 0;
-                if (activeWaypoints.length === 0 && pendingInteractionTarget) {
-                    if (pendingInteractionTarget === "graffiti") openGraffitiModal();
-                    else if (pendingInteractionTarget === "arcade") openArcadeModal("brick");
-                    else if (pendingInteractionTarget === "dj") showDJModal = true;
-                    else if (isCasinoStationId(pendingInteractionTarget)) openCasinoSeat(pendingInteractionTarget);
-                    else if (pendingInteractionTarget === "catch_firefly") openFireflyCatcher(activeWildFireflyId);
-                    else if (pendingInteractionTarget === "lantern_shrine" || pendingInteractionTarget === "park_wishes")
-                        openParkSeat("wishes");
-                    else if (pendingInteractionTarget === "park_debates") openParkSeat("debates");
-                    else if (pendingInteractionTarget === "park_dojo") openParkSeat("dojo");
-                    else if (pendingInteractionTarget === "park_derby") openParkSeat("derby");
-                    else if (pendingInteractionTarget.startsWith("museum_spot_")) {
-                        const sNum = parseInt(pendingInteractionTarget.replace("museum_spot_", ""), 10) || 1;
+            if (dist <= 0.22 || (sim.activeWaypoints.length === 1 && dist <= 0.36 && sim.waypointStuckFrames > 2)) {
+                sim.activeWaypoints.shift();
+                sim.waypointStuckFrames = 0;
+                if (sim.activeWaypoints.length === 0 && sim.pendingInteractionTarget) {
+                    const target = sim.pendingInteractionTarget;
+                    sim.pendingInteractionTarget = null;
+                    if (target === "graffiti") openGraffitiModal();
+                    else if (target === "arcade") openArcadeModal(sim.x >= 18.5 ? "breaker" : "snake");
+                    else if (target === "dj") {
+                        if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
+                    } else if (isCasinoStationId(target)) openCasinoSeat(target);
+                    else if (target === "catch_firefly") openFireflyCatcher(activeWildFireflyId);
+                    else if (target === "lantern_shrine" || target === "park_wishes") openParkSeat("wishes");
+                    else if (target === "park_debates") openParkSeat("debates");
+                    else if (target === "park_dojo") openParkSeat("dojo");
+                    else if (target === "park_derby") openParkSeat("derby");
+                    else if (target.startsWith("museum_spot_")) {
+                        const sNum = parseInt(target.replace("museum_spot_", ""), 10) || 1;
                         openMuseumSpotInspector(sNum, "inspect");
                     }
-                    pendingInteractionTarget = null;
                 }
             } else {
                 moveX = dx / dist;
@@ -4283,113 +3987,92 @@
             const stepX = (moveX / len) * speed * deltaSec;
             const stepY = (moveY / len) * speed * deltaSec;
 
-            const res = resolveMoveWithSliding(myX, myY, stepX, stepY, 0.22, currentZone);
-            myX = res.x;
-            myY = res.y;
+            const res = resolveMoveWithSliding(sim.x, sim.y, stepX, stepY, 0.22, sim.zone);
+            sim.x = res.x;
+            sim.y = res.y;
 
             if (!res.moved) {
-                waypointStuckFrames++;
-                if (waypointStuckFrames > 4) {
-                    if (activeWaypoints.length > 1) activeWaypoints.shift();
-                    else activeWaypoints = [];
-                    waypointStuckFrames = 0;
+                sim.waypointStuckFrames++;
+                if (sim.waypointStuckFrames > 4) {
+                    if (sim.activeWaypoints.length > 1) sim.activeWaypoints.shift();
+                    else sim.clearWaypoints();
+                    sim.waypointStuckFrames = 0;
                 }
             } else {
-                waypointStuckFrames = 0;
+                sim.waypointStuckFrames = 0;
             }
 
-            myDir = getIsoDirection(stepX, stepY, myDir);
-            isWalking = true;
-            isDancing = false;
-            walkAnimTick += deltaSec * 6.5;
+            sim.dir = getIsoDirection(stepX, stepY, sim.dir);
+            sim.isWalking = true;
+            sim.isDancing = false;
+            sim.walkAnimTick += deltaSec * 6.5;
         } else {
-            const safeRes = resolveMoveWithSliding(myX, myY, 0, 0, 0.22, currentZone);
-            myX = safeRes.x;
-            myY = safeRes.y;
-            isWalking = false;
-            if (isDancing) {
-                walkAnimTick += deltaSec * 5.8;
+            sim.isWalking = false;
+            if (sim.isDancing) {
+                sim.walkAnimTick += deltaSec * 5.8;
             }
         }
 
-        // Seamless East/West Portal Edge Walking Transition between Casino, Whispering Woods & Grand Art Museum
-        if (currentZone === "casino" && myX >= 30.2 && myY >= 13.8 && myY <= 18.0) {
-            switchWorldZone("forest", 2.4, 16.0);
-            return;
-        } else if (currentZone === "casino" && myX <= 1.6 && myY >= 13.8 && myY <= 18.0) {
-            switchWorldZone("museum", 29.4, 16.0);
-            return;
-        } else if (currentZone === "forest" && myX <= 1.6 && myY >= 13.8 && myY <= 18.0) {
-            switchWorldZone("casino", 29.4, 16.0);
-            return;
-        } else if (currentZone === "museum" && myX >= 30.2 && myY >= 13.8 && myY <= 18.0) {
-            switchWorldZone("casino", 2.4, 16.0);
+        // Portal edge walking transitions driven by STATION_REGISTRY
+        const portal = getPortalTransition(sim.zone, sim.x, sim.y);
+        if (portal) {
+            switchWorldZone(portal.toZone, portal.arrival.x, portal.arrival.y);
             return;
         }
 
-        const playerScreen = gridToScreen(myX, myY, 0, 0, 0, canvasWidth, canvasHeight);
-        cameraX += (playerScreen.x - canvasWidth / 2 - cameraX) * 0.14;
-        cameraY += (playerScreen.y - canvasHeight / 2 - cameraY) * 0.14;
+        sim.stepCamera(canvasWidth, canvasHeight, 0.14);
 
-        networkManager?.broadcastPosition(
-            myX,
-            myY,
-            myDir,
-            isWalking,
-            isDancing,
-            isSpeaking,
-            DANCE_MOVES[currentDanceIndex].id,
-            false,
-            currentZone
-        );
-
-        networkManager?.tickInterpolation(deltaSec);
-
-        if (voiceManager && networkManager) {
-            voiceManager.updateSpatialVolumes({ x: myX, y: myY }, networkManager.getRemotePositions(currentZone));
+        if (networkManager) {
+            networkManager.broadcastPosition(
+                sim.x,
+                sim.y,
+                sim.dir,
+                sim.isWalking,
+                sim.isDancing,
+                isSpeaking,
+                DANCE_MOVES[currentDanceIndex].id,
+                false,
+                sim.zone
+            );
+            networkManager.tickInterpolation(deltaSec);
         }
 
         const nowProxMs = performance.now();
-        const movedEnough =
-            Math.abs(myX - lastProxX) > 0.03 || Math.abs(myY - lastProxY) > 0.03;
-        const shouldCheckProximity = movedEnough || nowProxMs - lastProximityCheckMs >= 160;
+        if (voiceManager && networkManager) {
+            if (nowProxMs - lastVoiceReconcileMs >= 1000) {
+                lastVoiceReconcileMs = nowProxMs;
+                voiceManager.reconcileProximityPeers(
+                    { x: sim.x, y: sim.y },
+                    networkManager.getRemotePositions(sim.zone)
+                );
+            }
+            if (nowProxMs - lastVoiceUpdateMs >= 100) {
+                lastVoiceUpdateMs = nowProxMs;
+                voiceManager.updateSpatialVolumes(
+                    { x: sim.x, y: sim.y },
+                    networkManager.getRemotePositions(sim.zone)
+                );
+            }
+        }
 
-        if (currentZone === "casino") {
-            if (shouldCheckProximity) {
+        const movedEnough =
+            Math.abs(sim.x - lastProxX) > 0.03 || Math.abs(sim.y - lastProxY) > 0.03;
+        const shouldCheckProximity = movedEnough || nowProxMs - lastProximityCheckMs >= 180;
+
+        if (sim.zone === "casino") {
+            if (shouldCheckProximity && networkManager) {
                 const allPlayers = [
                     {
                         id: myId,
                         username: myUsername,
                         avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
-                        x: myX,
-                        y: myY
+                        x: sim.x,
+                        y: sim.y
                     },
-                    ...(networkManager?.getRemotePlayers("casino") || [])
+                    ...networkManager.getRemotePlayers("casino")
                 ];
-
                 diceManager.updateOccupants(allPlayers, myId);
-
-                // Well-Separated Casino Station Proximity Detection
-                const stationCandidates: Array<{ id: typeof activeStation; dist: number; maxRadius: number }> = [
-                    { id: "dice", dist: gridDistance(myX, myY, 11.5, 13.5), maxRadius: 2.35 },
-                    { id: "roulette", dist: gridDistance(myX, myY, 19.5, 14.0), maxRadius: 2.5 },
-                    { id: "blackjack", dist: gridDistance(myX, myY, 11.5, 19.5), maxRadius: 2.35 },
-                    { id: "slots", dist: gridDistance(myX, myY, 21.0, 19.5), maxRadius: 2.25 },
-                    { id: "crash", dist: gridDistance(myX, myY, 15.5, 12.5), maxRadius: 2.2 },
-                    { id: "mines", dist: gridDistance(myX, myY, 27.5, 19.5), maxRadius: 2.35 }
-                ];
-
-                let closestStation: typeof activeStation = "none";
-                let bestDist = Infinity;
-                for (const cand of stationCandidates) {
-                    if (cand.dist <= cand.maxRadius && cand.dist < bestDist) {
-                        bestDist = cand.dist;
-                        closestStation = cand.id;
-                    }
-                }
-                activeStation = closestStation;
             }
-
             myDiceSeatIndex = diceManager.getSeatedPlayerSeat(myId);
             isSeatedAtDiceTable = myDiceSeatIndex !== -1;
             if (isSeatedAtDiceTable) {
@@ -4399,63 +4082,29 @@
                 rouletteAngleState = rouletteManager.currentAngle;
                 rouletteSpinningState = true;
             }
-        } else if (currentZone === "museum") {
-            activeStation = "none";
-        } else {
-            // Animate Fireflies clustered near the Firefly Lantern Shrine (22, 23)
+        } else if (sim.zone === "forest") {
             const nowMs = Date.now();
-            for (const wf of wildFireflies) {
+            for (const wf of sim.wildFireflies) {
                 if (wf.respawnUntil > nowMs) continue;
                 wf.phase += deltaSec * wf.speed;
                 wf.x = wf.anchorX + Math.sin(wf.phase) * 0.48;
                 wf.y = wf.anchorY + Math.cos(wf.phase * 1.3) * 0.42;
             }
-
-            if (shouldCheckProximity) {
-                // Whispering Woods Social Station Proximity Detection
-                const forestCandidates: Array<{ id: typeof activeStation; dist: number; maxRadius: number }> = [
-                    { id: "campfire", dist: gridDistance(myX, myY, 16.0, 16.0), maxRadius: 3.4 },
-                    {
-                        id: "picnic",
-                        dist: Math.min(gridDistance(myX, myY, 10.0, 9.0), gridDistance(myX, myY, 23.0, 10.0)),
-                        maxRadius: 2.9
-                    },
-                    { id: "fishing", dist: gridDistance(myX, myY, 11.0, 22.0), maxRadius: 3.2 },
-                    { id: "fireflies", dist: gridDistance(myX, myY, 22.0, 23.0), maxRadius: 3.2 }
-                ];
-
-                let closestStation: typeof activeStation = "none";
-                let bestDist = Infinity;
-                for (const cand of forestCandidates) {
-                    if (cand.dist <= cand.maxRadius && cand.dist < bestDist) {
-                        bestDist = cand.dist;
-                        closestStation = cand.id;
-                    }
-                }
-                activeStation = closestStation;
-            }
         }
 
         if (shouldCheckProximity) {
             lastProximityCheckMs = nowProxMs;
-            lastProxX = myX;
-            lastProxY = myY;
-            const zone = getCurrentZone(myX, myY, currentZone);
-            currentZoneName = zone
-                ? zone.name
-                : currentZone === "forest"
-                  ? "🌸 Sakura Park"
-                  : currentZone === "museum"
-                    ? "🏛️ Grand Art Museum"
-                    : "🎲 Casino Lounge";
+            lastProxX = sim.x;
+            lastProxY = sim.y;
+            sim.emitHudIfChanged(museumState.spots);
         }
 
-        for (let i = particles.length - 1; i >= 0; i--) {
-            const p = particles[i];
+        for (let i = sim.particles.length - 1; i >= 0; i--) {
+            const p = sim.particles[i];
             p.x += p.vx;
             p.y += p.vy;
             p.life++;
-            if (p.life >= p.maxLife) particles.splice(i, 1);
+            if (p.life >= p.maxLife) sim.particles.splice(i, 1);
         }
     }
 
@@ -4463,18 +4112,23 @@
 
     function renderScene(timeMs: number) {
         if (!canvasElement) return;
-        const ctx = canvasElement.getContext("2d");
+        if (!cachedCtx) {
+            cachedCtx = canvasElement.getContext("2d");
+        }
+        const ctx = cachedCtx;
         if (!ctx) return;
 
-        const rawDpr = window.devicePixelRatio || 1;
-        const dpr = Math.min(rawDpr, canvasWidth <= 768 ? 1.5 : 2);
+        const dpr = currentCanvasDpr || 1;
+        const zone = sim.zone;
+        const camX = sim.cameraX;
+        const camY = sim.cameraY;
+
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-        // 1. Pre-rendered Zone Backdrop (Sky Gradient + Starfield + Horizon)
-        drawCachedBackdrop(ctx, currentZone, canvasWidth, canvasHeight);
+        // 1. Pre-rendered Zone Backdrop
+        drawCachedBackdrop(ctx, zone, canvasWidth, canvasHeight);
 
-        // Apply smooth camera zoom around viewport center for the isometric world pass
         const halfW = canvasWidth / 2;
         const halfH = canvasHeight / 2;
         ctx.save();
@@ -4486,19 +4140,18 @@
 
         const viewLeft = halfW - halfW / cameraZoom - TILE_WIDTH * 2;
         const viewRight = halfW + halfW / cameraZoom + TILE_WIDTH * 2;
-        const viewTop = halfH - halfH / cameraZoom - TILE_HEIGHT * 3;
+        const viewTop = halfH - halfH / cameraZoom - TILE_HEIGHT * 4;
         const viewBottom = halfH + halfH / cameraZoom + TILE_HEIGHT * 3;
 
-        // 2. Viewport-Clipped StaticFloorCache Blit (Draws ONLY visible pixels!)
+        // 2. Viewport-Clipped StaticFloorCache Blit (lazy-built per zone)
         const activeFloor =
-            currentZone === "forest"
-                ? forestFloorCache
-                : currentZone === "museum"
-                  ? museumFloorCache
-                  : floorCache;
+            zone === "forest" ? forestFloorCache : zone === "museum" ? museumFloorCache : floorCache;
+        if (!activeFloor.canvas) {
+            activeFloor.build(zone);
+        }
         if (activeFloor.canvas) {
-            const mapOriginScreenX = halfW - cameraX;
-            const mapOriginScreenY = halfH - cameraY;
+            const mapOriginScreenX = halfW - camX;
+            const mapOriginScreenY = halfH - camY;
             const drawX = Math.round(mapOriginScreenX - activeFloor.originX);
             const drawY = Math.round(mapOriginScreenY - activeFloor.originY);
 
@@ -4510,51 +4163,35 @@
             const sh = sy2 - sy;
 
             if (sw > 0 && sh > 0) {
-                ctx.drawImage(
-                    activeFloor.canvas,
-                    sx,
-                    sy,
-                    sw,
-                    sh,
-                    drawX + sx,
-                    drawY + sy,
-                    sw,
-                    sh
-                );
+                ctx.drawImage(activeFloor.canvas, sx, sy, sw, sh, drawX + sx, drawY + sy, sw, sh);
             }
         }
 
+        const musicBins = zone === "casino" ? audioHub.getMusicBins() : null;
+        const musicBeatEnergy = zone === "casino" ? audioHub.getBeatEnergy() : 0;
+        const neonDropActive = zone === "casino" && isNeonDropActive(neonDropEndsAt, Date.now());
         const animCoords =
-            currentZone === "forest"
+            zone === "forest"
                 ? FOREST_ANIMATED_TILE_COORDS
-                : currentZone === "museum"
+                : zone === "museum"
                   ? MUSEUM_ANIMATED_TILE_COORDS
                   : ANIMATED_TILE_COORDS;
         for (let i = 0; i < animCoords.length; i++) {
             const t = animCoords[i];
-            const screen = gridToScreen(t.x + 0.5, t.y + 0.5, 0, cameraX, cameraY, canvasWidth, canvasHeight);
-            if (
-                screen.x < viewLeft ||
-                screen.x > viewRight ||
-                screen.y < viewTop ||
-                screen.y > viewBottom
-            ) {
+            const screen = gridToScreen(t.x + 0.5, t.y + 0.5, 0, camX, camY, canvasWidth, canvasHeight);
+            if (screen.x < viewLeft || screen.x > viewRight || screen.y < viewTop || screen.y > viewBottom) {
                 continue;
             }
-            drawRichIsometricTile(ctx, screen.x, screen.y, t.type, t.x, t.y, timeMs);
+            drawRichIsometricTile(ctx, screen.x, screen.y, t.type, t.x, t.y, timeMs, musicBeatEnergy, neonDropActive);
         }
 
         const activeCollision =
-            currentZone === "forest"
-                ? FOREST_COLLISION_MAP
-                : currentZone === "museum"
-                  ? MUSEUM_COLLISION_MAP
-                  : COLLISION_MAP;
+            zone === "forest" ? FOREST_COLLISION_MAP : zone === "museum" ? MUSEUM_COLLISION_MAP : COLLISION_MAP;
 
-        if (hoveredTile) {
-            const hx = hoveredTile.x;
-            const hy = hoveredTile.y;
-            const sc = gridToScreen(hx + 0.5, hy + 0.5, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+        if (sim.hoveredTile) {
+            const hx = sim.hoveredTile.x;
+            const hy = sim.hoveredTile.y;
+            const sc = gridToScreen(hx + 0.5, hy + 0.5, 0, camX, camY, canvasWidth, canvasHeight);
             ctx.save();
             ctx.beginPath();
             ctx.moveTo(sc.x, sc.y - TILE_HEIGHT / 2);
@@ -4570,17 +4207,16 @@
             ctx.fill();
             ctx.stroke();
 
-            // Crisp corner reticle tick dot at hovered tile center
             ctx.fillStyle = isSolid ? "#ffb400" : "#00ffff";
             ctx.fillRect(sc.x - 1.5, sc.y - 1.5, 3, 3);
             ctx.restore();
         }
 
-        if (currentZone === "casino") {
+        if (zone === "casino") {
             if (activeRouletteBet) {
                 const sec = BETTABLE_ROULETTE_SECTORS.find((s) => s.id === activeRouletteBet);
                 if (sec) {
-                    const sc = gridToScreen(sec.tile.x + 0.5, sec.tile.y + 0.5, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+                    const sc = gridToScreen(sec.tile.x + 0.5, sec.tile.y + 0.5, 0, camX, camY, canvasWidth, canvasHeight);
                     ctx.save();
                     const pulse = Math.sin(timeMs / 180) * 2;
                     ctx.strokeStyle = "#ffd700";
@@ -4588,7 +4224,6 @@
                     ctx.beginPath();
                     ctx.ellipse(sc.x, sc.y, 17 + pulse, 8.5 + pulse / 2, 0, 0, Math.PI * 2);
                     ctx.stroke();
-
                     for (let c = 0; c < 4; c++) {
                         ctx.fillStyle = c % 2 === 0 ? "#ffd700" : "#ff0055";
                         ctx.beginPath();
@@ -4605,7 +4240,7 @@
             for (let i = 0; i < diceManager.seats.length; i++) {
                 const seat = diceManager.seats[i];
                 if (seat.occupant) {
-                    const sc = gridToScreen(seat.coord.x, seat.coord.y, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+                    const sc = gridToScreen(seat.coord.x, seat.coord.y, 0, camX, camY, canvasWidth, canvasHeight);
                     ctx.save();
                     ctx.strokeStyle = seat.isReady || diceManager.phase !== "idle" ? "#00ff88" : "#ffff00";
                     ctx.lineWidth = 3;
@@ -4617,19 +4252,14 @@
             }
         }
 
-        // 3. Collect & Depth-Sort 3D World Objects, Standing Transparent Unicorn House Dealers & Players
+        // 3. Collect & Depth-Sort World Objects, Dealers & Players
         renderEntities.length = 0;
-
         const objectsList =
-            currentZone === "forest"
-                ? FOREST_OBJECTS
-                : currentZone === "museum"
-                  ? MUSEUM_OBJECTS
-                  : WORLD_OBJECTS;
-        // Pre-sort frustum culling: only push visible objects into depth sort
+            zone === "forest" ? FOREST_OBJECTS : zone === "museum" ? MUSEUM_OBJECTS : WORLD_OBJECTS;
+
         for (let i = 0; i < objectsList.length; i++) {
             const obj = objectsList[i];
-            const objSc = gridToScreen(obj.x, obj.y, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+            const objSc = gridToScreen(obj.x, obj.y, 0, camX, camY, canvasWidth, canvasHeight);
             if (
                 objSc.x < viewLeft - 220 ||
                 objSc.x > viewRight + 220 ||
@@ -4645,18 +4275,17 @@
             });
         }
 
-        if (currentZone === "casino") {
-            // Standing 100% Transparent Unicorn House Dealer at Craps Table (NEVER occupies P1-P4 seats!)
+        if (zone === "casino") {
             renderEntities.push({
-                depth: calculateDepth(10.6, 12.4, 0, 40),
+                depth: calculateDepth(HOUSE_DEALERS.craps.x, HOUSE_DEALERS.craps.y, 0, 40),
                 type: "remote",
                 payload: {
                     id: "craps_house_dealer",
                     username: "🦄 Craps Dealer",
                     avatarUrl: "dealer_unicorn",
                     isHouseDealer: true,
-                    x: 10.6,
-                    y: 12.4,
+                    x: HOUSE_DEALERS.craps.x,
+                    y: HOUSE_DEALERS.craps.y,
                     dir: "SE",
                     isWalking: false,
                     isDancing: diceManager.phase !== "idle",
@@ -4665,18 +4294,16 @@
                     walkAnimTick: timeMs / 250
                 }
             });
-
-            // Standing 100% Transparent Unicorn House Dealer at Blackjack 21 Table
             renderEntities.push({
-                depth: calculateDepth(10.6, 18.6, 0, 40),
+                depth: calculateDepth(HOUSE_DEALERS.blackjack.x, HOUSE_DEALERS.blackjack.y, 0, 40),
                 type: "remote",
                 payload: {
                     id: "blackjack_house_dealer",
                     username: "🦄 House Dealer",
                     avatarUrl: "dealer_unicorn",
                     isHouseDealer: true,
-                    x: 10.6,
-                    y: 18.6,
+                    x: HOUSE_DEALERS.blackjack.x,
+                    y: HOUSE_DEALERS.blackjack.y,
                     dir: "SE",
                     isWalking: false,
                     isDancing: bjPhase === "dealer",
@@ -4687,7 +4314,7 @@
             });
         }
 
-        const remotes = networkManager?.getRemotePlayers(currentZone) || [];
+        const remotes = networkManager?.getRemotePlayers(zone) || [];
         for (let i = 0; i < remotes.length; i++) {
             const p = remotes[i];
             renderEntities.push({
@@ -4697,42 +4324,77 @@
             });
         }
 
+        const localDepth = calculateDepth(sim.x, sim.y, 0, 50);
         renderEntities.push({
-            depth: calculateDepth(myX, myY, 0, 50),
+            depth: localDepth,
             type: "local",
             payload: null
         });
 
         renderEntities.sort((a, b) => a.depth - b.depth);
 
+        const worldRenderCtx = {
+            zone,
+            cameraX: camX,
+            cameraY: camY,
+            canvasWidth,
+            canvasHeight,
+            localX: sim.x,
+            localY: sim.y,
+            localDepth,
+            dicePhase: diceManager.phase,
+            diceLastRollTs: diceManager.lastRollTimestamp,
+            diceTableDice: diceManager.tableDice,
+            rouletteAngle: rouletteManager.currentAngle,
+            isSlotSpinning,
+            crashPhase,
+            crashMultiplier,
+            minesPhase,
+            persistentGraffitiCanvas,
+            wishLanterns,
+            openDojoPvpCount: openDojoPvpTables.length,
+            musicBeatEnergy,
+            musicBins,
+            neonDropActive,
+            activeDjUser,
+            clubHype,
+            clubShockwaveAgeMs: lastClubShockwaveMs > 0 ? timeMs - lastClubShockwaveMs : -1,
+            arcadeChampions,
+            museumSpots: museumState.spots,
+            isValidArtworkItem,
+            getCachedPedestalArtworkCanvas,
+            getCachedAvatarImage
+        };
+
+        const isGhost = !$userProfile;
         for (let i = 0; i < renderEntities.length; i++) {
             const ent = renderEntities[i];
             if (ent.type === "obj") {
-                drawRichWorldObject(ctx, ent.payload, timeMs);
+                drawWorldObject(ctx, ent.payload, timeMs, worldRenderCtx);
             } else if (ent.type === "remote") {
-                renderPlayerAvatar(ctx, ent.payload, cameraX, cameraY, canvasWidth, canvasHeight, false);
+                renderPlayerAvatar(ctx, ent.payload, camX, camY, canvasWidth, canvasHeight, false);
             } else {
                 renderPlayerAvatar(
                     ctx,
                     {
-                        id: myId,
-                        username: myUsername,
+                        id: myId || "ghost_preview",
+                        username: isGhost ? "👻 Preview" : myUsername,
                         avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
-                        x: myX,
-                        y: myY,
-                        dir: myDir,
-                        isWalking,
-                        isDancing,
+                        x: sim.x,
+                        y: sim.y,
+                        dir: sim.dir,
+                        isWalking: sim.isWalking,
+                        isDancing: sim.isDancing,
                         danceMove: DANCE_MOVES[currentDanceIndex].id,
                         isSpeaking,
-                        walkAnimTick,
+                        walkAnimTick: sim.walkAnimTick,
                         speechBubble,
                         currentEmote,
                         hasVaultCrown,
                         hasHighRollerCrown
                     },
-                    cameraX,
-                    cameraY,
+                    camX,
+                    camY,
                     canvasWidth,
                     canvasHeight,
                     true
@@ -4740,22 +4402,22 @@
             }
         }
 
-        if (activeWaypoints.length > 0) {
+        if (sim.activeWaypoints.length > 0) {
             ctx.save();
             ctx.strokeStyle = "rgba(0, 255, 255, 0.65)";
             ctx.lineWidth = 2;
             ctx.setLineDash([5, 5]);
             ctx.beginPath();
-            const startSc = gridToScreen(myX, myY, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+            const startSc = gridToScreen(sim.x, sim.y, 0, camX, camY, canvasWidth, canvasHeight);
             ctx.moveTo(startSc.x, startSc.y);
-            for (const pt of activeWaypoints) {
-                const sc = gridToScreen(pt.x, pt.y, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+            for (const pt of sim.activeWaypoints) {
+                const sc = gridToScreen(pt.x, pt.y, 0, camX, camY, canvasWidth, canvasHeight);
                 ctx.lineTo(sc.x, sc.y);
             }
             ctx.stroke();
 
-            const lastPt = activeWaypoints[activeWaypoints.length - 1];
-            const destSc = gridToScreen(lastPt.x, lastPt.y, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+            const lastPt = sim.activeWaypoints[sim.activeWaypoints.length - 1];
+            const destSc = gridToScreen(lastPt.x, lastPt.y, 0, camX, camY, canvasWidth, canvasHeight);
             const ringPulse = (timeMs % 900) / 900;
             ctx.fillStyle = "#00ffff";
             ctx.beginPath();
@@ -4770,25 +4432,40 @@
             ctx.restore();
         }
 
-        for (let i = 0; i < particles.length; i++) {
-            const p = particles[i];
-            const sc = gridToScreen(p.x, p.y, 0.5, cameraX, cameraY, canvasWidth, canvasHeight);
+        for (let i = 0; i < sim.particles.length; i++) {
+            const p = sim.particles[i];
+            const sc = gridToScreen(p.x, p.y, 0.5, camX, camY, canvasWidth, canvasHeight);
             ctx.fillStyle = p.color;
             ctx.fillRect(sc.x, sc.y, p.size, p.size);
         }
 
-        // Render roaming wild fireflies in Whispering Woods (uses cached glow stamps)
-        if (currentZone === "forest") {
+        if (zone === "casino" && clubFloatingReacts.length > 0) {
+            ctx.save();
+            ctx.font = "18px sans-serif";
+            ctx.textAlign = "center";
+            const kept: typeof clubFloatingReacts = [];
+            for (const fr of clubFloatingReacts) {
+                const age = timeMs - fr.bornMs;
+                if (age >= 1600) continue;
+                kept.push(fr);
+                const p = age / 1600;
+                const sc = gridToScreen(fr.x, fr.y, 0, camX, camY, canvasWidth, canvasHeight);
+                ctx.globalAlpha = 1 - p;
+                ctx.fillText(fr.emoji, sc.x, sc.y - 52 - p * 46);
+            }
+            clubFloatingReacts = kept;
+            ctx.restore();
+        }
+
+        if (zone === "forest") {
             const nowMs = Date.now();
-            for (const wf of wildFireflies) {
+            for (const wf of sim.wildFireflies) {
                 if (wf.respawnUntil > nowMs) continue;
                 const bobZ = 0.42 + Math.sin(timeMs / 240 + wf.phase) * 0.14;
-                const sc = gridToScreen(wf.x, wf.y, bobZ, cameraX, cameraY, canvasWidth, canvasHeight);
+                const sc = gridToScreen(wf.x, wf.y, bobZ, camX, camY, canvasWidth, canvasHeight);
                 const pulse = 0.65 + Math.sin(timeMs / 170 + wf.phase) * 0.35;
-
                 drawCachedGlow(ctx, "emerald", sc.x, sc.y, 18, 18, 0.85 * pulse);
 
-                // Fluttering wings
                 ctx.save();
                 const wingSpread = 4 + Math.sin(timeMs / 45 + wf.phase) * 2.5;
                 ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
@@ -4796,8 +4473,6 @@
                 ctx.ellipse(sc.x - 3.5, sc.y - 2, wingSpread, 2.2, -0.4, 0, Math.PI * 2);
                 ctx.ellipse(sc.x + 3.5, sc.y - 2, wingSpread, 2.2, 0.4, 0, Math.PI * 2);
                 ctx.fill();
-
-                // Glowing abdomen
                 ctx.fillStyle = "#eaff7b";
                 ctx.beginPath();
                 ctx.arc(sc.x, sc.y, 3.4, 0, Math.PI * 2);
@@ -4806,899 +4481,26 @@
             }
         }
 
-        if (hoveredTile) {
-            renderHoverTooltip(ctx, hoveredTile.x, hoveredTile.y);
-        }
-
-        // End zoomed world pass
-        ctx.restore();
-
-        // Ambient Zone Lighting Beams & Dust/Petals (unscaled screen pass)
-        drawZoneAtmosphere(ctx, currentZone, canvasWidth, canvasHeight, cameraX, cameraY, timeMs);
-
-        ctx.restore();
-    }
-
-    function drawIsoPrism(
-        ctx: CanvasRenderingContext2D,
-        rx: number,
-        ry: number,
-        h: number,
-        topColor: string,
-        leftColor: string,
-        rightColor: string,
-        strokeColor = "rgba(255,215,0,0.5)"
-    ) {
-        ctx.fillStyle = leftColor;
-        ctx.beginPath();
-        ctx.moveTo(-rx, -h);
-        ctx.lineTo(0, ry - h);
-        ctx.lineTo(0, ry);
-        ctx.lineTo(-rx, 0);
-        ctx.closePath();
-        ctx.fill();
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        ctx.fillStyle = rightColor;
-        ctx.beginPath();
-        ctx.moveTo(rx, -h);
-        ctx.lineTo(0, ry - h);
-        ctx.lineTo(0, ry);
-        ctx.lineTo(rx, 0);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = topColor;
-        ctx.beginPath();
-        ctx.moveTo(0, -ry - h);
-        ctx.lineTo(rx, -h);
-        ctx.lineTo(0, ry - h);
-        ctx.lineTo(-rx, -h);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-    }
-
-    function drawRichWorldObject(ctx: CanvasRenderingContext2D, obj: WorldObject, timeMs: number) {
-        const screen = gridToScreen(obj.x, obj.y, 0, cameraX, cameraY, canvasWidth, canvasHeight);
-        const sx = Math.round(screen.x);
-        const sy = Math.round(screen.y);
-
-        if (sx < -220 || sx > canvasWidth + 220 || sy < -220 || sy > canvasHeight + 220) {
-            return;
-        }
-
-        ctx.save();
-        ctx.translate(sx, sy);
-
-        if (obj.type === "banner_sign") {
-            const accent = obj.badgeColor || "#ffd700";
-            const pillarSpan = 96;
-            const archHeight = 76;
-
-            [-pillarSpan, pillarSpan].forEach((px) => {
-                ctx.fillStyle = "rgba(0,0,0,0.5)";
-                ctx.beginPath();
-                ctx.ellipse(px, 2, 10, 5, 0, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.strokeStyle = accent;
-                ctx.lineWidth = 1.5;
-                ctx.stroke();
-
-                ctx.fillStyle = "#181828";
-                ctx.fillRect(px - 5, -archHeight, 5, archHeight);
-                ctx.fillStyle = "#0e0e1a";
-                ctx.fillRect(px, -archHeight, 5, archHeight);
-
-                ctx.fillStyle = accent;
-                ctx.fillRect(px - 1, -archHeight + 6, 2, archHeight - 10);
-            });
-
-            const bw = pillarSpan * 2 + 20;
-            const bh = 38;
-            const by = -archHeight - 18;
-
-            ctx.fillStyle = "#1e1e36";
-            ctx.beginPath();
-            ctx.moveTo(-bw / 2, by);
-            ctx.lineTo(-bw / 2 + 8, by - 6);
-            ctx.lineTo(bw / 2 + 8, by - 6);
-            ctx.lineTo(bw / 2, by);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.fillStyle = "#121222";
-            ctx.beginPath();
-            ctx.moveTo(bw / 2, by);
-            ctx.lineTo(bw / 2 + 8, by - 6);
-            ctx.lineTo(bw / 2 + 8, by + bh - 6);
-            ctx.lineTo(bw / 2, by + bh);
-            ctx.closePath();
-            ctx.fill();
-
-            const faceGrad = ctx.createLinearGradient(0, by, 0, by + bh);
-            faceGrad.addColorStop(0, "#0b0b1a");
-            faceGrad.addColorStop(0.5, "#16122e");
-            faceGrad.addColorStop(1, "#080814");
-            ctx.fillStyle = faceGrad;
-            ctx.fillRect(-bw / 2, by, bw, bh);
-
-            ctx.strokeStyle = accent;
-            ctx.lineWidth = 2;
-            ctx.strokeRect(-bw / 2, by, bw, bh);
-
-            const step = Math.floor(timeMs / 180);
-            for (let i = 0; i < 10; i++) {
-                const lx = -bw / 2 + 10 + (i * (bw - 20)) / 9;
-                const on = (i + step) % 2 === 0;
-                ctx.fillStyle = on ? accent : "#33334d";
-                ctx.beginPath();
-                ctx.arc(lx, by + 2, 2, 0, Math.PI * 2);
-                ctx.arc(lx, by + bh - 2, 2, 0, Math.PI * 2);
-                ctx.fill();
-            }
-
-            ctx.font = 'bold 12px "MS Sans Serif", Tahoma, sans-serif';
-            ctx.fillStyle = accent;
-            ctx.textAlign = "center";
-            ctx.fillText(obj.title || "", 0, by + 16);
-
-            ctx.font = "bold 9px monospace";
-            ctx.fillStyle = "#e0f7ff";
-            ctx.fillText(obj.subtitle || "", 0, by + 29);
-        } else if (obj.type === "dice_table") {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 34, 17, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "table_decorated", 0, 0, 68, 12)) {
-                drawIsoPrism(ctx, 31, 15.5, 20, "#5c2410", "#421808", "#2e1005", "#ffd700");
-            }
-
-            // Emerald Craps Felt Top Overlay + Animated Dice
-            ctx.fillStyle = "rgba(8, 102, 56, 0.85)";
-            ctx.beginPath();
-            ctx.moveTo(0, -11 - 21);
-            ctx.lineTo(22, -21);
-            ctx.lineTo(0, 11 - 21);
-            ctx.lineTo(-22, -21);
-            ctx.closePath();
-            ctx.fill();
-            ctx.strokeStyle = "#ffd700";
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-
-            const isRolling =
-                diceManager.phase.startsWith("round") && performance.now() - diceManager.lastRollTimestamp < 900;
-            const bounce = isRolling ? Math.abs(Math.sin(timeMs / 45)) * 10 : 0;
-            const d1 = isRolling ? (Math.floor(timeMs / 60) % 6) + 1 : diceManager.tableDice[0];
-            const d2 = isRolling ? ((Math.floor(timeMs / 60) + 3) % 6) + 1 : diceManager.tableDice[1];
-
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(-10, -26 - bounce, 8, 8);
-            ctx.strokeStyle = "#aa0000";
-            ctx.strokeRect(-10, -26 - bounce, 8, 8);
-            ctx.fillStyle = "#cc0000";
-            ctx.font = "bold 7px monospace";
-            ctx.textAlign = "center";
-            ctx.fillText(String(d1), -6, -20 - bounce);
-
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(2, -26 - bounce * 0.8, 8, 8);
-            ctx.strokeRect(2, -26 - bounce * 0.8, 8, 8);
-            ctx.fillStyle = "#cc0000";
-            ctx.fillText(String(d2), 6, -20 - bounce * 0.8);
-        } else if (obj.type === "roulette_wheel") {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 34, 17, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "table_round_chairs", 0, 0, 68, 12)) {
-                drawIsoPrism(ctx, 30, 15, 19, "#3d1c0a", "#2b1206", "#1f0c04", "#ffd700");
-            }
-
-            ctx.save();
-            ctx.translate(0, -22);
-            ctx.scale(1, 0.5);
-            ctx.rotate(rouletteManager.currentAngle);
-
-            const sectors = ROULETTE_SECTORS.length;
-            for (let i = 0; i < sectors; i++) {
-                ctx.fillStyle = ROULETTE_SECTORS[i].color;
-                ctx.beginPath();
-                ctx.moveTo(0, 0);
-                ctx.arc(0, 0, 22, (i * Math.PI * 2) / sectors, ((i + 1) * Math.PI * 2) / sectors);
-                ctx.closePath();
-                ctx.fill();
-                ctx.strokeStyle = "#111111";
-                ctx.lineWidth = 1;
-                ctx.stroke();
-            }
-            ctx.restore();
-
-            ctx.strokeStyle = "#ffd700";
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.ellipse(0, -22, 22, 11, 0, 0, Math.PI * 2);
-            ctx.stroke();
-
-            // Golden Pointer Needle at Top of Wheel
-            ctx.fillStyle = "#ffff00";
-            ctx.beginPath();
-            ctx.moveTo(0, -31);
-            ctx.lineTo(-4, -37);
-            ctx.lineTo(4, -37);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.fillStyle = "#ffd700";
-            ctx.beginPath();
-            ctx.ellipse(0, -23, 5, 3, 0, 0, Math.PI * 2);
-            ctx.fill();
-        } else if (obj.type === "blackjack_table") {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 34, 17, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "table_round_chairs", 0, 0, 68, 12)) {
-                drawIsoPrism(ctx, 30, 15, 19, "#0d3b66", "#2a160c", "#1c0e07", "#00ffff");
-            }
-
-            ctx.fillStyle = "rgba(13, 59, 102, 0.85)";
-            ctx.beginPath();
-            ctx.ellipse(0, -22, 20, 10, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = "rgba(255, 215, 0, 0.9)";
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(-9, -25, 6, 8);
-            ctx.fillRect(2, -25, 6, 8);
-
-            ctx.font = "bold 8px monospace";
-            ctx.fillStyle = "#ffd700";
-            ctx.textAlign = "center";
-            ctx.fillText("21", 0, -29);
-        } else if (obj.type === "slot_machine") {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 20, 10, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "slot_machine", 0, 0, 42, 8)) {
-                drawIsoPrism(ctx, 16, 8, 42, "#ffd700", "#2a1442", "#1a0b2e", "#ffd700");
-            }
-
-            // Crisp vector 3-reel illuminated glass window
-            ctx.fillStyle = "#0b0818";
-            ctx.fillRect(-10, -33, 20, 12);
-            ctx.strokeStyle = "#ff00aa";
-            ctx.lineWidth = 1.5;
-            ctx.strokeRect(-10, -33, 20, 12);
-
-            const reelColors = ["#ff2a6d", "#00e5ff", "#ffd700", "#00ff88"];
-            const reelShift = isSlotSpinning ? Math.floor(timeMs / 80) : 0;
-            for (let r = 0; r < 3; r++) {
-                ctx.fillStyle = reelColors[(r + reelShift) % reelColors.length];
-                ctx.fillRect(-7.5 + r * 6, -30, 4, 6);
-            }
-
-            const flash = Math.floor(timeMs / 200) % 2 === 0;
-            ctx.fillStyle = flash ? "#ff0055" : "#ffff00";
-            ctx.beginPath();
-            ctx.arc(0, -45, 4, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.strokeStyle = "#ffd700";
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.moveTo(15, -22);
-            ctx.lineTo(20, -34);
-            ctx.stroke();
-            ctx.fillStyle = "#ff0033";
-            ctx.beginPath();
-            ctx.arc(20, -35, 3, 0, Math.PI * 2);
-            ctx.fill();
-        } else if (obj.type === "crash_rocket") {
-            // 3D Isometric Rocket Crash Launchpad Terminal
-            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 28, 14, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "table_round", 0, 0, 56, 10)) {
-                drawIsoPrism(ctx, 26, 13, 22, "#1a103c", "#110a28", "#0a0518", "#ff0055");
-            }
-            const rocketLift = crashPhase === "flying" ? Math.min(28, (crashMultiplier - 1) * 10) : 0;
-            const ry = -28 - rocketLift;
-            drawCachedGlow(ctx, crashPhase === "crashed" ? "warmOrange" : "cyan", 0, ry, 18, 18, 0.6);
-
-            // Clean vector isometric rocket body + thruster flame
-            const flicker = Math.sin(timeMs / 55) * 2.5;
-            ctx.fillStyle = crashPhase === "crashed" ? "#ff5722" : "#00e5ff";
-            ctx.beginPath();
-            ctx.moveTo(-4, ry + 5);
-            ctx.lineTo(4, ry + 5);
-            ctx.lineTo(0, ry + 13 + flicker);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.fillStyle = "#e2e8f0";
-            ctx.beginPath();
-            ctx.moveTo(0, ry - 12);
-            ctx.lineTo(5.5, ry + 4);
-            ctx.lineTo(-5.5, ry + 4);
-            ctx.closePath();
-            ctx.fill();
-            ctx.fillStyle = "#ff1744";
-            ctx.fillRect(-2, ry - 4, 4, 3);
-
-            ctx.font = "bold 8px monospace";
-            ctx.fillStyle = "#00ff88";
-            ctx.textAlign = "center";
-            ctx.fillText("CRASH", 0, -12);
-        } else if (obj.type === "graffiti_wall") {
-            [-28, 28].forEach((px) => {
-                ctx.fillStyle = "#1c222b";
-                ctx.fillRect(px - 3, -52, 6, 56);
-            });
-
-            ctx.save();
-            ctx.transform(1, 0.42, 0, 1, 0, -36);
-
-            ctx.fillStyle = "#181c26";
-            ctx.fillRect(-48 + 5, -30 - 4, 96, 60);
-
-            ctx.fillStyle = "#090418";
-            ctx.fillRect(-48, -30, 96, 60);
-            ctx.strokeStyle = "#ff00aa";
-            ctx.lineWidth = 2.5;
-            ctx.strokeRect(-48, -30, 96, 60);
-
-            if (persistentGraffitiCanvas) {
-                ctx.imageSmoothingEnabled = false;
-                ctx.drawImage(persistentGraffitiCanvas, -45, -27, 90, 54);
-            }
-
-            ctx.fillStyle = "#00ffff";
-            ctx.fillRect(-44, -33, 88, 2);
-
-            ctx.restore();
-
-            ctx.font = "bold 9px monospace";
-            ctx.fillStyle = "#00ffff";
-            ctx.textAlign = "center";
-            ctx.fillText("🎨 LIVE GRAFFITI WALL [CLICK / E]", 0, -78);
-        } else if (obj.type === "fountain") {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.4)";
-            ctx.beginPath();
-            ctx.ellipse(0, 6, 52, 26, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "fountain_round", 0, 0, 108, 22)) {
-                ctx.fillStyle = "#5c6470";
-                ctx.beginPath();
-                ctx.ellipse(0, 0, 42, 21, 0, 0, Math.PI * 2);
-                ctx.fill();
-            }
-
-            // Animated sparkling water arcs rising from the 3D stone fountain
-            const spray = Math.sin(timeMs / 150) * 5;
-            ctx.strokeStyle = "rgba(180, 245, 255, 0.85)";
-            ctx.lineWidth = 1.8;
-            ctx.beginPath();
-            ctx.moveTo(0, -34);
-            ctx.quadraticCurveTo(-20, -54 + spray, -28, -12);
-            ctx.moveTo(0, -34);
-            ctx.quadraticCurveTo(20, -54 + spray, 28, -12);
-            ctx.moveTo(0, -34);
-            ctx.quadraticCurveTo(0, -60 - spray, 0, -18);
-            ctx.stroke();
-        } else if (obj.type === "dj_booth") {
-            drawIsoPrism(ctx, 44, 20, 26, "#18182c", "#101020", "#0a0a16", "#00ffff");
-            drawIsoObjectSprite(ctx, "radio_deck", 0, -20, 28, 4);
-
-            ctx.fillStyle = "#222233";
-            ctx.beginPath();
-            ctx.ellipse(-18, -26, 9, 5, 0, 0, Math.PI * 2);
-            ctx.ellipse(18, -26, 9, 5, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = "#ff00ff";
-            ctx.lineWidth = 1.2;
-            ctx.stroke();
-
-            for (let b = -5; b <= 5; b++) {
-                const bh = 4 + Math.abs(Math.sin(timeMs / 120 + b)) * 12;
-                ctx.fillStyle = b % 2 === 0 ? "#00ffff" : "#ff00aa";
-                ctx.fillRect(b * 6 - 2, -6 - bh, 4, bh);
-            }
-        } else if (obj.type === "club_speaker") {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.4)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 14, 7, 0, 0, Math.PI * 2);
-            ctx.fill();
-            drawIsoObjectSprite(ctx, "speaker_club", 0, 0, 24, 6);
-        } else if (obj.type === "street_lamp") {
-            drawCachedGlow(ctx, "gold", 0, 0, 38, 19, 0.45);
-
-            const lampKey = currentZone === "forest" ? "lantern_street" : "lightpost_double";
-            const lampW = currentZone === "forest" ? 16 : 32;
-            if (!drawIsoObjectSprite(ctx, lampKey, 0, 0, lampW, 5)) {
-                ctx.fillStyle = "#222222";
-                ctx.fillRect(-2, -44, 4, 44);
-            }
-
-            drawCachedGlow(ctx, "gold", 0, -48, 16, 16, 0.72);
-        } else if (obj.type === "palm_tree") {
-            ctx.fillStyle = "rgba(0,0,0,0.35)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 22, 11, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            const palmKey = Math.floor(obj.x + obj.y) % 2 === 0 ? "tree_palm" : "tree_palm_bend";
-            if (!drawIsoObjectSprite(ctx, palmKey, 0, 0, 58, 7)) {
-                ctx.fillStyle = "#5c3c1e";
-                ctx.fillRect(-4, -38, 8, 38);
-            }
-        } else if (obj.type === "pine_tree") {
-            ctx.fillStyle = "rgba(0,0,0,0.38)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 22, 11, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            const pineVariants = ["tree_pine_tall", "tree_pine_round", "tree_pine_default"];
-            const pineKey = pineVariants[Math.abs(Math.floor(obj.x * 3 + obj.y * 5)) % pineVariants.length];
-            const targetW = pineKey === "tree_pine_round" ? 44 : 36;
-            if (!drawIsoObjectSprite(ctx, pineKey, 0, 0, targetW, 6)) {
-                ctx.fillStyle = "#4a2c14";
-                ctx.fillRect(-4, -22, 8, 22);
-            }
-        } else if (obj.type === "sakura_tree") {
-            ctx.fillStyle = "rgba(0,0,0,0.38)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 24, 12, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            const sakuraVariants = ["tree_sakura_1", "tree_sakura_2", "tree_sakura_3"];
-            const sakuraKey = sakuraVariants[Math.abs(Math.floor(obj.x * 7 + obj.y * 3)) % sakuraVariants.length];
-            if (!drawIsoObjectSprite(ctx, sakuraKey, 0, 0, 52, 7)) {
-                drawIsoObjectSprite(ctx, "tree_oak", 0, 0, 52, 7);
-            }
-
-            // Gentle drifting cherry-blossom petals around 3D Sakura trees
-            const pPhase = timeMs / 650 + obj.x * 2.1;
-            ctx.fillStyle = "rgba(255, 182, 210, 0.88)";
-            ctx.beginPath();
-            ctx.arc(Math.sin(pPhase) * 16, -24 + ((timeMs / 45 + obj.y * 10) % 24), 2, 0, Math.PI * 2);
-            ctx.arc(Math.cos(pPhase * 0.8) * 14, -32 + ((timeMs / 55 + obj.x * 12) % 26), 1.8, 0, Math.PI * 2);
-            ctx.fill();
-        } else if (obj.type === "campfire_pit") {
-            drawCachedGlow(ctx, "warmOrange", 0, 0, 62, 31, 0.56);
-
-            // Render 3D Kenney stone ring + stacked campfire logs
-            drawIsoObjectSprite(ctx, "campfire_stones", 0, 0, 44, 9);
-            drawIsoObjectSprite(ctx, "campfire_logs", 0, -2, 28, 7);
-
-            const flicker = Math.sin(timeMs / 90) * 4;
-            ctx.fillStyle = "rgba(255, 85, 0, 0.9)";
-            ctx.beginPath();
-            ctx.moveTo(0, -30 + flicker);
-            ctx.lineTo(11, -5);
-            ctx.lineTo(-11, -5);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.fillStyle = "rgba(255, 215, 40, 0.95)";
-            ctx.beginPath();
-            ctx.moveTo(0, -21 - flicker * 0.6);
-            ctx.lineTo(6, -6);
-            ctx.lineTo(-6, -6);
-            ctx.closePath();
-            ctx.fill();
-        } else if (obj.type === "log_bench") {
-            ctx.fillStyle = "rgba(0,0,0,0.32)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 20, 10, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            const isNE = (obj.x < 16 && obj.y < 16) || (obj.x > 16 && obj.y > 16);
-            if (!drawIsoObjectSprite(ctx, isNE ? "log_seat_nw" : "log_seat_ne", 0, 0, 42, 8)) {
-                drawIsoPrism(ctx, 20, 9, 10, "#754724", "#593418", "#3d220e", "#a66c38");
-            }
-        } else if (obj.type === "picnic_table") {
-            // Cozy woven picnic rug underneath + 3D cloth table + crisp vector picnic basket
-            drawIsoObjectSprite(ctx, "rug_rectangle", 0, 6, 78, 16, 0.92);
-            if (!drawIsoObjectSprite(ctx, "table_cloth", 0, 0, 52, 10)) {
-                drawIsoPrism(ctx, 30, 15, 16, "#d32f2f", "#5c3818", "#3e240e", "#ffffff");
-            }
-            // Vector picnic basket + warm lantern mug
-            ctx.fillStyle = "#b87a3d";
-            ctx.fillRect(-7, -28, 12, 8);
-            ctx.strokeStyle = "#5c3412";
-            ctx.lineWidth = 1;
-            ctx.strokeRect(-7, -28, 12, 8);
-            ctx.fillStyle = "#88d4ab";
-            ctx.fillRect(8, -25, 4, 5);
-        } else if (obj.type === "koi_dock") {
-            if (!drawIsoObjectSprite(ctx, "bridge_wood", 0, 4, 72, 16)) {
-                drawIsoPrism(ctx, 28, 14, 10, "#8c5828", "#69401a", "#4d2d10", "#b87a40");
-            }
-            // Warm pier lantern post
-            ctx.fillStyle = "#5c3818";
-            ctx.fillRect(-18, -30, 3, 22);
-            drawCachedGlow(ctx, "gold", -16.5, -31, 14, 14, 0.6);
-            ctx.fillStyle = "#ffe082";
-            ctx.fillRect(-19, -34, 5, 6);
-        } else if (obj.type === "firefly_shrine") {
-            const pulse = 0.55 + Math.sin(timeMs / 220) * 0.35;
-            drawCachedGlow(ctx, "emerald", 0, 0, 44, 22, 0.55 * pulse);
-
-            if (!drawIsoObjectSprite(ctx, "statue_obelisk", 0, 0, 36, 8)) {
-                drawIsoPrism(ctx, 22, 11, 32, "#788496", "#586270", "#3e4652", "#ccff66");
-            }
-
-            // Orbiting bioluminescent fireflies around the 3D stone shrine
-            for (let f = 0; f < 4; f++) {
-                const ang = timeMs / 420 + (f * Math.PI) / 2;
-                const fx = Math.cos(ang) * 20;
-                const fy = -24 + Math.sin(ang * 1.5) * 10;
-                ctx.fillStyle = "#ccff66";
-                ctx.beginPath();
-                ctx.arc(fx, fy, 2.5, 0, Math.PI * 2);
-                ctx.fill();
-            }
-
-            // Floating 24-Hour Sky Wish Lanterns above the Shrine
-            const visibleLanterns = wishLanterns.slice(0, 7);
-            const lanternPalette: Record<string, string> = {
-                gold: "#ffd54f",
-                sakura: "#ff80ab",
-                cyan: "#4dd0e1",
-                emerald: "#69f0ae",
-                violet: "#b388ff"
-            };
-            for (let lIdx = 0; lIdx < visibleLanterns.length; lIdx++) {
-                const lantern = visibleLanterns[lIdx];
-                const angle = (lIdx / Math.max(1, visibleLanterns.length)) * Math.PI * 2 + timeMs / 2800;
-                const radiusX = 28 + (lIdx % 2) * 14;
-                const lx = Math.cos(angle) * radiusX;
-                const ly = -52 - (lIdx % 3) * 13 + Math.sin(timeMs / 480 + lIdx) * 4;
-                const lColor = lanternPalette[lantern.color] || "#ffd54f";
-                const glowKey =
-                    lantern.color === "cyan"
-                        ? "cyan"
-                        : lantern.color === "emerald"
-                          ? "emerald"
-                          : lantern.color === "sakura"
-                            ? "magenta"
-                            : lantern.color === "violet"
-                              ? "violet"
-                              : "gold";
-
-                drawCachedGlow(ctx, glowKey, lx, ly, 12, 12, 0.72);
-
-                // Lantern body
-                ctx.fillStyle = lColor;
-                ctx.fillRect(lx - 4, ly - 5, 8, 10);
-                ctx.strokeStyle = "#ffffff";
-                ctx.lineWidth = 0.8;
-                ctx.strokeRect(lx - 4, ly - 5, 8, 10);
-            }
-
-            ctx.font = "bold 9px monospace";
-            ctx.textAlign = "center";
-            ctx.fillStyle = "#ffe082";
-            ctx.fillText(`🏮 ${wishLanterns.length} WISHES [CLICK/E]`, 0, -78);
-            ctx.font = "13px sans-serif";
-            ctx.fillText("🏮✨", 0, -54);
-        } else if (obj.type === "sofa") {
-            ctx.fillStyle = "rgba(0,0,0,0.38)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 26, 13, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            const sofaKey = obj.id.endsWith("3") ? "sofa_long_ne" : obj.x > 5.5 ? "sofa_vip_se" : "sofa_vip_ne";
-            if (!drawIsoObjectSprite(ctx, sofaKey, 0, 0, 54, 10)) {
-                drawIsoPrism(ctx, 22, 11, 16, "#8a1540", "#5c0d2a", "#3d081b", "#ffd700");
-            }
-        } else if (obj.type === "bar_counter") {
-            ctx.fillStyle = "rgba(0,0,0,0.38)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 24, 12, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "bar_counter", 0, 0, 42, 9)) {
-                drawIsoPrism(ctx, 22, 11, 16, "#00d2ff", "#5c0d2a", "#3d081b", "#ffd700");
-            }
-            drawIsoObjectSprite(ctx, "stool_bar", 18, 6, 18, 5);
-        } else if (obj.type === "vip_pillar") {
-            ctx.fillStyle = "rgba(0,0,0,0.4)";
-            ctx.beginPath();
-            ctx.ellipse(0, 3, 16, 8, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "pillar_ornate", 0, 0, 26, 6)) {
-                drawIsoPrism(ctx, 10, 5, 38, "#ffd700", "#282238", "#181424", "#ffd700");
-            }
-        } else if (obj.type === "bush") {
-            const bushKey = Math.floor(obj.x + obj.y) % 2 === 0 ? "bush_detailed" : "bush_large";
-            drawIsoObjectSprite(ctx, bushKey, 0, 0, 26, 5);
-        } else if (obj.type === "rock") {
-            const rockKey = Math.floor(obj.x * 2 + obj.y) % 2 === 0 ? "rock_large" : "stone_moss";
-            drawIsoObjectSprite(ctx, rockKey, 0, 0, 36, 6);
-        } else if (obj.type === "camp_tent") {
-            ctx.fillStyle = "rgba(0,0,0,0.38)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 28, 14, 0, 0, Math.PI * 2);
-            ctx.fill();
-            drawIsoObjectSprite(ctx, "tent_open", 0, 0, 62, 11);
-        } else if (obj.type === "canoe_prop") {
-            const bob = Math.sin(timeMs / 360) * 1.5;
-            drawIsoObjectSprite(ctx, "canoe", 0, bob, 48, 8);
-        } else if (obj.type === "arcade_cabinet") {
-            ctx.fillStyle = "rgba(0,0,0,0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 24, 12, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "arcade_machine", 0, 0, 48, 9)) {
-                drawIsoPrism(ctx, 20, 10, 44, "#240b4c", "#160732", "#0d0420", "#00ffff");
-            }
-
-            // Glowing CRT Arcade Screen & Marquee Badge
-            const pulse = Math.floor(timeMs / 240) % 2 === 0;
-            ctx.fillStyle = "#08061a";
-            ctx.fillRect(-12, -36, 24, 14);
-            ctx.strokeStyle = pulse ? "#00ffff" : "#ff00aa";
-            ctx.lineWidth = 1.5;
-            ctx.strokeRect(-12, -36, 24, 14);
-
-            ctx.font = "9px sans-serif";
-            ctx.textAlign = "center";
-            ctx.fillText(obj.id.endsWith("1") ? "🧱🐍" : "🪙🔨", 0, -26);
-
-            ctx.font = "bold 8px monospace";
-            ctx.fillStyle = "#00ff88";
-            ctx.fillText("🕹️ ARCADE [CLICK/E]", 0, -52);
-        } else if (obj.type === "mines_table") {
-            ctx.fillStyle = "rgba(0,0,0,0.45)";
-            ctx.beginPath();
-            ctx.ellipse(0, 4, 30, 15, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (!drawIsoObjectSprite(ctx, "table_round", 0, 0, 62, 11)) {
-                drawIsoPrism(ctx, 28, 14, 20, "#142238", "#0c1524", "#080d18", "#00ff88");
-            }
-
-            // Holographic 5x5 Cyber Mines Grid on Table Top
-            ctx.fillStyle = "rgba(6, 24, 38, 0.9)";
-            ctx.beginPath();
-            ctx.ellipse(0, -21, 18, 9, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = "#00ff88";
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-
-            ctx.font = "14px sans-serif";
-            ctx.textAlign = "center";
-            ctx.fillText(minesPhase === "exploded" ? "💥" : "💣💎", 0, -25);
-
-            ctx.font = "bold 8px monospace";
-            ctx.fillStyle = "#00ff88";
-            ctx.fillText("CYBER MINES 5x5", 0, -40);
-        } else if (obj.type === "museum_pedestal") {
-            const spotNum = obj.data?.spotNumber || 1;
-            const rawArt = museumState.spots[spotNum] || null;
-            const art = rawArt && isValidArtworkItem(rawArt) ? rawArt : null;
-            const isNear = gridDistance(myX, myY, obj.x, obj.y) <= 2.9;
-
-            // Ground shadow
-            ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
-            ctx.beginPath();
-            ctx.ellipse(0, 5, 28, 14, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Cached Golden Spotlight Cone on Floor
-            drawCachedGlow(
-                ctx,
-                art ? "gold" : isNear ? "cyan" : "violet",
-                0,
-                0,
-                36,
-                18,
-                art ? 0.36 : isNear ? 0.34 : 0.2
-            );
-
-            // 3D Marble Plinth Base + Stepped Column
-            drawIsoPrism(
-                ctx,
-                22,
-                11,
-                8,
-                "#e2dfd7",
-                "#c5c0b4",
-                "#9e988c",
-                art ? "#d4af37" : "rgba(255,255,255,0.45)"
-            );
-            ctx.save();
-            ctx.translate(0, -8);
-            drawIsoPrism(
-                ctx,
-                17,
-                8.5,
-                18,
-                "#f5f2eb",
-                "#d8d3c8",
-                "#b5afa2",
-                art ? "#ffd700" : "rgba(180,220,255,0.5)"
-            );
-            ctx.restore();
-
-            // Velvet Rope Brass Posts on Left & Right
-            [-23, 23].forEach((rx) => {
-                ctx.fillStyle = "#d4af37";
-                ctx.fillRect(rx - 1.5, -14, 3, 15);
-                ctx.beginPath();
-                ctx.arc(rx, -15, 2.5, 0, Math.PI * 2);
-                ctx.fill();
-            });
-            ctx.strokeStyle = "#b71c1c";
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.moveTo(-23, -11);
-            ctx.quadraticCurveTo(0, -3, 23, -11);
-            ctx.stroke();
-
-            // Front Brass Number Plaque on Plinth
-            ctx.fillStyle = "#2b1d03";
-            ctx.fillRect(-13, -19, 26, 10);
-            ctx.strokeStyle = "#ffd700";
-            ctx.lineWidth = 1;
-            ctx.strokeRect(-13, -19, 26, 10);
-            ctx.fillStyle = "#ffd700";
-            ctx.font = 'bold 8px "MS Sans Serif", Tahoma, monospace';
-            ctx.textAlign = "center";
-            ctx.fillText(`#${spotNum}`, 0, -11.5);
-
-            if (art) {
-                const cachedArtCanvas = getCachedPedestalArtworkCanvas(art);
-                const hoverBob = Math.sin(timeMs / 420 + spotNum) * 2;
-                if (cachedArtCanvas) {
-                    ctx.drawImage(cachedArtCanvas, -40, -104 + hoverBob, 80, 80);
-                }
-
-                // Floating Museum Exhibit Title & Artist Pill above Artwork (with Artist Avatar!)
-                const artistAvatarImg = getCachedAvatarImage(art.artistAvatarUrl || "/unicorn.png");
-                const badgeText = `${art.artType === "3d" ? "🧱" : "🎨"} @${art.artistUsername}${art.likes.length > 0 ? ` ❤️${art.likes.length}` : ""}`;
-                ctx.font = 'bold 9px "MS Sans Serif", Tahoma, sans-serif';
-                const textW = ctx.measureText(badgeText).width;
-                const iconPad = artistAvatarImg ? 15 : 0;
-                const bw = Math.max(62, textW + 12 + iconPad);
-                const by = -114 + hoverBob;
-                ctx.fillStyle = isNear ? "rgba(26, 15, 54, 0.95)" : "rgba(12, 10, 24, 0.86)";
-                ctx.fillRect(-bw / 2, by, bw, 16);
-                ctx.strokeStyle = isNear ? "#00e5ff" : "#ffd700";
-                ctx.lineWidth = isNear ? 1.5 : 1;
-                ctx.strokeRect(-bw / 2, by, bw, 16);
-                if (artistAvatarImg) {
-                    ctx.drawImage(artistAvatarImg, -bw / 2 + 3, by + 1, 14, 14);
-                }
-                ctx.fillStyle = "#ffffff";
-                ctx.fillText(badgeText, iconPad / 2, by + 11);
-            } else {
-                // Open Pedestal Holographic Invitation Crystal
-                const bob = Math.sin(timeMs / 280 + spotNum) * 3.5;
-                ctx.save();
-                ctx.translate(0, -44 + bob);
-                ctx.fillStyle = isNear ? "rgba(0, 229, 255, 0.85)" : "rgba(255, 215, 0, 0.65)";
-                ctx.beginPath();
-                ctx.moveTo(0, -11);
-                ctx.lineTo(9, 0);
-                ctx.lineTo(0, 11);
-                ctx.lineTo(-9, 0);
-                ctx.closePath();
-                ctx.fill();
-                ctx.strokeStyle = "#ffffff";
-                ctx.lineWidth = 1;
-                ctx.stroke();
-                ctx.restore();
-
-                ctx.font = "bold 8px monospace";
-                ctx.fillStyle = isNear ? "#00ffff" : "#ffe082";
-                ctx.textAlign = "center";
-                ctx.fillText(
-                    isNear ? `✨ SPOT #${spotNum} [CLICK/E]` : `SPOT #${spotNum} [OPEN]`,
-                    0,
-                    -64 + bob
-                );
-            }
+        if (sim.hoveredTile) {
+            renderHoverTooltip(ctx, sim.hoveredTile.x, sim.hoveredTile.y);
         }
 
         ctx.restore();
-    }
 
-    const nearbyPrompt = $derived.by(() => {
-        if (currentZone === "casino") {
-            if (activeStation === "dice") return "Sit at 🎲 Craps Duel";
-            if (activeStation === "roulette") return "Sit at 🎡 Meme Roulette";
-            if (activeStation === "blackjack") return "Sit at 🃏 Blackjack 21";
-            if (activeStation === "slots") return "Sit at 🎰 Golden Slots";
-            if (activeStation === "crash") return "Sit at 🚀 Rocket Crash";
-            if (activeStation === "mines") return "Sit at 💣 Cyber Mines";
-            if (gridDistance(myX, myY, 27.5, 12.5) <= 3.5) return "🕹️ Open Retro Arcade";
-            if (gridDistance(myX, myY, 16.0, 2.5) <= 3.2) return "🪩 Open DJ Turntable";
-            if (gridDistance(myX, myY, 27.5, 15.5) <= 3.2) return "🎨 Paint Graffiti Wall";
-            return "";
-        }
-        if (currentZone === "museum") {
-            const nearPed = getNearestMuseumPedestal(myX, myY, 3.1);
-            if (nearPed) {
-                const art = museumState.spots[nearPed.spotNumber];
-                return art
-                    ? `🏛️ Inspect "${art.title}" (#${nearPed.spotNumber})`
-                    : `✨ Exhibit on Spot #${nearPed.spotNumber}`;
-            }
-            return "";
-        }
-        if (activeStation === "campfire") return "🔥 Enter Bonfire Hot Takes";
-        if (activeStation === "picnic") return "⚔️ Enter Sakura Duel Dojo";
-        if (activeStation === "fishing") return "🏁 Bet Midnight Koi Derby";
-        if (activeStation === "fireflies") return "🏮 Open Sky Wish Shrine";
-        return "";
-    });
+        // Ambient Zone Lighting Beams & Dust/Petals
+        drawZoneAtmosphere(ctx, zone, canvasWidth, canvasHeight, camX, camY, timeMs);
+
+        ctx.restore();
+    }
 
     function renderHoverTooltip(ctx: CanvasRenderingContext2D, hx: number, hy: number) {
-        let hoverLabel = "";
-        if (currentZone === "casino") {
-            if (hx === 10 && hy === 13) hoverLabel = "🎲 Seat P1";
-            else if (hx === 12 && hy === 13) hoverLabel = "🎲 Seat P2";
-            else if (hx === 11 && hy === 12) hoverLabel = "🎲 Seat P3";
-            else if (hx === 11 && hy === 14) hoverLabel = "🎲 Seat P4";
-            else if (hx === 11 && hy === 13) hoverLabel = "🎲 Craps Table";
-            else if (hx === 19 && hy === 12) hoverLabel = "🎡 Meme Roulette";
-            else if (hx === 11 && hy === 19) hoverLabel = "🃏 Blackjack 21";
-            else if ((hx === 20 || hx === 21) && hy === 19) hoverLabel = "🎰 Golden Slots";
-            else if (hx === 15 && hy === 12) hoverLabel = "🚀 Rocket Crash";
-            else if (hx >= 26 && hx <= 28 && hy === 12) hoverLabel = "🕹️ Retro Arcade";
-            else if ((hx === 27 || hx === 28) && hy === 19) hoverLabel = "💣 Cyber Mines";
-            else if (hx >= 18 && hx <= 20 && (hy === 14 || hy === 15)) {
-                const sec = BETTABLE_ROULETTE_SECTORS.find((s) => s.tile.x === hx && s.tile.y === hy);
-                if (sec) hoverLabel = `${sec.icon} ${sec.name} (${sec.multiplier}x)`;
-            } else if ((hx === 15 || hx === 16) && hy === 2) hoverLabel = "🪩 DJ Booth";
-            else if ((hx === 27 || hx === 28) && hy === 15) hoverLabel = "🎨 Graffiti Wall";
-            else if (hx >= 30 && hy >= 14 && hy <= 17) hoverLabel = "🌸 Sakura Park";
-            else if (hx <= 1 && hy >= 14 && hy <= 17) hoverLabel = "🏛️ Grand Art Museum";
-        } else if (currentZone === "museum") {
-            const ped = getNearestMuseumPedestal(hx + 0.5, hy + 0.5, 1.25);
-            if (ped) {
-                const art = museumState.spots[ped.spotNumber];
-                hoverLabel = art
-                    ? `🏛️ Spot #${ped.spotNumber}: "${art.title}" (@${art.artistUsername})`
-                    : `✨ Spot #${ped.spotNumber} — Open Pedestal (Click to Exhibit)`;
-            } else if (hx >= 30 && hy >= 14 && hy <= 17) {
-                hoverLabel = "🎲 Casino Lounge";
-            }
-        } else {
-            if (hx >= 14 && hx <= 17 && hy >= 14 && hy <= 17) hoverLabel = "🔥 Bonfire Hot-Take Arena";
-            else if (
-                (hx >= 9 && hx <= 11 && hy >= 8 && hy <= 10) ||
-                (hx >= 22 && hx <= 24 && hy >= 9 && hy <= 11)
-            )
-                hoverLabel = "⚔️ Sakura Duel Dojo";
-            else if (hx >= 9 && hx <= 13 && hy >= 20 && hy <= 25) hoverLabel = "🏁 Midnight Koi Derby";
-            else if (hx >= 21 && hx <= 23 && hy >= 21 && hy <= 24) hoverLabel = "🏮 Sky Wish Shrine";
-            else if (hx <= 1 && hy >= 14 && hy <= 17) hoverLabel = "🎲 Casino Lounge";
-        }
+        const hoverLabel = getHoverLabelForTile(sim.zone, hx, hy, {
+            museumSpots: museumState.spots,
+            rouletteSectors: BETTABLE_ROULETTE_SECTORS
+        });
 
         if (hoverLabel) {
-            const sc = gridToScreen(hx + 0.5, hy + 0.5, 0, cameraX, cameraY, canvasWidth, canvasHeight);
+            const sc = gridToScreen(hx + 0.5, hy + 0.5, 0, sim.cameraX, sim.cameraY, canvasWidth, canvasHeight);
             ctx.save();
             ctx.font = 'bold 11px "MS Sans Serif", Tahoma, sans-serif';
             const tw = ctx.measureText(hoverLabel).width + 16;
@@ -5716,11 +4518,13 @@
             ctx.restore();
         }
     }
+
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="mmo-container" bind:this={containerElement}>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="mmo-container" bind:this={containerElement} onpointerdown={ensureWorldMusicStarted}>
     <!-- Central Game Canvas + Streamlined Game-First Floating HUD -->
     <div class="canvas-wrapper" role="application" aria-label="Isometric World View">
         <canvas
@@ -5732,25 +4536,23 @@
             onwheel={handleCanvasWheel}
         ></canvas>
 
-        <!-- FLOATING TOP HUD (Clean Game-First Layout) -->
+        <!-- FLOATING TOP HUD (Clean Game-First Triad Layout) -->
         <div class="mmo-floating-hud">
-            <!-- Top-Left: Clickable Zone Pill + $UWU Economy & Inline Daily Claim -->
+            <!-- Top-Left: Location Pill + $UWU Economy & Inline Daily Claim -->
             <div class="hud-cluster-left">
                 <button
                     type="button"
                     class="win98-btn hud-zone-pill"
                     onclick={(e) => {
                         e.stopPropagation();
-                        const next = !showTravelMenu;
                         closeAllHudPopovers();
-                        showTravelMenu = next;
+                        showAtlasModal = true;
                         playPaperFlick();
                     }}
-                    title="Current Location & Online Players — Click to Fast Travel"
+                    title="Current Location & Online Players — Click to open 3-Zone Atlas (M)"
                 >
                     <span class="room-name-text">{currentZoneName}</span>
                     <span class="online-inline">🟢 {onlineCount}</span>
-                    <span class="hud-caret">▾</span>
                 </button>
 
                 <div class="hud-chips-pill" title="Record: {myWins}W - {myLosses}L">
@@ -5770,50 +4572,21 @@
                 </div>
             </div>
 
-            <!-- Top-Right: Compact 3-Control Cluster (Map / Hub / Audio & Zoom) -->
+            <!-- Top-Right: Compact 3-Control Cluster (Atlas / Hub / Audio) -->
             <div class="hud-cluster-right">
-                <!-- 1. Map Fast Travel -->
-                <div class="hud-popover-anchor">
-                    <button
-                        type="button"
-                        class="win98-btn hud-action-pill {showTravelMenu ? 'active-wager' : ''}"
-                        onclick={(e) => {
-                            e.stopPropagation();
-                            const next = !showTravelMenu;
-                            closeAllHudPopovers();
-                            showTravelMenu = next;
-                            playPaperFlick();
-                        }}
-                    >
-                        🗺️ Map
-                    </button>
-
-                    {#if showTravelMenu}
-                        <div class="travel-popover grouped-map win98-window" onclick={(e) => e.stopPropagation()}>
-                            <div class="win98-title-bar">
-                                <span class="win98-title">🗺️ World Fast Travel</span>
-                                <button type="button" class="win98-close" onclick={() => (showTravelMenu = false)}>X</button>
-                            </div>
-                            <div class="map-groups-body">
-                                <div class="map-group-title">🎲 Casino District</div>
-                                <div class="map-group-grid">
-                                    <button type="button" class="travel-item" onclick={() => { closeAllHudPopovers(); teleportTo(15.5, 16.5, "Casino Floor", "casino"); }}>🎲 Casino Floor</button>
-                                    <button type="button" class="travel-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 6.5, "Club DJ Stage", "casino"); }}>🪩 Club DJ Stage</button>
-                                    <button type="button" class="travel-item" onclick={() => { closeAllHudPopovers(); teleportTo(27.5, 13.8, "Retro Arcade", "casino"); }}>🕹️ Retro Arcade</button>
-                                    <button type="button" class="travel-item" onclick={() => { closeAllHudPopovers(); teleportTo(27.5, 18.2, "Cyber Mines", "casino"); }}>💣 Cyber Mines</button>
-                                    <button type="button" class="travel-item" onclick={() => { closeAllHudPopovers(); teleportTo(25.5, 15.5, "Graffiti Wall", "casino"); }}>🎨 Graffiti Wall</button>
-                                    <button type="button" class="travel-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 23.5, "Grand Plaza", "casino"); }}>⛲ Grand Plaza</button>
-                                </div>
-
-                                <div class="map-group-title">🏛️ Exhibitions & Sanctuary</div>
-                                <div class="map-group-grid">
-                                    <button type="button" class="travel-item museum-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 15.5, "Grand Art Museum", "museum"); }}>🏛️ Grand Art Museum</button>
-                                    <button type="button" class="travel-item woods-item" onclick={() => { closeAllHudPopovers(); teleportTo(16.0, 16.0, "Sakura Park", "forest"); }}>🌸 Sakura Park</button>
-                                </div>
-                            </div>
-                        </div>
-                    {/if}
-                </div>
+                <button
+                    type="button"
+                    class="win98-btn hud-action-pill {showAtlasModal ? 'active-wager' : ''}"
+                    onclick={(e) => {
+                        e.stopPropagation();
+                        closeAllHudPopovers();
+                        showAtlasModal = !showAtlasModal;
+                        playPaperFlick();
+                    }}
+                    title="Open 3-Zone Visual Atlas (M)"
+                >
+                    🗺️ Map
+                </button>
 
                 <!-- 2. World Hub Menu -->
                 <div class="hud-popover-anchor">
@@ -5854,7 +4627,7 @@
                                     class="win98-btn hub-tile-btn"
                                     onclick={() => {
                                         closeAllHudPopovers();
-                                        openArcadeModal("brick");
+                                        openArcadeModal("snake");
                                     }}
                                 >
                                     <span>🕹️</span>
@@ -5865,7 +4638,9 @@
                                     class="win98-btn hub-tile-btn"
                                     onclick={() => {
                                         closeAllHudPopovers();
-                                        showDJModal = true;
+                                        if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) {
+                                            showDJModal = true;
+                                        }
                                     }}
                                 >
                                     <span>🪩</span>
@@ -5937,11 +4712,7 @@
                                     type="button"
                                     class="win98-btn audio-pop-row"
                                     data-sfx={isMusicPlaying ? "pop-down" : "pop-up"}
-                                    onclick={() => {
-                                        isMusicPlaying = !isMusicPlaying;
-                                        synth.setMute(!isMusicPlaying);
-                                        if (isMusicPlaying) synth.playTrack(currentTrackId);
-                                    }}
+                                    onclick={() => handleClubTogglePlay()}
                                 >
                                     <span>{isMusicPlaying ? "🔊" : "🔇"} World Music</span>
                                     <strong>{isMusicPlaying ? "ON" : "OFF"}</strong>
@@ -5975,6 +4746,48 @@
                 </div>
             </div>
         </div>
+
+        <!-- HUD-3 Zone Strip + Collapsible Top-Right Diamond Radar + HUD-2 Visual 3-Zone Atlas -->
+        <WorldMinimap
+            {sim}
+            {currentZone}
+            {cameraZoom}
+            containerWidth={canvasWidth}
+            containerHeight={canvasHeight}
+            {zoneCounts}
+            remotePlayers={(networkManager?.getRemotePlayers() || []).map((p) => ({
+                id: p.id,
+                username: p.username,
+                avatarUrl: p.avatarUrl,
+                x: p.x,
+                y: p.y,
+                zone: p.zone
+            }))}
+            isDjLive={isMusicPlaying}
+            openDojoPvpCount={openDojoPvpTables.length}
+            museumExhibitCount={Object.keys(museumState.spots).length}
+            isAtlasOpen={showAtlasModal}
+            isSuspended={isMinimized || openCasinoTable !== null || openParkStation !== null || showMuseumModal || showArcadeModal || showDJModal || showGraffitiModal}
+            onToggleAtlas={(open) => (showAtlasModal = open)}
+            onSetZoom={setCameraZoom}
+            onTeleport={teleportTo}
+            onWalkTo={(gx, gy) => {
+                const col =
+                    sim.zone === "forest"
+                        ? FOREST_COLLISION_MAP
+                        : sim.zone === "museum"
+                          ? MUSEUM_COLLISION_MAP
+                          : COLLISION_MAP;
+                sim.setWaypoints(findPath(sim.x, sim.y, gx, gy, col, getZoneMapSize(sim.zone)), null);
+            }}
+            onJoinPlayer={(peer) => teleportTo(peer.x, peer.y, `@${peer.username}`, peer.zone)}
+        />
+
+        {#if districtRibbonText}
+            <div class="district-ribbon" role="status" aria-live="polite">
+                {districtRibbonText}
+            </div>
+        {/if}
 
         {#if statusNotice}
             <div class="status-notice">
@@ -6121,8 +4934,13 @@
                 activeStation={openParkStation}
                 {chips}
                 roundLocked={parkRoundLocked}
+                escTrigger={parkEscTrigger}
                 onSwitchStation={(nextStation: ParkStationId) => openParkSeat(nextStation)}
-                onClose={closeParkSeat}
+                onClose={() => closeParkSeat(false)}
+                onForceLeave={() => {
+                    parkForceForfeitTrigger++;
+                    closeParkSeat(true);
+                }}
             >
                 {#if openParkStation === "wishes" && WishShrineStageComp}
                     <WishShrineStageComp
@@ -6161,9 +4979,11 @@
                         incomingPvpEvent={incomingDojoPvpEvent}
                         {dojoLeaderboard}
                         spaceTrigger={parkSpaceTrigger}
+                        forceForfeitTrigger={parkForceForfeitTrigger}
                         onDeductWager={handleParkDeductWager}
                         onSettleDojoWin={handleSettleDojoWin}
                         onSettlePvPWin={handleSettlePvPWin}
+                        onSyncChipsFromServer={handleSyncChipsFromServer}
                         onSettleDojoLoss={handleSettleDojoLoss}
                         onBroadcastPvP={(ev: DojoPvPEvent) => networkManager?.broadcastDojoPvP(ev)}
                         onRoundLockChange={(locked: boolean) => (parkRoundLocked = locked)}
@@ -6204,6 +5024,7 @@
             class:active={isSpeaking}
             onmousedown={(e) => {
                 e.stopPropagation();
+                if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
                 ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
             }}
             onmouseup={(e) => {
@@ -6213,6 +5034,7 @@
             ontouchstart={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
+                if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
                 ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
             }}
             ontouchend={(e) => {
@@ -6572,7 +5394,7 @@
                         <div class="guide-card">
                             <div class="guide-card-title">🕹️ Retro Arcade</div>
                             <p>Brick Breaker, Cyber Snake, Coin Rush, Whack-A-Glitch & Mines.</p>
-                            <button class="win98-btn" onclick={() => { showGuideModal = false; openArcadeModal("brick"); }}>Open Arcade</button>
+                            <button class="win98-btn" onclick={() => { showGuideModal = false; openArcadeModal("snake"); }}>Open Arcade</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🌸 Sakura Park</div>
@@ -6590,411 +5412,19 @@
         </div>
     {/if}
 
-    <!-- Modal 2: 🕹️ RETRO ARCADE CENTER -->
+    <!-- Modal 2: 🕹️ 2-CABINET ANTI-SATURATION CRT ARCADE -->
     {#if showArcadeModal}
-        <div class="modal-overlay" onclick={closeArcadeModal}>
-            <div class="win98-window arcade-window" onclick={(e) => e.stopPropagation()}>
-                <div class="win98-title-bar">
-                    <span class="win98-title">🕹️ Retro Arcade</span>
-                    <button class="win98-close" onclick={closeArcadeModal}>X</button>
-                </div>
-                <div class="win98-body arcade-body">
-                    <!-- Top Arcade Game Selector Tabs -->
-                    <div class="arcade-tabs-bar">
-                        <button
-                            class="win98-btn arcade-tab-btn"
-                            class:active-wager={activeArcadeTab === "brick"}
-                            onclick={() => selectArcadeTab("brick")}
-                        >
-                            🧱 Brick Breaker
-                        </button>
-                        <button
-                            class="win98-btn arcade-tab-btn"
-                            class:active-wager={activeArcadeTab === "snake"}
-                            onclick={() => selectArcadeTab("snake")}
-                        >
-                            🐍 Snake 98
-                        </button>
-                        <button
-                            class="win98-btn arcade-tab-btn"
-                            class:active-wager={activeArcadeTab === "coin"}
-                            onclick={() => selectArcadeTab("coin")}
-                        >
-                            🪙 Coin Rush
-                        </button>
-                        <button
-                            class="win98-btn arcade-tab-btn"
-                            class:active-wager={activeArcadeTab === "whack"}
-                            onclick={() => selectArcadeTab("whack")}
-                        >
-                            🔨 Whack-A-Glitch
-                        </button>
-                        <button
-                            class="win98-btn arcade-tab-btn"
-                            class:active-wager={activeArcadeTab === "mines"}
-                            onclick={() => selectArcadeTab("mines")}
-                        >
-                            💣 Cyber Mines
-                        </button>
-                    </div>
-
-                    {#if activeArcadeTab !== "mines"}
-                        <div class="arcade-mode-banner">
-                            <div class="arcade-mode-left">
-                                <button
-                                    class="win98-btn wager-btn"
-                                    class:active-wager={arcadePlayMode === "free"}
-                                    onclick={() => (arcadePlayMode = "free")}
-                                >
-                                    🕹️ Free Play
-                                </button>
-                                <button
-                                    class="win98-btn wager-btn"
-                                    class:active-wager={arcadePlayMode === "token"}
-                                    onclick={() => (arcadePlayMode = "token")}
-                                >
-                                    🪙 100 $UWU Token (Win 200 $UWU)
-                                </button>
-                            </div>
-                            <span class="arcade-balance-pill">🪙 {chips.toLocaleString()} $UWU</span>
-                        </div>
-                    {/if}
-
-                    <!-- TAB 1: NEON BRICK BREAKER -->
-                    {#if activeArcadeTab === "brick"}
-                        <div class="arcade-cabinet-panel">
-                            <div class="roulette-status-bar">
-                                <span>🧱 Score: <strong>{brickScore}</strong> / {BRICK_TARGET_SCORE}</span>
-                                <span>{"❤️".repeat(brickLives)}</span>
-                                <span>🏆 Best: <strong>{arcadeBestScores.brick}</strong></span>
-                            </div>
-
-                            <div
-                                class="arcade-crt-stage"
-                                onmousemove={handleBrickPointerMove}
-                                ontouchmove={handleBrickPointerMove}
-                            >
-                                {#each brickList as b}
-                                    {#if b.alive}
-                                        <div
-                                            class="arcade-brick"
-                                            class:armored-brick={b.hp > 1}
-                                            style="left:{b.x}px; top:{b.y}px; width:{b.w}px; height:{b.h}px; background:{b.color};"
-                                        ></div>
-                                    {/if}
-                                {/each}
-
-                                <div
-                                    class="arcade-ball"
-                                    style="left:{brickBall.x - 5}px; top:{brickBall.y - 5}px;"
-                                ></div>
-
-                                <div
-                                    class="arcade-paddle"
-                                    style="left:{brickPaddleX}px; top:204px; width:{BRICK_PADDLE_WIDTH}px;"
-                                ></div>
-
-                                {#if brickPhase !== "playing"}
-                                    <div class="arcade-crt-overlay">
-                                        <div class="crt-title">
-                                            {brickPhase === "won"
-                                                ? `🏆 CLEARED! (${brickScore} PTS)`
-                                                : brickPhase === "lost"
-                                                  ? `💥 GAME OVER (${brickScore} PTS)`
-                                                  : "🧱 NEON BRICK BREAKER"}
-                                        </div>
-                                        <p class="crt-sub">
-                                            Move mouse or press <strong>[A / D / ◀ / ▶]</strong>
-                                        </p>
-                                    </div>
-                                {/if}
-                            </div>
-
-                            <div class="arcade-controls-row">
-                                <button class="win98-btn" onclick={() => (brickPaddleX = Math.max(8, brickPaddleX - 28))}>◀</button>
-                                <button class="win98-btn primary-start-btn" style="flex:1;" onclick={startBrickBreaker}>
-                                    {brickPhase === "playing"
-                                        ? "🔄 Restart"
-                                        : arcadePlayMode === "token"
-                                          ? "🪙 Launch (100 $UWU)"
-                                          : "🕹️ Start Game"}
-                                </button>
-                                <button class="win98-btn" onclick={() => (brickPaddleX = Math.min(312 - BRICK_PADDLE_WIDTH, brickPaddleX + 28))}>▶</button>
-                            </div>
-                        </div>
-
-                    <!-- TAB 2: CYBER SNAKE 1998 -->
-                    {:else if activeArcadeTab === "snake"}
-                        <div class="arcade-cabinet-panel">
-                            <div class="roulette-status-bar">
-                                <span>🐍 Score: <strong>{snakeScore}</strong> / {SNAKE_TARGET_SCORE}</span>
-                                <span>Length: <strong>{snakeBody.length}</strong></span>
-                                <span>🏆 Best: <strong>{arcadeBestScores.snake}</strong></span>
-                            </div>
-
-                            <div class="arcade-crt-stage snake-stage">
-                                {#each snakeHazards as hz}
-                                    <div
-                                        class="snake-hazard-cell"
-                                        style="left:{hz.x * 20}px; top:{hz.y * 18.5}px;"
-                                    >
-                                        ⚡
-                                    </div>
-                                {/each}
-
-                                <div
-                                    class="snake-food-cell"
-                                    style="left:{snakeFood.x * 20}px; top:{snakeFood.y * 18.5}px;"
-                                >
-                                    {snakeFood.kind === "unicorn" ? "🦄" : "💎"}
-                                </div>
-
-                                {#each snakeBody as seg, idx}
-                                    <div
-                                        class="snake-segment"
-                                        class:snake-head={idx === 0}
-                                        style="left:{seg.x * 20}px; top:{seg.y * 18.5}px;"
-                                    ></div>
-                                {/each}
-
-                                {#if snakePhase !== "playing"}
-                                    <div class="arcade-crt-overlay">
-                                        <div class="crt-title">
-                                            {snakePhase === "won"
-                                                ? `🏆 YOU WIN! (${snakeScore} PTS)`
-                                                : snakePhase === "lost"
-                                                  ? `💥 CRASHED! (${snakeScore} PTS)`
-                                                  : "🐍 CYBER SNAKE 98"}
-                                        </div>
-                                        <p class="crt-sub">
-                                            Use <strong>[WASD / Arrows]</strong> to collect 💎 & 🦄 — Dodge ⚡!
-                                        </p>
-                                    </div>
-                                {/if}
-                            </div>
-
-                            <div class="arcade-controls-row">
-                                <div class="snake-dpad">
-                                    <button class="win98-btn" onclick={() => setSnakeDirection(-1, 0)}>◀</button>
-                                    <button class="win98-btn" onclick={() => setSnakeDirection(0, -1)}>▲</button>
-                                    <button class="win98-btn" onclick={() => setSnakeDirection(0, 1)}>▼</button>
-                                    <button class="win98-btn" onclick={() => setSnakeDirection(1, 0)}>▶</button>
-                                </div>
-                                <button class="win98-btn primary-start-btn" style="flex:1;" onclick={startCyberSnake}>
-                                    {snakePhase === "playing"
-                                        ? "🔄 Restart"
-                                        : arcadePlayMode === "token"
-                                          ? "🪙 Start (100 $UWU)"
-                                          : "🕹️ Start Game"}
-                                </button>
-                            </div>
-                        </div>
-
-                    <!-- TAB 3: CYBER COIN RUSH -->
-                    {:else if activeArcadeTab === "coin"}
-                        <div class="arcade-cabinet-panel">
-                            <div class="roulette-status-bar">
-                                <span>🪙 Score: <strong>{coinScore}</strong> / {COIN_TARGET_SCORE}</span>
-                                <span>⏱️ <strong>{coinTimeLeft}s</strong></span>
-                                <span>🏆 Best: <strong>{arcadeBestScores.coin}</strong></span>
-                            </div>
-
-                            <div
-                                class="arcade-crt-stage"
-                                onmousemove={handleCoinPointerMove}
-                                ontouchmove={handleCoinPointerMove}
-                            >
-                                {#each coinItems as item (item.id)}
-                                    <div
-                                        class="falling-coin-item"
-                                        style="left:{item.x - 10}px; top:{item.y}px;"
-                                    >
-                                        {item.icon}
-                                    </div>
-                                {/each}
-
-                                <div
-                                    class="arcade-paddle coin-basket"
-                                    style="left:{coinBasketX}px; top:196px; width:{COIN_BASKET_WIDTH}px;"
-                                >
-                                    🧺 CATCH
-                                </div>
-
-                                {#if coinPhase !== "playing"}
-                                    <div class="arcade-crt-overlay">
-                                        <div class="crt-title">
-                                            {coinPhase === "done"
-                                                ? `⏱️ SCORE: ${coinScore} PTS`
-                                                : "🪙 CYBER COIN RUSH"}
-                                        </div>
-                                        <p class="crt-sub">
-                                            Catch 🪙 💎 🦄 — Dodge 💣 & 💀!
-                                        </p>
-                                    </div>
-                                {/if}
-                            </div>
-
-                            <div class="arcade-controls-row">
-                                <button class="win98-btn" onclick={() => (coinBasketX = Math.max(8, coinBasketX - 28))}>◀</button>
-                                <button class="win98-btn primary-start-btn" style="flex:1;" onclick={startCoinRush}>
-                                    {coinPhase === "playing"
-                                        ? "🔄 Restart"
-                                        : arcadePlayMode === "token"
-                                          ? "🪙 Start (100 $UWU)"
-                                          : "🕹️ Start Game"}
-                                </button>
-                                <button class="win98-btn" onclick={() => (coinBasketX = Math.min(312 - COIN_BASKET_WIDTH, coinBasketX + 28))}>▶</button>
-                            </div>
-                        </div>
-
-                    <!-- TAB 4: WHACK-A-GLITCH -->
-                    {:else if activeArcadeTab === "whack"}
-                        <div class="arcade-cabinet-panel">
-                            <div class="roulette-status-bar">
-                                <span>🔨 Score: <strong>{whackScore}</strong> / {WHACK_TARGET_SCORE}</span>
-                                <span>⏱️ <strong>{whackTimeLeft}s</strong></span>
-                                <span>🏆 Best: <strong>{arcadeBestScores.whack}</strong></span>
-                            </div>
-
-                            <div class="whack-grid-3x3">
-                                {#each whackGrid as cell, idx}
-                                    <button
-                                        class="win98-btn whack-hole-btn"
-                                        class:active-bug={cell.kind === "bug"}
-                                        class:active-golden={cell.kind === "golden"}
-                                        class:active-bomb={cell.kind === "bomb"}
-                                        disabled={whackPhase !== "playing"}
-                                        onclick={() => whackCell(idx)}
-                                    >
-                                        {#if cell.kind === "bug"}
-                                            <span class="whack-sprite">👾</span>
-                                            <small>+30</small>
-                                        {:else if cell.kind === "golden"}
-                                            <span class="whack-sprite">🦄</span>
-                                            <small>+65</small>
-                                        {:else if cell.kind === "bomb"}
-                                            <span class="whack-sprite">💣</span>
-                                            <small>-60</small>
-                                        {:else}
-                                            <span class="whack-empty">🕳️</span>
-                                        {/if}
-                                    </button>
-                                {/each}
-                            </div>
-
-                            <button class="win98-btn primary-start-btn" onclick={startWhackAGlitch}>
-                                {whackPhase === "playing"
-                                    ? "🔄 Restart"
-                                    : arcadePlayMode === "token"
-                                      ? "🪙 Start (100 $UWU)"
-                                      : "🕹️ Start Game"}
-                            </button>
-                        </div>
-
-                    <!-- TAB 5: CYBER MINES -->
-                    {:else if activeArcadeTab === "mines"}
-                        <div class="arcade-cabinet-panel">
-                            <div class="wager-selector">
-                                <span>Wager:</span>
-                                {#each WAGER_OPTIONS as w}
-                                    <button
-                                        class="win98-btn wager-btn"
-                                        class:active-wager={selectedWager === w}
-                                        disabled={minesPhase === "playing"}
-                                        onclick={() => (selectedWager = w)}
-                                    >
-                                        {w}
-                                    </button>
-                                {/each}
-                                <span style="margin-left:auto;">💣</span>
-                                {#each [5, 8, 12] as bCount}
-                                    <button
-                                        class="win98-btn wager-btn"
-                                        class:active-wager={minesBombCount === bCount}
-                                        disabled={minesPhase === "playing"}
-                                        onclick={() => (minesBombCount = bCount as 5 | 8 | 12)}
-                                    >
-                                        {bCount}
-                                    </button>
-                                {/each}
-                            </div>
-
-                            <div class="roulette-status-bar">
-                                <span>Multiplier: <strong>{minesCurrentMultiplier.toFixed(2)}x</strong></span>
-                                <span>Next: <strong style="color:#007a3d;">{minesNextMultiplier.toFixed(2)}x</strong></span>
-                                <span>🪙 <strong>{chips.toLocaleString()}</strong></span>
-                            </div>
-
-                            <div class="mines-grid-5x5 arcade-mines-grid">
-                                {#each minesRevealed as tileState, idx}
-                                    <button
-                                        class="win98-btn mines-cell-btn"
-                                        class:revealed-gem={tileState === "gem"}
-                                        class:revealed-bomb={tileState === "bomb"}
-                                        disabled={minesPhase !== "playing" || tileState !== "hidden"}
-                                        onclick={() => clickMinesTile(idx)}
-                                    >
-                                        {#if tileState === "gem"}
-                                            💎
-                                        {:else if tileState === "bomb"}
-                                            💣
-                                        {:else}
-                                            ·
-                                        {/if}
-                                    </button>
-                                {/each}
-                            </div>
-
-                            {#if minesPhase === "playing"}
-                                <button
-                                    class="win98-btn cashout-btn"
-                                    disabled={minesSafeClicks === 0}
-                                    onclick={cashOutCyberMines}
-                                >
-                                    {minesSafeClicks > 0
-                                        ? `💰 CASH OUT +${Math.round(minesBetAmount * minesCurrentMultiplier)} $UWU (${minesCurrentMultiplier.toFixed(2)}x)`
-                                        : "💎 Pick a tile to Cash Out"}
-                                </button>
-                            {:else}
-                                <button class="win98-btn primary-start-btn" onclick={startCyberMines}>
-                                    💣 START MINES ({selectedWager} $UWU)
-                                </button>
-                            {/if}
-                        </div>
-                    {/if}
-
-                    <!-- Persistent Global Top 10 High Score Board (Skill Arcade Cabinets) -->
-                    {#if activeArcadeTab !== "mines"}
-                        {@const activeBoard = arcadeLeaderboards[activeArcadeTab] || []}
-                        <div class="arcade-leaderboard-panel">
-                            <div class="arcade-lb-header">
-                                <span>🏆 GLOBAL TOP 10 HIGH SCORES — {activeArcadeTab === "brick" ? "BRICK BREAKER" : activeArcadeTab === "snake" ? "SNAKE 98" : activeArcadeTab === "coin" ? "COIN RUSH" : "WHACK-A-GLITCH"}</span>
-                                <span class="arcade-lb-sub">Your Best: {arcadeBestScores[activeArcadeTab]} PTS</span>
-                            </div>
-                            <div class="arcade-lb-list">
-                                {#if activeBoard.length === 0}
-                                    <div class="arcade-lb-empty">No scores recorded yet — set the #1 world record!</div>
-                                {:else}
-                                    {#each activeBoard as row, rIdx}
-                                        {@const isMyRow = row.username.toLowerCase() === myUsername.replace(/^@/, "").toLowerCase()}
-                                        <div class="arcade-lb-row" class:is-me={isMyRow}>
-                                            <span class="arcade-lb-rank">
-                                                {rIdx === 0 ? "🥇" : rIdx === 1 ? "🥈" : rIdx === 2 ? "🥉" : `#${rIdx + 1}`}
-                                            </span>
-                                            <span class="arcade-lb-user">
-                                                @{row.username}
-                                                {#if isMyRow}<small class="you-pill">YOU</small>{/if}
-                                            </span>
-                                            <span class="arcade-lb-score">{row.score.toLocaleString()} PTS</span>
-                                        </div>
-                                    {/each}
-                                {/if}
-                            </div>
-                        </div>
-                    {/if}
-                </div>
-            </div>
-        </div>
+        <ArcadeCabinetsModal
+            {chips}
+            {myId}
+            {myUsername}
+            myAvatarUrl={toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits)}
+            initialCabinet={activeArcadeCabinet}
+            boards={arcadeBoards}
+            onClose={closeArcadeModal}
+            onPayTokenEntry={payArcadeEntryIfTokenMode}
+            onRunCompleted={handleArcadeRunCompleted}
+        />
     {/if}
 
     <!-- Modal 3: Live Pixel Graffiti Billboard -->
@@ -7053,111 +5483,41 @@
         </div>
     {/if}
 
-    <!-- Modal 4: 🪩 CYBERPUNK DUAL-TURNTABLE & SPECTRUM EQ DJ BOOTH -->
+    <!-- Modal 4: 🪩 CLUB NEON LIVE DJ DECK -->
     {#if showDJModal}
-        {@const activeDJTrack = DJ_TRACKS.find((t) => t.id === currentTrackId) || DJ_TRACKS[0]}
-        <div class="modal-overlay" onclick={() => (showDJModal = false)}>
-            <div class="win98-window dj-window" onclick={(e) => e.stopPropagation()}>
-                <div class="win98-title-bar">
-                    <span class="win98-title">🪩 Club Neon DJ Deck</span>
-                    <button class="win98-close" onclick={() => (showDJModal = false)}>X</button>
-                </div>
-                <div class="win98-body dj-body">
-                    <!-- Top Dual-Turntable & Live EQ Visualizer Deck -->
-                    <div class="dj-turntable-deck">
-                        <div class="vinyl-platter" class:spinning={isMusicPlaying}>
-                            <div class="vinyl-grooves">
-                                <span class="vinyl-center">💿</span>
-                            </div>
-                        </div>
-
-                        <div class="dj-center-mixer">
-                            <div class="dj-now-playing-tag">
-                                {isMusicPlaying ? "🟢 ON AIR — NOW SPINNING" : "⏸️ DECK PAUSED"}
-                            </div>
-                            <div class="dj-active-title">{activeDJTrack.title}</div>
-                            <div class="dj-active-meta">
-                                <span class="dj-artist-name">{activeDJTrack.artist}</span>
-                                <span>•</span>
-                                <span class="dj-vibe-tag">{activeDJTrack.vibe}</span>
-                                <span>•</span>
-                                <span class="dj-bpm-badge">{activeDJTrack.bpm} BPM</span>
-                            </div>
-
-                            <!-- Animated 12-Bar Spectrum Visualizer -->
-                            <div class="dj-eq-bars" class:paused={!isMusicPlaying}>
-                                {#each Array(12) as _, bIdx}
-                                    <span class="eq-bar" style="animation-delay: {(bIdx * 0.08).toFixed(2)}s"></span>
-                                {/each}
-                            </div>
-
-                            <div class="dj-transport-row">
-                                <button
-                                    class="win98-btn dj-play-toggle"
-                                    onclick={() => {
-                                        isMusicPlaying = !isMusicPlaying;
-                                        synth.setMute(!isMusicPlaying);
-                                        if (isMusicPlaying) synth.playTrack(currentTrackId);
-                                    }}
-                                >
-                                    {isMusicPlaying ? "⏸️ Pause Deck" : "▶️ Play Deck"}
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="vinyl-platter" class:spinning={isMusicPlaying}>
-                            <div class="vinyl-grooves">
-                                <span class="vinyl-center">🎛️</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Genre Filter Pills -->
-                    <div class="genre-tabs">
-                        {#each DJ_GENRE_FILTERS as g}
-                            <button
-                                class="win98-btn wager-btn"
-                                class:active-wager={selectedGenreFilter === g}
-                                onclick={() => (selectedGenreFilter = g)}
-                            >
-                                {g}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <!-- Crate Tracklist -->
-                    <div class="dj-track-list">
-                        {#each filteredDJTracks as track}
-                            <button
-                                class="win98-btn track-select-btn"
-                                class:active-track={currentTrackId === track.id}
-                                onclick={() => {
-                                    currentTrackId = track.id;
-                                    isMusicPlaying = true;
-                                    synth.setMute(false);
-                                    synth.playTrack(track.id);
-                                    networkManager?.broadcastDJTrack(track.id, myUsername);
-                                }}
-                            >
-                                <div class="track-left">
-                                    <span class="genre-pill genre-{track.genre.toLowerCase().replace(/[^a-z]/g, '')}">
-                                        {track.genre}
-                                    </span>
-                                    <div class="track-text-col">
-                                        <span class="track-title-str">{track.title}</span>
-                                        <span class="track-sub-str">{track.artist} — {track.vibe}</span>
-                                    </div>
-                                </div>
-                                <div class="track-right">
-                                    <span class="track-bpm">{track.bpm} BPM</span>
-                                    <span class="track-play-ico">{currentTrackId === track.id && isMusicPlaying ? "🔊" : "▶️"}</span>
-                                </div>
-                            </button>
-                        {/each}
-                    </div>
-                </div>
-            </div>
-        </div>
+        <ClubDeckModal
+            {currentTrackId}
+            {isMusicPlaying}
+            {activeDjUser}
+            {myUsername}
+            {chips}
+            {clubHype}
+            trackQueue={clubTrackQueue}
+            {neonDropEndsAt}
+            filterNorm={djFilterNorm}
+            tempoRatio={djTempoRatio}
+            isDancing={sim.isDancing}
+            onClose={() => (showDJModal = false)}
+            onTogglePlay={handleClubTogglePlay}
+            onDropTrack={handleClubDropTrack}
+            onEnqueueTrack={handleClubEnqueueTrack}
+            onRemoveQueuedTrack={handleClubRemoveQueuedTrack}
+            onPlayNextQueued={handleClubPlayNextQueued}
+            onTriggerPad={handleClubTriggerPad}
+            onVinylScratch={handleClubVinylScratch}
+            onFilterChange={handleClubFilterChange}
+            onTempoChange={handleClubTempoChange}
+            onTriggerNeonDrop={handleTriggerNeonDrop}
+            onSendHype={handleClubSendHype}
+            onTipDj={handleClubTipDj}
+            onToggleDance={() => {
+                if (sim.isDancing) {
+                    sim.isDancing = false;
+                } else {
+                    setDanceByIndex(currentDanceIndex);
+                }
+            }}
+        />
     {/if}
 
     <!-- Modal 5: 🦋 WILD FIREFLY NET CATCHER CHALLENGE -->
@@ -7293,63 +5653,19 @@
         {/if}
     {/if}
 
-    <!-- Full-Game 𝕏 Authentication Gate Overlay (Prevents anon joins, DB spam & graffiti resets) -->
-    {#if !$userProfile}
-        <div class="world-auth-gate-overlay" onclick={(e) => e.stopPropagation()}>
-            <div class="world-auth-gate-card win98-window">
-                <div class="win98-title-bar">
-                    <span class="win98-title">🔐 UwU World MMO — 𝕏 Login Required</span>
-                </div>
-                <div class="world-auth-gate-body">
-                    <div class="gate-badge">✨ VERIFIED PLAYERS ONLY</div>
-                    <div class="gate-hero-icon">🦄</div>
-                    <h2 class="gate-title">Enter UwU World</h2>
-
-                    {#if $authLoading}
-                        <p class="gate-desc">⏳ Restoring your 𝕏 session...</p>
-                    {:else}
-                        <p class="gate-desc">
-                            Connect your 𝕏 account to join the live isometric Casino Lounge & Sakura Park, track your <strong>$UWU</strong> chips on the Leaderboard, and paint on the persistent Graffiti Wall.
-                        </p>
-
-                        <div class="gate-feature-pills">
-                            <span class="gate-pill">🪙 2,500 Starting $UWU</span>
-                            <span class="gate-pill">🎨 Global Graffiti</span>
-                            <span class="gate-pill">🏆 Leaderboard</span>
-                            <span class="gate-pill">🌸 Sakura Park</span>
-                        </div>
-
-                        <div class="gate-actions">
-                            <button
-                                type="button"
-                                class="win98-btn gate-x-login-btn"
-                                onclick={() => handleWorldXLogin("oauth1")}
-                                disabled={isLoggingInWithX}
-                            >
-                                <span class="gate-x-logo">𝕏</span>
-                                <span>{isLoggingInWithX ? "Connecting to 𝕏..." : "Sign In with 𝕏 to Play"}</span>
-                            </button>
-
-                            <button
-                                type="button"
-                                class="win98-btn gate-secondary-btn"
-                                onclick={() => handleWorldXLogin("oauth2")}
-                                disabled={isLoggingInWithX}
-                            >
-                                ⚡ Sign In via 𝕏 OAuth 2.0 (Fixes "No request token")
-                            </button>
-
-                            <button
-                                type="button"
-                                class="win98-btn gate-secondary-btn"
-                                onclick={openGlobalXAuthModal}
-                            >
-                                🔐 Auth Options / Dev Login
-                            </button>
-                        </div>
-                    {/if}
-                </div>
-            </div>
+    <!-- Non-Blocking Zero-WebSocket Ghost Walk-In Preview Bar (S3) -->
+    {#if !$userProfile && !$authLoading}
+        <div class="ghost-preview-bar" role="region" aria-label="Preview Mode Notice">
+            <span class="ghost-preview-text">
+                👻 <strong>Preview Mode</strong> — Walk all 3 rooms & inspect exhibits freely. Sign in with 𝕏 to join live players, chat & wager <code>$UWU</code>.
+            </span>
+            <button
+                type="button"
+                class="win98-btn ghost-signin-btn"
+                onclick={() => openGlobalXAuthModal()}
+            >
+                𝕏 Sign In
+            </button>
         </div>
     {/if}
 </div>
@@ -7357,6 +5673,8 @@
 <style>
     .mmo-container {
         position: relative;
+        container-type: size;
+        container-name: mmo;
         display: flex;
         flex-direction: column;
         width: 100%;
@@ -7365,135 +5683,6 @@
         overflow: hidden;
         user-select: none;
         font-family: "MS Sans Serif", Tahoma, Arial, sans-serif;
-    }
-
-    .world-auth-gate-overlay {
-        position: absolute;
-        inset: 0;
-        z-index: 250;
-        background: radial-gradient(circle at 50% 35%, rgba(16, 10, 44, 0.84), rgba(5, 3, 18, 0.94));
-        backdrop-filter: blur(7px);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-    }
-
-    .world-auth-gate-card {
-        width: 100%;
-        max-width: 410px;
-        box-shadow:
-            0 16px 48px rgba(0, 0, 0, 0.85),
-            0 0 24px rgba(0, 229, 255, 0.22);
-    }
-
-    .world-auth-gate-body {
-        background: linear-gradient(180deg, #100926 0%, #080417 100%);
-        color: #f0f4ff;
-        padding: 20px 18px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        gap: 10px;
-        border: 2px inset #2b1d52;
-    }
-
-    .gate-badge {
-        font-size: 10px;
-        font-weight: bold;
-        letter-spacing: 0.8px;
-        color: #00e5ff;
-        background: rgba(0, 229, 255, 0.12);
-        border: 1px solid rgba(0, 229, 255, 0.4);
-        padding: 3px 10px;
-        border-radius: 999px;
-    }
-
-    .gate-hero-icon {
-        font-size: 42px;
-        line-height: 1;
-        filter: drop-shadow(0 0 12px rgba(255, 0, 170, 0.55));
-    }
-
-    .gate-title {
-        margin: 0;
-        font-size: 18px;
-        font-weight: bold;
-        color: #ffffff;
-        text-shadow: 0 0 10px rgba(0, 229, 255, 0.45);
-    }
-
-    .gate-desc {
-        margin: 0;
-        font-size: 12px;
-        line-height: 1.45;
-        color: #b8c7e0;
-    }
-
-    .gate-desc strong {
-        color: #ffd700;
-    }
-
-    .gate-feature-pills {
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: center;
-        gap: 6px;
-        margin: 4px 0;
-    }
-
-    .gate-pill {
-        font-size: 10px;
-        font-weight: bold;
-        color: #e2e8f0;
-        background: rgba(255, 255, 255, 0.07);
-        border: 1px solid rgba(255, 255, 255, 0.18);
-        padding: 3px 8px;
-        border-radius: 4px;
-    }
-
-    .gate-actions {
-        display: flex;
-        flex-direction: column;
-        width: 100%;
-        gap: 8px;
-        margin-top: 6px;
-    }
-
-    .gate-x-login-btn {
-        width: 100%;
-        padding: 9px 14px;
-        background: #000000;
-        color: #ffffff;
-        font-size: 13px;
-        font-weight: bold;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 8px;
-        border: 1px solid #00e5ff;
-        box-shadow: 0 0 14px rgba(0, 229, 255, 0.35);
-    }
-
-    .gate-x-login-btn:hover:not(:disabled) {
-        background: #111827;
-        box-shadow: 0 0 18px rgba(0, 229, 255, 0.6);
-    }
-
-    .gate-x-logo {
-        font-size: 16px;
-        line-height: 1;
-    }
-
-    .gate-secondary-btn {
-        width: 100%;
-        padding: 6px 10px;
-        font-size: 11px;
-        font-weight: bold;
-        background: rgba(255, 255, 255, 0.1);
-        color: #cbd5e1;
-        border: 1px solid rgba(255, 255, 255, 0.22);
     }
 
     .mmo-toolbar {
@@ -8501,53 +6690,14 @@
         font-size: 12px;
     }
 
-    .arcade-window {
-        width: 400px;
-        max-width: 94vw;
+    /* Mobile Virtual Joystick & PTT (hidden on fine-pointer desktops) */
+    @media (hover: hover) and (pointer: fine) {
+        .touch-joystick-zone,
+        .mobile-ptt-btn {
+            display: none !important;
+        }
     }
 
-    .arcade-hud-top {
-        display: flex;
-        justify-content: space-between;
-        font-size: 12px;
-        margin-bottom: 6px;
-    }
-
-    .arcade-screen {
-        position: relative;
-        width: 100%;
-        height: 230px;
-        background: linear-gradient(180deg, #050518 0%, #1a0933 100%);
-        border: 2px inset #808080;
-        overflow: hidden;
-        cursor: ew-resize;
-    }
-
-    .arcade-falling-item {
-        position: absolute;
-        font-size: 20px;
-        transform: translate(-50%, -50%);
-        pointer-events: none;
-    }
-
-    .arcade-catcher {
-        position: absolute;
-        bottom: 8px;
-        font-size: 26px;
-        transform: translateX(-50%);
-        pointer-events: none;
-    }
-
-    .arcade-controls-footer {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-top: 6px;
-        font-size: 11px;
-        gap: 8px;
-    }
-
-    /* Mobile Virtual Joystick & PTT */
     .touch-joystick-zone {
         position: absolute;
         bottom: 14px;
@@ -8776,280 +6926,7 @@
         text-align: center;
     }
 
-    .dj-window {
-        width: 500px;
-        max-width: 96vw;
-    }
-
-    .dj-body {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-    }
-
-    .dj-turntable-deck {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        background: linear-gradient(135deg, #0b0719 0%, #170b32 50%, #091d2b 100%);
-        border: 2px inset #808080;
-        padding: 10px 12px;
-        color: #ffffff;
-    }
-
-    .vinyl-platter {
-        width: 68px;
-        height: 68px;
-        border-radius: 50%;
-        background: radial-gradient(circle, #222 0%, #090909 55%, #2b2b2b 58%, #070707 100%);
-        border: 2px solid #00ffff;
-        box-shadow: 0 0 10px rgba(0, 255, 255, 0.35);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-    }
-
-    .vinyl-platter.spinning {
-        animation: spinVinyl 2.8s linear infinite;
-    }
-
-    @keyframes spinVinyl {
-        from {
-            transform: rotate(0deg);
-        }
-        to {
-            transform: rotate(360deg);
-        }
-    }
-
-    .vinyl-grooves {
-        width: 48px;
-        height: 48px;
-        border-radius: 50%;
-        border: 1px dashed rgba(255, 0, 170, 0.55);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
-
-    .vinyl-center {
-        font-size: 20px;
-    }
-
-    .dj-center-mixer {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        gap: 4px;
-        min-width: 0;
-    }
-
-    .dj-now-playing-tag {
-        font-size: 9px;
-        font-weight: bold;
-        color: #00ff88;
-        letter-spacing: 0.6px;
-    }
-
-    .dj-active-title {
-        font-size: 13px;
-        font-weight: bold;
-        color: #ffffff;
-        text-shadow: 0 0 6px #ff00aa;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        max-width: 100%;
-    }
-
-    .dj-active-meta {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-wrap: wrap;
-        gap: 4px;
-        font-size: 10px;
-        color: #b0e0e6;
-    }
-
-    .dj-artist-name {
-        color: #ffd700;
-        font-weight: bold;
-    }
-
-    .dj-bpm-badge {
-        background: rgba(0, 255, 255, 0.16);
-        border: 1px solid rgba(0, 255, 255, 0.45);
-        padding: 0 4px;
-        border-radius: 2px;
-        color: #00ffff;
-        font-family: monospace;
-    }
-
-    .dj-eq-bars {
-        display: flex;
-        align-items: flex-end;
-        justify-content: center;
-        gap: 3px;
-        height: 22px;
-        margin: 2px 0;
-    }
-
-    .eq-bar {
-        width: 6px;
-        height: 18px;
-        background: linear-gradient(180deg, #ff00aa 0%, #00ffff 55%, #00ff88 100%);
-        transform-origin: bottom;
-        animation: eqBounce 0.55s ease-in-out infinite alternate;
-    }
-
-    .dj-eq-bars.paused .eq-bar {
-        animation: none;
-        transform: scaleY(0.2);
-        opacity: 0.45;
-    }
-
-    @keyframes eqBounce {
-        0% {
-            transform: scaleY(0.22);
-        }
-        50% {
-            transform: scaleY(0.95);
-        }
-        100% {
-            transform: scaleY(0.45);
-        }
-    }
-
-    .dj-transport-row {
-        margin-top: 2px;
-    }
-
-    .dj-play-toggle {
-        font-size: 10px;
-        font-weight: bold;
-        padding: 2px 10px;
-    }
-
-    .genre-tabs {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-    }
-
-    .dj-track-list {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        max-height: 250px;
-        overflow-y: auto;
-        background: #10121e;
-        padding: 5px;
-        border: 2px inset #808080;
-    }
-
-    .track-select-btn {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 6px 8px;
-        font-weight: bold;
-        background: #1c2033;
-        color: #e8eaf6;
-    }
-
-    .track-left {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        text-align: left;
-        min-width: 0;
-    }
-
-    .track-text-col {
-        display: flex;
-        flex-direction: column;
-        min-width: 0;
-    }
-
-    .track-title-str {
-        font-size: 11px;
-        font-weight: bold;
-        color: #ffffff;
-    }
-
-    .track-sub-str {
-        font-size: 9px;
-        font-weight: normal;
-        color: #9fa8da;
-    }
-
-    .track-right {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex-shrink: 0;
-    }
-
-    .track-bpm {
-        font-size: 10px;
-        font-family: monospace;
-        color: #ffd700;
-    }
-
-    .genre-pill {
-        background: #000080;
-        color: #ffff00;
-        font-size: 9px;
-        padding: 2px 6px;
-        border-radius: 2px;
-        min-width: 58px;
-        text-align: center;
-        flex-shrink: 0;
-    }
-
-    .genre-pill.genre-lofi {
-        background: #4a148c;
-        color: #ffb74d;
-    }
-    .genre-pill.genre-synthwave {
-        background: #880e4f;
-        color: #00ffff;
-    }
-    .genre-pill.genre-house {
-        background: #0d47a1;
-        color: #ffff00;
-    }
-    .genre-pill.genre-techno {
-        background: #1b5e20;
-        color: #76ff03;
-    }
-    .genre-pill.genre-dnb {
-        background: #b71c1c;
-        color: #ffffff;
-    }
-    .genre-pill.genre-chiptune {
-        background: #e65100;
-        color: #fff59d;
-    }
-    .genre-pill.genre-classical {
-        background: #3e2723;
-        color: #ffd700;
-    }
-    .genre-pill.genre-ambient {
-        background: #004d40;
-        color: #a7ffeb;
-    }
-
-    .track-select-btn.active-track {
-        background: linear-gradient(90deg, #004d40, #1a237e);
-        color: #00ff88;
-        outline: 1px solid #00ffff;
-    }
+    /* (DJ modal styles moved to ClubDeckModal.svelte) */
 
     /* --- SLEEK TOP BAR DROPDOWN, 3D DICE, ROULETTE WHEEL & LSD CRASH STAGE --- */
     .online-inline {
@@ -9501,389 +7378,7 @@
         }
     }
 
-    /* --- CYBER MINES 5x5 & 90s RETRO ARCADE CENTER STYLES --- */
-    .arcade-open-btn {
-        background: linear-gradient(90deg, #4a0e4e, #004d40);
-        color: #00ffff;
-        font-weight: bold;
-    }
-
-    .mines-grid-5x5 {
-        display: grid;
-        grid-template-columns: repeat(5, 1fr);
-        gap: 4px;
-        background: #0a0e1a;
-        padding: 6px;
-        border: 2px inset #808080;
-    }
-
-    .arcade-mines-grid {
-        max-width: 310px;
-        margin: 0 auto;
-        width: 100%;
-    }
-
-    .mines-cell-btn {
-        height: 36px;
-        font-size: 15px;
-        font-weight: bold;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 0;
-        background: #1a2436;
-        color: #00ffff;
-    }
-
-    .mines-cell-btn.revealed-gem {
-        background: #004d40;
-        color: #00ff88;
-        border-color: #00ff88;
-    }
-
-    .mines-cell-btn.revealed-bomb {
-        background: #6a001d;
-        color: #ffeb3b;
-        border-color: #ff1744;
-    }
-
-    .arcade-window {
-        width: 520px;
-        max-width: 96vw;
-    }
-
-    .arcade-body {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-    }
-
-    .arcade-tabs-bar {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        padding-bottom: 4px;
-        border-bottom: 1px solid #808080;
-    }
-
-    .arcade-tab-btn {
-        flex: 1 1 auto;
-        font-size: 11px;
-        padding: 5px 6px;
-    }
-
-    .arcade-mode-banner {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 6px;
-        background: #111625;
-        color: #e0f7fa;
-        padding: 5px 8px;
-        border: 2px inset #808080;
-        font-size: 11px;
-    }
-
-    .arcade-mode-left {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 4px;
-    }
-
-    .arcade-balance-pill {
-        background: #000000;
-        color: #ffd700;
-        padding: 2px 7px;
-        border: 1px solid #ffd700;
-        font-weight: bold;
-    }
-
-    .arcade-cabinet-panel {
-        display: flex;
-        flex-direction: column;
-        gap: 7px;
-    }
-
-    .arcade-crt-stage {
-        position: relative;
-        width: 320px;
-        height: 222px;
-        margin: 0 auto;
-        background: radial-gradient(circle at 50% 35%, #160a2c 0%, #070410 100%);
-        border: 3px inset #808080;
-        overflow: hidden;
-        touch-action: none;
-        box-shadow: inset 0 0 18px rgba(0, 255, 255, 0.22);
-    }
-
-    .snake-stage {
-        background-image:
-            linear-gradient(rgba(0, 255, 255, 0.07) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(0, 255, 255, 0.07) 1px, transparent 1px);
-        background-size: 20px 18.5px;
-    }
-
-    .arcade-brick {
-        position: absolute;
-        border: 1px solid rgba(255, 255, 255, 0.75);
-        box-shadow: 0 0 5px rgba(255, 255, 255, 0.35);
-    }
-
-    .arcade-ball {
-        position: absolute;
-        width: 10px;
-        height: 10px;
-        border-radius: 50%;
-        background: #ffffff;
-        box-shadow: 0 0 8px #00ffff;
-    }
-
-    .arcade-paddle {
-        position: absolute;
-        height: 10px;
-        background: linear-gradient(90deg, #00ffff, #ff00aa);
-        border: 1px solid #ffffff;
-        border-radius: 3px;
-        box-shadow: 0 0 8px rgba(0, 255, 255, 0.7);
-    }
-
-    .coin-basket {
-        height: 18px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 9px;
-        font-weight: bold;
-        color: #000000;
-        background: linear-gradient(90deg, #ffd700, #00ff88);
-    }
-
-    .falling-coin-item {
-        position: absolute;
-        font-size: 18px;
-        line-height: 1;
-        pointer-events: none;
-    }
-
-    .snake-segment {
-        position: absolute;
-        width: 18px;
-        height: 16.5px;
-        background: #00e676;
-        border: 1px solid #004d40;
-        border-radius: 2px;
-    }
-
-    .snake-segment.snake-head {
-        background: #00ffff;
-        box-shadow: 0 0 6px #00ffff;
-    }
-
-    .snake-food-cell {
-        position: absolute;
-        width: 20px;
-        height: 18.5px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 14px;
-    }
-
-    .arcade-crt-overlay {
-        position: absolute;
-        inset: 0;
-        background: rgba(6, 4, 18, 0.84);
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        padding: 14px;
-        text-align: center;
-        color: #ffffff;
-    }
-
-    .crt-title {
-        font-size: 15px;
-        font-weight: bold;
-        color: #00ffff;
-        text-shadow: 0 0 8px #ff00aa;
-        margin-bottom: 6px;
-    }
-
-    .crt-sub {
-        font-size: 11px;
-        line-height: 1.4;
-        color: #e0f7fa;
-        margin: 0;
-    }
-
-    .arcade-controls-row {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-    }
-
-    .snake-dpad {
-        display: flex;
-        gap: 3px;
-    }
-
-    .whack-grid-3x3 {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 6px;
-        max-width: 310px;
-        width: 100%;
-        margin: 0 auto;
-        background: #090616;
-        padding: 8px;
-        border: 3px inset #808080;
-    }
-
-    .whack-hole-btn {
-        height: 58px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 2px;
-        background: #1a162b;
-        color: #ffffff;
-        font-weight: bold;
-    }
-
-    .whack-hole-btn.active-bug {
-        background: #004d40;
-        color: #00ff88;
-    }
-
-    .whack-hole-btn.active-golden {
-        background: #4a148c;
-        color: #ffd700;
-    }
-
-    .whack-hole-btn.active-bomb {
-        background: #6a001d;
-        color: #ffeb3b;
-    }
-
-    .whack-sprite {
-        font-size: 20px;
-        line-height: 1;
-    }
-
-    .whack-empty {
-        font-size: 16px;
-        opacity: 0.45;
-    }
-
-    .arcade-brick.armored-brick {
-        border: 2px solid #ffffff;
-        box-shadow: 0 0 8px #ffd700, inset 0 0 4px rgba(0, 0, 0, 0.5);
-    }
-
-    .snake-hazard-cell {
-        position: absolute;
-        width: 20px;
-        height: 18.5px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 12px;
-        background: rgba(255, 23, 68, 0.28);
-        border: 1px solid #ff1744;
-        box-shadow: 0 0 6px rgba(255, 23, 68, 0.6);
-        border-radius: 2px;
-    }
-
-    /* Persistent Global Top 10 Arcade High Score Board */
-    .arcade-leaderboard-panel {
-        background: #0b0e1a;
-        border: 2px inset #808080;
-        padding: 6px 8px;
-        color: #e0f7fa;
-        font-size: 11px;
-    }
-
-    .arcade-lb-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 4px;
-        padding-bottom: 4px;
-        margin-bottom: 4px;
-        border-bottom: 1px solid rgba(0, 255, 255, 0.25);
-        font-weight: bold;
-        color: #ffd700;
-        font-size: 10.5px;
-    }
-
-    .arcade-lb-sub {
-        color: #00ffff;
-        font-weight: bold;
-    }
-
-    .arcade-lb-list {
-        max-height: 112px;
-        overflow-y: auto;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-    }
-
-    .arcade-lb-empty {
-        text-align: center;
-        padding: 8px;
-        color: #90a4ae;
-        font-style: italic;
-    }
-
-    .arcade-lb-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 2px 6px;
-        background: rgba(255, 255, 255, 0.04);
-        border-radius: 2px;
-    }
-
-    .arcade-lb-row.is-me {
-        background: rgba(0, 255, 136, 0.16);
-        border: 1px solid rgba(0, 255, 136, 0.45);
-    }
-
-    .arcade-lb-rank {
-        width: 28px;
-        font-weight: bold;
-        color: #ffd700;
-    }
-
-    .arcade-lb-user {
-        flex: 1;
-        font-weight: bold;
-        color: #ffffff;
-        display: flex;
-        align-items: center;
-        gap: 5px;
-    }
-
-    .you-pill {
-        background: #00e676;
-        color: #002412;
-        padding: 0 4px;
-        border-radius: 2px;
-        font-size: 9px;
-        font-weight: bold;
-    }
-
-    .arcade-lb-score {
-        font-family: monospace;
-        font-weight: bold;
-        color: #00ffff;
-    }
+    /* (2-Cabinet Arcade styles moved to ArcadeCabinetsModal.svelte) */
 
     /* Wild Firefly Net Catcher Mini-Game Modal */
     .firefly-catcher-window {
@@ -10154,29 +7649,105 @@
         font-weight: bold;
     }
 
-    @media (max-width: 768px) {
+    .district-ribbon {
+        position: absolute;
+        top: 42px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 27;
+        background: linear-gradient(90deg, rgba(10, 12, 42, 0), rgba(10, 12, 42, 0.92) 18%, rgba(10, 12, 42, 0.92) 82%, rgba(10, 12, 42, 0));
+        color: #ffe57f;
+        padding: 4px 28px;
+        font-size: 12px;
+        font-weight: bold;
+        letter-spacing: 0.6px;
+        border-top: 1px solid rgba(255, 215, 0, 0.5);
+        border-bottom: 1px solid rgba(255, 215, 0, 0.5);
+        pointer-events: none;
+        white-space: nowrap;
+        animation: ribbonFade 2.1s ease-out forwards;
+    }
+
+    @keyframes ribbonFade {
+        0% { opacity: 0; transform: translateX(-50%) translateY(-4px); }
+        12% { opacity: 1; transform: translateX(-50%) translateY(0); }
+        78% { opacity: 1; transform: translateX(-50%) translateY(0); }
+        100% { opacity: 0; transform: translateX(-50%) translateY(-6px); }
+    }
+
+    .ghost-preview-bar {
+        position: absolute;
+        bottom: 42px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 36;
+        max-width: calc(100% - 20px);
+        background: rgba(12, 16, 46, 0.94);
+        border: 1.5px solid #00e5ff;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65);
+        color: #e2e8f0;
+        padding: 5px 10px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 11px;
+        flex-wrap: nowrap;
+    }
+
+    .ghost-preview-text {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .ghost-preview-text code {
+        color: #ffd700;
+        font-weight: bold;
+    }
+
+    .ghost-signin-btn {
+        background: #000000;
+        color: #00e5ff;
+        border: 1px solid #00e5ff;
+        font-size: 11px;
+        font-weight: bold;
+        padding: 3px 9px;
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+
+    @container mmo (max-width: 768px) {
         .mmo-floating-hud {
-            flex-direction: column;
-            align-items: stretch;
-            gap: 5px;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px;
             top: 6px;
             left: 6px;
             right: 6px;
         }
         .hud-cluster-left,
         .hud-cluster-right {
-            width: 100%;
-            justify-content: space-between;
+            min-width: 0;
+            gap: 4px;
         }
         .hud-zone-pill {
-            max-width: none;
-            flex: 1 1 0;
+            max-width: 150px;
+            padding: 3px 6px;
         }
-        .travel-popover.grouped-map,
         .hub-popover,
         .audio-popover {
             right: 0;
-            max-width: calc(100vw - 24px);
+            max-width: calc(100cqw - 16px);
+        }
+        .ghost-preview-bar {
+            bottom: 48px;
+            font-size: 10px;
+        }
+        .ghost-preview-text {
+            white-space: normal;
+            line-height: 1.25;
         }
         .desktop-ptt-hint {
             display: none;

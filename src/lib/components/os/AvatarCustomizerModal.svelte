@@ -57,7 +57,7 @@
             }
         });
 
-        const images = await Promise.all(paths.map(getCachedTraitImage));
+        const images = await Promise.all(paths.map((src) => getCachedTraitImage(src)));
         images.forEach((img) => {
             if (img) {
                 ctx.drawImage(img, 0, 0, canvasElement!.width, canvasElement!.height);

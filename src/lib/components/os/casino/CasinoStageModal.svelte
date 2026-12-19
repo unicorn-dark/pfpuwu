@@ -576,8 +576,7 @@
 		align-items: center;
 		justify-content: center;
 		padding: 6px;
-		background: rgba(4, 6, 18, 0.72);
-		backdrop-filter: blur(2px);
+		background: rgba(5, 8, 18, 0.80);
 		animation: backdropFadeIn 140ms ease-out;
 	}
 
