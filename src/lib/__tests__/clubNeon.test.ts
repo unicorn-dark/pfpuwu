@@ -77,7 +77,9 @@ describe('clubNeon pure helpers', () => {
         expect(clampTempoRatio(1.8)).toBe(1.15);
         expect(clampTempoRatio(1.05)).toBe(1.05);
 
-        expect(isPointOnDancefloor(10.5, 3)).toBe(true);
+        expect(isPointOnDancefloor(12.0, 5.0)).toBe(true);
+        expect(isPointOnDancefloor(8.5, 3.5)).toBe(true);
+        expect(isPointOnDancefloor(15.5, 7.5)).toBe(true);
         expect(isPointOnDancefloor(2, 18)).toBe(false);
     });
 

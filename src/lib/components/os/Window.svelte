@@ -253,6 +253,11 @@
         left: 0 !important;
         width: 100vw !important;
         height: calc(100dvh - 35px) !important;
+        border: 0;
+    }
+
+    .maximized .window-body {
+        padding: 0;
     }
 
     /* === RESIZE HANDLES === */

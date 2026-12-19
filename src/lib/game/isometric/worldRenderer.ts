@@ -11,9 +11,10 @@
  * - Canopy-fade occlusion: tall trees fade to alpha 0.42 when local player walks behind.
  */
 
-import { gridToScreen, calculateDepth, gridDistance } from './isoMath';
+import { gridToScreen, calculateDepth, gridDistance, snapPx } from './isoMath';
 import { drawIsoObjectSprite, drawIsoShadow, getAtlasFrame } from './isoAssetLoader';
 import { drawCachedGlow } from './atmosphere';
+import { CLUB_NEON_BOUNDS, FOREST_STATIONS, getVisualElevationPx } from './stationRegistry';
 import type { WorldObject, WorldZone } from './worldMap';
 import { ROULETTE_SECTORS } from '../activities/rouletteGame';
 import type { ArtworkItem } from '../activities/museumArt';
@@ -25,15 +26,27 @@ export interface ArcadeChampionBadge {
     score: number;
 }
 
+export interface ScreenRect {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+}
+
 export interface WorldRenderContext {
     zone: WorldZone;
     cameraX: number;
     cameraY: number;
     canvasWidth: number;
     canvasHeight: number;
+    dpr?: number;
+    deltaSec?: number;
     localX: number;
     localY: number;
     localDepth: number;
+    localScreenX?: number;
+    localScreenY?: number;
+    hoveredObjectId?: string | null;
     dicePhase: string;
     diceLastRollTs: number;
     diceTableDice: [number, number];
@@ -104,15 +117,197 @@ export function drawIsoPrism(
     ctx.stroke();
 }
 
-function getTreeOcclusionAlpha(obj: WorldObject, rctx: WorldRenderContext): number {
-    const objDepth = calculateDepth(obj.x, obj.y, obj.z || 0, obj.depthOffset || 0);
-    if (objDepth <= rctx.localDepth) return 1;
-    const dx = rctx.localX - obj.x;
-    const dy = rctx.localY - obj.y;
-    if (dx >= -2.1 && dx <= 0.6 && dy >= -2.1 && dy <= 0.6) {
-        return 0.42;
+const propFadeAlphas = new Map<string, number>();
+
+export function clearPropFadeCache() {
+    propFadeAlphas.clear();
+}
+
+export function getPropFadeAlpha(objId: string): number {
+    return propFadeAlphas.get(objId) ?? 1;
+}
+
+function getAtlasKeyForObject(obj: WorldObject, zone: WorldZone): string | null {
+    switch (obj.type) {
+        case 'dice_table': return 'dice_table';
+        case 'roulette_wheel': return 'roulette_table';
+        case 'blackjack_table': return 'blackjack_table';
+        case 'slot_machine': return 'slot_machine';
+        case 'crash_rocket': return 'crash_launchpad';
+        case 'fountain': return 'fountain_round';
+        case 'dj_booth': return 'dj_booth';
+        case 'club_speaker': return 'club_speaker';
+        case 'street_lamp': return zone === 'forest' ? 'lantern_sakura' : 'street_lamp_casino';
+        case 'palm_tree': return Math.floor(obj.x + obj.y) % 2 === 0 ? 'tree_palm_1' : 'tree_palm_2';
+        case 'pine_tree': return Math.abs(Math.floor(obj.x * 3 + obj.y * 5)) % 2 === 0 ? 'tree_pine_tall' : 'tree_pine_round';
+        case 'sakura_tree': return Math.abs(Math.floor(obj.x * 7 + obj.y * 3)) % 2 === 0 ? 'tree_sakura_1' : 'tree_sakura_2';
+        case 'campfire_pit': return 'campfire_stones';
+        case 'log_bench': {
+            const cx = FOREST_STATIONS.campfire.x;
+            const cy = FOREST_STATIONS.campfire.y;
+            const isNE = (obj.x < cx && obj.y < cy) || (obj.x > cx && obj.y > cy);
+            return isNE ? 'log_seat_nw' : 'log_seat_ne';
+        }
+        case 'picnic_table': return 'sakura_duel_table';
+        case 'koi_dock': return 'bridge_wood';
+        case 'firefly_shrine': return 'shrine_torii';
+        case 'sofa': return obj.x <= 2.5 ? 'sofa_vip_ne' : obj.id.endsWith('2') ? 'sofa_vip_se' : 'sofa_vip_ne';
+        case 'bar_counter': return 'bar_counter';
+        case 'vip_pillar': return 'vip_pillar';
+        case 'museum_column': return 'museum_column';
+        case 'camp_tent': return 'tent_open';
+        case 'canoe_prop': return 'canoe';
+        case 'arcade_cabinet': return obj.id.endsWith('1') ? 'arcade_cabinet_1' : 'arcade_cabinet_2';
+        case 'mines_table': return 'mines_table';
+        case 'museum_pedestal': return 'museum_pedestal';
+        default: return null;
     }
-    return 1;
+}
+
+/**
+ * Single source of truth for screen-space prop visual bounds used identically by
+ * G3 occlusion fading and K7 interactive screen-space picking.
+ */
+export function getPropVisualRect(
+    obj: WorldObject,
+    sx: number,
+    sy: number,
+    zone: WorldZone,
+    hasArtwork = false
+): ScreenRect {
+    if (obj.type === 'graffiti_wall') {
+        return { left: sx - 48, right: sx + 48, top: sy - 82, bottom: sy + 6 };
+    }
+    if (obj.type === 'koi_dock') {
+        return { left: sx - 36, right: sx + 36, top: sy - 38, bottom: sy + 20 };
+    }
+    if (obj.type === 'museum_pedestal') {
+        const f = getAtlasFrame('museum_pedestal');
+        const drawW = f?.drawW ?? 63;
+        const gOff = f?.groundOffsetY ?? 14;
+        const drawH = f?.drawH ?? 59;
+        return {
+            left: sx - Math.max(drawW / 2, hasArtwork ? 30 : 0),
+            right: sx + Math.max(drawW / 2, hasArtwork ? 30 : 0),
+            top: hasArtwork ? sy - 86 : sy + gOff - drawH,
+            bottom: sy + gOff
+        };
+    }
+    if (obj.type === 'campfire_pit') {
+        return { left: sx - 24, right: sx + 24, top: sy - 32, bottom: sy + 10 };
+    }
+    if (obj.type === 'canoe_prop') {
+        return { left: sx - 25, right: sx + 25, top: sy - 28, bottom: sy + 10 };
+    }
+    const key = getAtlasKeyForObject(obj, zone);
+    const f = key ? getAtlasFrame(key) : undefined;
+    if (f) {
+        const drawW = obj.type === 'camp_tent' ? 68 : f.drawW;
+        const drawH = obj.type === 'camp_tent' ? Math.round((f.h / f.w) * 68) : f.drawH;
+        const gOff = obj.type === 'camp_tent' ? 12 : f.groundOffsetY;
+        return {
+            left: sx - drawW / 2,
+            right: sx + drawW / 2,
+            top: sy + gOff - drawH,
+            bottom: sy + gOff
+        };
+    }
+    return { left: sx - 32, right: sx + 32, top: sy - 56, bottom: sy + 16 };
+}
+
+function getPropOcclusionAlpha(
+    obj: WorldObject,
+    sx: number,
+    sy: number,
+    rctx: WorldRenderContext,
+    hasArtwork = false
+): number {
+    if (obj.renderLayer === 'floor_prop') return 1;
+    const rect = getPropVisualRect(obj, sx, sy, rctx.zone, hasArtwork);
+    const heightAboveAnchor = sy - rect.top;
+    if (heightAboveAnchor < 52) return 1;
+
+    const objDepth = calculateDepth(obj.x, obj.y, obj.z || 0, obj.depthOffset || 0);
+    let target = 1;
+    if (objDepth > rctx.localDepth && rctx.localScreenX !== undefined && rctx.localScreenY !== undefined) {
+        const pL = rctx.localScreenX - 20;
+        const pR = rctx.localScreenX + 20;
+        const pT = rctx.localScreenY - 56;
+        const pB = rctx.localScreenY + 4;
+        if (rect.right > pL && rect.left < pR && rect.bottom - 6 > pT && rect.top < pB) {
+            target = 0.36;
+        }
+    }
+
+    const prev = propFadeAlphas.get(obj.id) ?? 1;
+    const dt = Math.max(0.001, rctx.deltaSec ?? 1 / 60);
+    const k = 1 - Math.exp(-dt * 14);
+    let next = prev + (target - prev) * k;
+    if (target === 1 && next > 0.99) next = 1;
+    if (next === 1) propFadeAlphas.delete(obj.id);
+    else propFadeAlphas.set(obj.id, next);
+    return next;
+}
+
+/**
+ * Post-entity additive laser light sweep fanning SW straight down across all 40 Club Neon dancefloor tiles.
+ */
+export function drawClubNeonDropLasers(
+    ctx: CanvasRenderingContext2D,
+    timeMs: number,
+    rctx: WorldRenderContext
+) {
+    if (rctx.zone !== 'casino' || !rctx.neonDropActive) return;
+    const dj = CLUB_NEON_BOUNDS.djCenter;
+    const elev = getVisualElevationPx('casino', dj.x, dj.y, false);
+    const sc = gridToScreen(dj.x, dj.y, 0, rctx.cameraX, rctx.cameraY, rctx.canvasWidth, rctx.canvasHeight);
+    const ox = snapPx(sc.x, rctx.dpr ?? 1);
+    const oy = snapPx(sc.y + elev - 58, rctx.dpr ?? 1);
+
+    const beamColors = [
+        'rgba(0, 255, 255, 0.16)',
+        'rgba(255, 0, 170, 0.16)',
+        'rgba(253, 224, 71, 0.14)',
+        'rgba(168, 85, 247, 0.16)'
+    ];
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 4; i++) {
+        // +Math.PI * 0.72 (~2.26 rad) sweeps SW directly across the dancefloor center (12.0, 5.5)
+        const ang = Math.PI * 0.72 + (i - 1.5) * 0.24 + Math.sin(timeMs / 240 + i * 1.1) * 0.16;
+        const len = 210;
+        const xEnd = ox + Math.cos(ang) * len;
+        const yEnd = oy + Math.sin(ang) * len;
+        ctx.fillStyle = beamColors[i];
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(xEnd - 22, yEnd - 12);
+        ctx.lineTo(xEnd + 22, yEnd + 12);
+        ctx.closePath();
+        ctx.fill();
+    }
+    ctx.restore();
+}
+
+/**
+ * Layer-1 vertical lantern post for `forest-koi-dock` (deck draws in Layer 0 floor_prop pass).
+ */
+export function drawKoiDockLanternPost(
+    ctx: CanvasRenderingContext2D,
+    obj: WorldObject,
+    rctx: WorldRenderContext
+) {
+    const sc = gridToScreen(obj.x, obj.y, 0, rctx.cameraX, rctx.cameraY, rctx.canvasWidth, rctx.canvasHeight);
+    const sx = snapPx(sc.x, rctx.dpr ?? 1);
+    const sy = snapPx(sc.y, rctx.dpr ?? 1);
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.fillStyle = '#5c3818';
+    ctx.fillRect(-18, -30, 3, 22);
+    drawCachedGlow(ctx, 'gold', -16.5, -31, 14, 14, 0.6);
+    ctx.fillStyle = '#ffe082';
+    ctx.fillRect(-19, -34, 5, 6);
+    ctx.restore();
 }
 
 export function drawWorldObject(
@@ -122,53 +317,66 @@ export function drawWorldObject(
     rctx: WorldRenderContext
 ) {
     const screen = gridToScreen(obj.x, obj.y, 0, rctx.cameraX, rctx.cameraY, rctx.canvasWidth, rctx.canvasHeight);
-    const sx = Math.round(screen.x);
-    const sy = Math.round(screen.y);
+    const elevPx = getVisualElevationPx(rctx.zone, obj.x, obj.y, false);
+    const sx = snapPx(screen.x, rctx.dpr ?? 1);
+    const sy = snapPx(screen.y + elevPx, rctx.dpr ?? 1);
 
-    if (sx < -220 || sx > rctx.canvasWidth + 220 || sy < -220 || sy > rctx.canvasHeight + 220) {
-        return;
-    }
+    const hasArtwork =
+        obj.type === 'museum_pedestal' &&
+        Boolean(rctx.museumSpots[obj.data?.spotNumber || 1] && rctx.isValidArtworkItem(rctx.museumSpots[obj.data?.spotNumber || 1]));
+    const fadeAlpha = getPropOcclusionAlpha(obj, sx, sy, rctx, hasArtwork);
 
     ctx.save();
     ctx.translate(sx, sy);
+    if (fadeAlpha < 1) ctx.globalAlpha = fadeAlpha;
 
     switch (obj.type) {
         case 'dice_table': {
-            drawIsoShadow(ctx, 'shadow_lg', 0, 5);
+            const f = getAtlasFrame('dice_table');
+            const s = f ? f.drawW / 85 : 1;
+            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.72);
             if (!drawIsoObjectSprite(ctx, 'dice_table', 0, 0)) {
-                drawIsoPrism(ctx, 31, 15.5, 20, '#0c7b45', '#4e2612', '#32170a', '#ffd700');
+                drawIsoPrism(ctx, 26, 13, 17, '#0c7b45', '#4e2612', '#32170a', '#ffd700');
             }
             const isRolling =
                 rctx.dicePhase.startsWith('round') && performance.now() - rctx.diceLastRollTs < 900;
             const bounce = isRolling ? Math.abs(Math.sin(timeMs / 45)) * 10 : 0;
             const d1 = isRolling ? (Math.floor(timeMs / 60) % 6) + 1 : rctx.diceTableDice[0];
             const d2 = isRolling ? ((Math.floor(timeMs / 60) + 3) % 6) + 1 : rctx.diceTableDice[1];
+            const dy = Math.round(-34 * s);
+            const sz = Math.round(9 * s);
+            const x1 = Math.round(-10 * s);
+            const x2 = Math.round(2 * s);
 
             ctx.fillStyle = '#ffffff';
-            ctx.fillRect(-10, -34 - bounce, 9, 9);
+            ctx.fillRect(x1, dy - bounce, sz, sz);
             ctx.strokeStyle = '#aa0000';
-            ctx.strokeRect(-10, -34 - bounce, 9, 9);
+            ctx.strokeRect(x1, dy - bounce, sz, sz);
             ctx.fillStyle = '#cc0000';
             ctx.font = 'bold 7px monospace';
             ctx.textAlign = 'center';
-            ctx.fillText(String(d1), -5.5, -27.5 - bounce);
+            ctx.fillText(String(d1), x1 + sz / 2, dy + sz - 2.5 - bounce);
 
             ctx.fillStyle = '#ffffff';
-            ctx.fillRect(2, -34 - bounce * 0.8, 9, 9);
-            ctx.strokeRect(2, -34 - bounce * 0.8, 9, 9);
+            ctx.fillRect(x2, dy - bounce * 0.8, sz, sz);
+            ctx.strokeRect(x2, dy - bounce * 0.8, sz, sz);
             ctx.fillStyle = '#cc0000';
-            ctx.fillText(String(d2), 6.5, -27.5 - bounce * 0.8);
+            ctx.fillText(String(d2), x2 + sz / 2, dy + sz - 2.5 - bounce * 0.8);
             break;
         }
 
         case 'roulette_wheel': {
-            drawIsoShadow(ctx, 'shadow_lg', 0, 5);
+            const f = getAtlasFrame('roulette_table');
+            const s = f ? f.drawW / 81 : 1;
+            const wy = Math.round(-30 * s);
+            const wr = Math.round(24 * s);
+            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.72);
             if (!drawIsoObjectSprite(ctx, 'roulette_table', 0, 0)) {
-                drawIsoPrism(ctx, 30, 15, 19, '#2b1309', '#6e3315', '#401b0a', '#ffd700');
+                drawIsoPrism(ctx, 25, 12.5, 16, '#2b1309', '#6e3315', '#401b0a', '#ffd700');
             }
 
             ctx.save();
-            ctx.translate(0, -30);
+            ctx.translate(0, wy);
             ctx.scale(1, 0.5);
             ctx.rotate(rctx.rouletteAngle);
             const sectors = ROULETTE_SECTORS.length;
@@ -176,7 +384,7 @@ export function drawWorldObject(
                 ctx.fillStyle = ROULETTE_SECTORS[i].color;
                 ctx.beginPath();
                 ctx.moveTo(0, 0);
-                ctx.arc(0, 0, 24, (i * Math.PI * 2) / sectors, ((i + 1) * Math.PI * 2) / sectors);
+                ctx.arc(0, 0, wr, (i * Math.PI * 2) / sectors, ((i + 1) * Math.PI * 2) / sectors);
                 ctx.closePath();
                 ctx.fill();
                 ctx.strokeStyle = '#111111';
@@ -188,55 +396,59 @@ export function drawWorldObject(
             ctx.strokeStyle = '#ffd700';
             ctx.lineWidth = 2;
             ctx.beginPath();
-            ctx.ellipse(0, -30, 24, 12, 0, 0, Math.PI * 2);
+            ctx.ellipse(0, wy, wr, wr * 0.5, 0, 0, Math.PI * 2);
             ctx.stroke();
 
             ctx.fillStyle = '#ffff00';
             ctx.beginPath();
-            ctx.moveTo(0, -40);
-            ctx.lineTo(-4, -46);
-            ctx.lineTo(4, -46);
+            ctx.moveTo(0, wy - Math.round(10 * s));
+            ctx.lineTo(-4, wy - Math.round(16 * s));
+            ctx.lineTo(4, wy - Math.round(16 * s));
             ctx.closePath();
             ctx.fill();
 
             ctx.fillStyle = '#ffd700';
             ctx.beginPath();
-            ctx.ellipse(0, -31, 5, 3, 0, 0, Math.PI * 2);
+            ctx.ellipse(0, wy - 1, Math.round(5 * s), Math.round(3 * s), 0, 0, Math.PI * 2);
             ctx.fill();
             break;
         }
 
         case 'blackjack_table': {
-            drawIsoShadow(ctx, 'shadow_lg', 0, 5);
+            const f = getAtlasFrame('blackjack_table');
+            const s = f ? f.drawW / 85 : 1;
+            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.72);
             if (!drawIsoObjectSprite(ctx, 'blackjack_table', 0, 0)) {
-                drawIsoPrism(ctx, 30, 15, 19, '#0c547e', '#3b1e11', '#241209', '#00e5ff');
+                drawIsoPrism(ctx, 25, 12.5, 16, '#0c547e', '#3b1e11', '#241209', '#00e5ff');
             }
             ctx.fillStyle = '#ffffff';
-            ctx.fillRect(-10, -33, 7, 9);
-            ctx.fillRect(2, -33, 7, 9);
+            ctx.fillRect(Math.round(-10 * s), Math.round(-33 * s), Math.round(7 * s), Math.round(9 * s));
+            ctx.fillRect(Math.round(2 * s), Math.round(-33 * s), Math.round(7 * s), Math.round(9 * s));
             ctx.font = 'bold 9px monospace';
             ctx.fillStyle = '#ffd700';
             ctx.textAlign = 'center';
-            ctx.fillText('21', 0, -40);
+            ctx.fillText('21', 0, Math.round(-40 * s));
             break;
         }
 
         case 'slot_machine': {
-            drawIsoShadow(ctx, 'shadow_md', 0, 4);
+            const f = getAtlasFrame('slot_machine');
+            const s = f ? f.drawW / 54 : 1;
+            drawIsoShadow(ctx, 'shadow_sm', 0, 4, 0.72);
             if (!drawIsoObjectSprite(ctx, 'slot_machine', 0, 0)) {
-                drawIsoPrism(ctx, 16, 8, 42, '#ffd700', '#2a1442', '#1a0b2e', '#ffd700');
+                drawIsoPrism(ctx, 14, 7, 36, '#ffd700', '#2a1442', '#1a0b2e', '#ffd700');
             }
             // Live animated 3-reel glass overlay inside the cabinet bezel
             ctx.fillStyle = '#090616';
-            ctx.fillRect(-10, -49, 20, 12);
+            ctx.fillRect(Math.round(-10 * s), Math.round(-49 * s), Math.round(20 * s), Math.round(12 * s));
             const reelColors = ['#ff2a6d', '#00e5ff', '#ffd700', '#00ff88'];
             const reelShift = rctx.isSlotSpinning ? Math.floor(timeMs / 80) : 0;
             for (let r = 0; r < 3; r++) {
                 ctx.fillStyle = reelColors[(r + reelShift) % reelColors.length];
-                ctx.fillRect(-7.5 + r * 6, -46, 4.5, 6);
+                ctx.fillRect((-7.5 + r * 6) * s, -46 * s, 4.5 * s, 6 * s);
             }
             const flash = Math.floor(timeMs / 200) % 2 === 0;
-            const glowY = getAtlasFrame('slot_machine')?.glowAnchorY ?? -64;
+            const glowY = f?.glowAnchorY ?? -56;
             drawCachedGlow(ctx, flash ? 'magenta' : 'gold', 0, glowY, 12, 12, 0.55);
             ctx.fillStyle = flash ? '#ff0055' : '#ffff00';
             ctx.beginPath();
@@ -281,37 +493,42 @@ export function drawWorldObject(
         }
 
         case 'graffiti_wall': {
-            drawIsoShadow(ctx, 'shadow_lg', 0, 6);
-            [-28, 28].forEach((px) => {
-                ctx.fillStyle = '#1c222b';
-                ctx.fillRect(px - 3, -54, 6, 58);
-            });
+            // Mounted flush on West cutaway wall (parallel to x=0, skew -0.5)
             ctx.save();
-            ctx.transform(1, 0.42, 0, 1, 0, -38);
+            ctx.transform(1, -0.5, 0, 1, 0, -38);
+            // Sleek neon wall-mount brackets (no legs poking below the floor!)
+            ctx.fillStyle = '#1c222b';
+            ctx.fillRect(-40, -33, 6, 4);
+            ctx.fillRect(34, -33, 6, 4);
+            ctx.fillRect(-40, 29, 6, 4);
+            ctx.fillRect(34, 29, 6, 4);
             ctx.fillStyle = '#181c26';
-            ctx.fillRect(-48 + 5, -30 - 4, 96, 60);
+            ctx.fillRect(-46, -28, 92, 56);
             ctx.fillStyle = '#090418';
-            ctx.fillRect(-48, -30, 96, 60);
+            ctx.fillRect(-44, -26, 88, 52);
             ctx.strokeStyle = '#ff00aa';
             ctx.lineWidth = 2.5;
-            ctx.strokeRect(-48, -30, 96, 60);
+            ctx.strokeRect(-44, -26, 88, 52);
             if (rctx.persistentGraffitiCanvas) {
                 ctx.imageSmoothingEnabled = false;
-                ctx.drawImage(rctx.persistentGraffitiCanvas, -45, -27, 90, 54);
+                ctx.drawImage(rctx.persistentGraffitiCanvas, -42, -24, 84, 48);
             }
             ctx.fillStyle = '#00ffff';
-            ctx.fillRect(-44, -33, 88, 2);
+            ctx.fillRect(-42, -29, 84, 2);
             ctx.restore();
 
             ctx.font = 'bold 9px monospace';
             ctx.fillStyle = '#00ffff';
             ctx.textAlign = 'center';
-            ctx.fillText('🎨 GRAFFITI [E]', 0, -82);
+            ctx.fillText('🎨 GRAFFITI [E]', 0, -76);
             break;
         }
 
         case 'fountain': {
-            drawIsoShadow(ctx, 'shadow_xl', 0, 8);
+            const f = getAtlasFrame('fountain_round');
+            const s = f ? f.drawW / 139 : 1;
+            const sy0 = f?.glowAnchorY ?? -49;
+            drawIsoShadow(ctx, 'shadow_xl', 0, 8, 0.68);
             if (!drawIsoObjectSprite(ctx, 'fountain_round', 0, 0)) {
                 ctx.fillStyle = '#5c6470';
                 ctx.beginPath();
@@ -322,12 +539,12 @@ export function drawWorldObject(
             ctx.strokeStyle = 'rgba(200, 248, 255, 0.88)';
             ctx.lineWidth = 2;
             ctx.beginPath();
-            ctx.moveTo(0, -56);
-            ctx.quadraticCurveTo(-24, -78 + spray, -36, -24);
-            ctx.moveTo(0, -56);
-            ctx.quadraticCurveTo(24, -78 + spray, 36, -24);
-            ctx.moveTo(0, -56);
-            ctx.quadraticCurveTo(0, -84 - spray, 0, -28);
+            ctx.moveTo(0, sy0);
+            ctx.quadraticCurveTo(-24 * s, sy0 - 22 * s + spray, -36 * s, sy0 + 32 * s);
+            ctx.moveTo(0, sy0);
+            ctx.quadraticCurveTo(24 * s, sy0 - 22 * s + spray, 36 * s, sy0 + 32 * s);
+            ctx.moveTo(0, sy0);
+            ctx.quadraticCurveTo(0, sy0 - 28 * s - spray, 0, sy0 + 28 * s);
             ctx.stroke();
             break;
         }
@@ -350,32 +567,7 @@ export function drawWorldObject(
                 ctx.restore();
             }
 
-            if (neonDrop) {
-                // 4 sweeping additive laser beams fanning out from the DJ booth
-                const beamColors = [
-                    'rgba(0, 255, 255, 0.22)',
-                    'rgba(255, 0, 170, 0.22)',
-                    'rgba(253, 224, 71, 0.2)',
-                    'rgba(168, 85, 247, 0.22)'
-                ];
-                ctx.save();
-                for (let i = 0; i < 4; i++) {
-                    const ang = -Math.PI * 0.5 + (i - 1.5) * 0.36 + Math.sin(timeMs / 240 + i * 1.1) * 0.22;
-                    const len = 165;
-                    const xEnd = Math.cos(ang) * len;
-                    const yEnd = -52 + Math.sin(ang) * len;
-                    ctx.fillStyle = beamColors[i];
-                    ctx.beginPath();
-                    ctx.moveTo(0, -52);
-                    ctx.lineTo(xEnd - 18, yEnd);
-                    ctx.lineTo(xEnd + 18, yEnd);
-                    ctx.closePath();
-                    ctx.fill();
-                }
-                ctx.restore();
-            }
-
-            drawIsoShadow(ctx, 'shadow_xl', 0, 6);
+            drawIsoShadow(ctx, 'shadow_xl', 0, 6, 0.68);
             if (!drawIsoObjectSprite(ctx, 'dj_booth', 0, 0)) {
                 drawIsoPrism(ctx, 44, 20, 26, '#18182c', '#101020', '#0a0a16', '#00ffff');
             }
@@ -405,7 +597,7 @@ export function drawWorldObject(
 
             ctx.font = 'bold 8px monospace';
             ctx.textAlign = 'center';
-            const labelY = getAtlasFrame('dj_booth')?.labelAnchorY ?? -86;
+            const labelY = getAtlasFrame('dj_booth')?.labelAnchorY ?? -74;
             if (neonDrop) {
                 ctx.fillStyle = '#fde047';
                 ctx.fillText('⚡ NEON DROP LIVE! [E]', 0, labelY);
@@ -467,32 +659,30 @@ export function drawWorldObject(
         }
 
         case 'palm_tree': {
-            drawIsoShadow(ctx, 'shadow_md', 0, 4);
-            const alpha = getTreeOcclusionAlpha(obj, rctx);
+            drawIsoShadow(ctx, 'shadow_md', 0, 4, 0.65);
             const key = Math.floor(obj.x + obj.y) % 2 === 0 ? 'tree_palm_1' : 'tree_palm_2';
-            drawIsoObjectSprite(ctx, key, 0, 0, undefined, undefined, alpha);
+            drawIsoObjectSprite(ctx, key, 0, 0);
             break;
         }
 
         case 'pine_tree': {
-            drawIsoShadow(ctx, 'shadow_md', 0, 4);
-            const alpha = getTreeOcclusionAlpha(obj, rctx);
+            drawIsoShadow(ctx, 'shadow_md', 0, 4, 0.65);
             const key = Math.abs(Math.floor(obj.x * 3 + obj.y * 5)) % 2 === 0 ? 'tree_pine_tall' : 'tree_pine_round';
-            drawIsoObjectSprite(ctx, key, 0, 0, undefined, undefined, alpha);
+            drawIsoObjectSprite(ctx, key, 0, 0);
             break;
         }
 
         case 'sakura_tree': {
-            drawIsoShadow(ctx, 'shadow_lg', 0, 4);
-            const alpha = getTreeOcclusionAlpha(obj, rctx);
+            drawIsoShadow(ctx, 'shadow_md', 0, 4, 0.65);
             const key = Math.abs(Math.floor(obj.x * 7 + obj.y * 3)) % 2 === 0 ? 'tree_sakura_1' : 'tree_sakura_2';
-            drawIsoObjectSprite(ctx, key, 0, 0, undefined, undefined, alpha);
-            // Drifting blossom petals around Sakura canopy
+            drawIsoObjectSprite(ctx, key, 0, 0);
+            // Drifting blossom petals scaled to rescaled Sakura canopy
+            const sf = (getAtlasFrame(key)?.drawW ?? 75) / 88;
             const pPhase = timeMs / 650 + obj.x * 2.1;
-            ctx.fillStyle = `rgba(255, 182, 210, ${0.88 * alpha})`;
+            ctx.fillStyle = 'rgba(255, 182, 210, 0.88)';
             ctx.beginPath();
-            ctx.arc(Math.sin(pPhase) * 20, -34 + ((timeMs / 45 + obj.y * 10) % 28), 2, 0, Math.PI * 2);
-            ctx.arc(Math.cos(pPhase * 0.8) * 18, -46 + ((timeMs / 55 + obj.x * 12) % 30), 1.8, 0, Math.PI * 2);
+            ctx.arc(Math.sin(pPhase) * 20 * sf, -34 * sf + ((timeMs / 45 + obj.y * 10) % (28 * sf)), 2, 0, Math.PI * 2);
+            ctx.arc(Math.cos(pPhase * 0.8) * 18 * sf, -46 * sf + ((timeMs / 55 + obj.x * 12) % (30 * sf)), 1.8, 0, Math.PI * 2);
             ctx.fill();
             break;
         }
@@ -520,8 +710,10 @@ export function drawWorldObject(
         }
 
         case 'log_bench': {
-            drawIsoShadow(ctx, 'shadow_sm', 0, 4);
-            const isNE = (obj.x < 10 && obj.y < 10) || (obj.x > 10 && obj.y > 10);
+            drawIsoShadow(ctx, 'shadow_sm', 0, 4, 0.65);
+            const cx = FOREST_STATIONS.campfire.x;
+            const cy = FOREST_STATIONS.campfire.y;
+            const isNE = (obj.x < cx && obj.y < cy) || (obj.x > cx && obj.y > cy);
             if (!drawIsoObjectSprite(ctx, isNE ? 'log_seat_nw' : 'log_seat_ne', 0, 0, 44, 8)) {
                 drawIsoPrism(ctx, 20, 9, 10, '#754724', '#593418', '#3d220e', '#a66c38');
             }
@@ -531,37 +723,35 @@ export function drawWorldObject(
         case 'picnic_table': {
             // Sakura Duel Dojo lacquered table (replaces out-of-place cloth table!)
             const hasLivePvp = (rctx.openDojoPvpCount ?? 0) > 0;
-            drawIsoShadow(ctx, 'shadow_lg', 0, 5);
+            const f = getAtlasFrame('sakura_duel_table');
+            const s = f ? f.drawW / 85 : 1;
+            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.72);
             if (!drawIsoObjectSprite(ctx, 'sakura_duel_table', 0, 0)) {
-                drawIsoPrism(ctx, 30, 15, 16, '#a81f2d', '#5c1018', '#3a090e', '#ffd700');
+                drawIsoPrism(ctx, 25, 12.5, 14, '#a81f2d', '#5c1018', '#3a090e', '#ffd700');
             }
-            const glowY = getAtlasFrame('sakura_duel_table')?.glowAnchorY ?? -46;
+            const glowY = f?.glowAnchorY ?? -38;
             if (hasLivePvp) {
                 const beaconPulse = 0.55 + 0.3 * Math.sin(timeMs / 180);
-                drawCachedGlow(ctx, 'magenta', 0, glowY - 6, 34, 20, beaconPulse);
+                drawCachedGlow(ctx, 'magenta', 0, glowY - 6, 30, 18, beaconPulse);
             }
-            drawCachedGlow(ctx, 'warmOrange', -24, glowY, 12, 12, hasLivePvp ? 0.72 : 0.45);
-            drawCachedGlow(ctx, 'magenta', 24, glowY, 12, 12, hasLivePvp ? 0.72 : 0.45);
+            drawCachedGlow(ctx, 'warmOrange', -Math.round(24 * s), glowY, 12, 12, hasLivePvp ? 0.72 : 0.45);
+            drawCachedGlow(ctx, 'magenta', Math.round(24 * s), glowY, 12, 12, hasLivePvp ? 0.72 : 0.45);
             ctx.font = 'bold 8px monospace';
             ctx.fillStyle = hasLivePvp ? '#fde047' : '#ff9ecb';
             ctx.textAlign = 'center';
             ctx.fillText(
                 hasLivePvp ? '⚔️ LIVE PVP DUEL! [E]' : '⚔️ DUEL DOJO [E]',
                 0,
-                getAtlasFrame('sakura_duel_table')?.labelAnchorY ?? -66
+                f?.labelAnchorY ?? -56
             );
             break;
         }
 
         case 'koi_dock': {
+            // Layer-0 deck planks only; vertical lantern post draws in Layer-1 via drawKoiDockLanternPost()
             if (!drawIsoObjectSprite(ctx, 'bridge_wood', 0, 4, 72, 16)) {
                 drawIsoPrism(ctx, 28, 14, 10, '#8c5828', '#69401a', '#4d2d10', '#b87a40');
             }
-            ctx.fillStyle = '#5c3818';
-            ctx.fillRect(-18, -30, 3, 22);
-            drawCachedGlow(ctx, 'gold', -16.5, -31, 14, 14, 0.6);
-            ctx.fillStyle = '#ffe082';
-            ctx.fillRect(-19, -34, 5, 6);
             break;
         }
 
@@ -617,8 +807,9 @@ export function drawWorldObject(
         }
 
         case 'sofa': {
-            drawIsoShadow(ctx, 'shadow_md', 0, 4);
-            const key = obj.id.endsWith('2') ? 'sofa_vip_se' : 'sofa_vip_ne';
+            drawIsoShadow(ctx, 'shadow_md', 0, 4, 0.68);
+            // West-wall VIP sofas both face SE into the club
+            const key = obj.x <= 2.5 ? 'sofa_vip_ne' : obj.id.endsWith('2') ? 'sofa_vip_se' : 'sofa_vip_ne';
             if (!drawIsoObjectSprite(ctx, key, 0, 0)) {
                 drawIsoPrism(ctx, 22, 11, 16, '#a81a4b', '#7d1238', '#520b24', '#ffd700');
             }
@@ -626,9 +817,8 @@ export function drawWorldObject(
         }
 
         case 'bar_counter':
-            drawIsoShadow(ctx, 'shadow_lg', 0, 5);
+            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.7);
             drawIsoObjectSprite(ctx, 'bar_counter', 0, 0);
-            drawIsoObjectSprite(ctx, 'stool_bar', 24, 12);
             break;
 
         case 'vip_pillar':
@@ -731,16 +921,18 @@ export function drawWorldObject(
         }
 
         case 'mines_table': {
-            drawIsoShadow(ctx, 'shadow_md', 0, 5);
+            const f = getAtlasFrame('mines_table');
+            const s = f ? f.drawW / 72 : 1;
+            drawIsoShadow(ctx, 'shadow_sm', 0, 5, 0.72);
             if (!drawIsoObjectSprite(ctx, 'mines_table', 0, 0)) {
-                drawIsoPrism(ctx, 28, 14, 20, '#0d2233', '#18364d', '#0f2436', '#00ff88');
+                drawIsoPrism(ctx, 24, 12, 17, '#0d2233', '#18364d', '#0f2436', '#00ff88');
             }
-            ctx.font = '13px sans-serif';
+            ctx.font = '12px sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText(rctx.minesPhase === 'exploded' ? '💥' : '💣💎', 0, -34);
+            ctx.fillText(rctx.minesPhase === 'exploded' ? '💥' : '💣💎', 0, Math.round(-34 * s));
             ctx.font = 'bold 8px monospace';
             ctx.fillStyle = '#00ff88';
-            ctx.fillText('MINES 5x5', 0, -52);
+            ctx.fillText('MINES 5x5', 0, Math.round(-52 * s));
             break;
         }
 
@@ -749,9 +941,10 @@ export function drawWorldObject(
             const rawArt = rctx.museumSpots[spotNum] || null;
             const art = rawArt && rctx.isValidArtworkItem(rawArt) ? rawArt : null;
             const isNear = gridDistance(rctx.localX, rctx.localY, obj.x, obj.y) <= 2.9;
+            const isHovered = rctx.hoveredObjectId === obj.id;
 
-            drawIsoShadow(ctx, 'shadow_md', 0, 5);
-            drawCachedGlow(ctx, art ? 'gold' : isNear ? 'cyan' : 'violet', 0, 0, 38, 19, art ? 0.34 : isNear ? 0.34 : 0.18);
+            drawIsoShadow(ctx, 'shadow_sm', 0, 5, 0.68);
+            drawCachedGlow(ctx, art ? 'gold' : isNear || isHovered ? 'cyan' : 'violet', 0, 0, 34, 17, art ? 0.34 : isNear || isHovered ? 0.34 : 0.18);
 
             if (!drawIsoObjectSprite(ctx, 'museum_pedestal', 0, 0)) {
                 drawIsoPrism(ctx, 20, 10, 24, '#f7f5f0', '#ddd8cc', '#b8b1a3', '#d4af37');
@@ -772,30 +965,33 @@ export function drawWorldObject(
                 const cachedArtCanvas = rctx.getCachedPedestalArtworkCanvas(art);
                 const hoverBob = Math.sin(timeMs / 420 + spotNum) * 2;
                 if (cachedArtCanvas) {
-                    ctx.drawImage(cachedArtCanvas, -38, -102 + hoverBob, 76, 76);
+                    ctx.drawImage(cachedArtCanvas, -30, -86 + hoverBob, 60, 60);
                 }
-                const artistAvatarImg = rctx.getCachedAvatarImage(art.artistAvatarUrl || '/unicorn.png');
-                const badgeText = `${art.artType === '3d' ? '🧱' : '🎨'} @${art.artistUsername}${art.likes.length > 0 ? ` ❤️${art.likes.length}` : ''}`;
-                ctx.font = 'bold 9px "MS Sans Serif", Tahoma, sans-serif';
-                const textW = ctx.measureText(badgeText).width;
-                const iconPad = artistAvatarImg ? 15 : 0;
-                const bw = Math.max(60, textW + 12 + iconPad);
-                const by = -112 + hoverBob;
-                ctx.fillStyle = isNear ? 'rgba(26, 15, 54, 0.95)' : 'rgba(12, 10, 24, 0.86)';
-                ctx.fillRect(-bw / 2, by, bw, 16);
-                ctx.strokeStyle = isNear ? '#00e5ff' : '#ffd700';
-                ctx.lineWidth = isNear ? 1.5 : 1;
-                ctx.strokeRect(-bw / 2, by, bw, 16);
-                if (artistAvatarImg) {
-                    ctx.drawImage(artistAvatarImg, -bw / 2 + 3, by + 1, 14, 14);
+                // Proximity / hover-only artist badge keeps gallery clean & zero-overlap!
+                if (isNear || isHovered) {
+                    const artistAvatarImg = rctx.getCachedAvatarImage(art.artistAvatarUrl || '/unicorn.png');
+                    const badgeText = `${art.artType === '3d' ? '🧱' : '🎨'} @${art.artistUsername}${art.likes.length > 0 ? ` ❤️${art.likes.length}` : ''}`;
+                    ctx.font = 'bold 9px "MS Sans Serif", Tahoma, sans-serif';
+                    const textW = ctx.measureText(badgeText).width;
+                    const iconPad = artistAvatarImg ? 15 : 0;
+                    const bw = Math.max(60, textW + 12 + iconPad);
+                    const by = -104 + hoverBob;
+                    ctx.fillStyle = isNear || isHovered ? 'rgba(26, 15, 54, 0.95)' : 'rgba(12, 10, 24, 0.86)';
+                    ctx.fillRect(-bw / 2, by, bw, 16);
+                    ctx.strokeStyle = isNear || isHovered ? '#00e5ff' : '#ffd700';
+                    ctx.lineWidth = isNear || isHovered ? 1.5 : 1;
+                    ctx.strokeRect(-bw / 2, by, bw, 16);
+                    if (artistAvatarImg) {
+                        ctx.drawImage(artistAvatarImg, -bw / 2 + 3, by + 1, 14, 14);
+                    }
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillText(badgeText, iconPad / 2, by + 11);
                 }
-                ctx.fillStyle = '#ffffff';
-                ctx.fillText(badgeText, iconPad / 2, by + 11);
             } else {
                 const bob = Math.sin(timeMs / 280 + spotNum) * 3.5;
                 ctx.save();
                 ctx.translate(0, -46 + bob);
-                ctx.fillStyle = isNear ? 'rgba(0, 229, 255, 0.88)' : 'rgba(255, 215, 0, 0.68)';
+                ctx.fillStyle = isNear || isHovered ? 'rgba(0, 229, 255, 0.88)' : 'rgba(255, 215, 0, 0.68)';
                 ctx.beginPath();
                 ctx.moveTo(0, -10);
                 ctx.lineTo(8, 0);
@@ -809,9 +1005,9 @@ export function drawWorldObject(
                 ctx.restore();
 
                 ctx.font = 'bold 8px monospace';
-                ctx.fillStyle = isNear ? '#00ffff' : '#ffe082';
+                ctx.fillStyle = isNear || isHovered ? '#00ffff' : '#ffe082';
                 ctx.textAlign = 'center';
-                ctx.fillText(isNear ? `✨ #${spotNum} [E]` : `#${spotNum}`, 0, -64 + bob);
+                ctx.fillText(isNear || isHovered ? `✨ #${spotNum} [E]` : `#${spotNum}`, 0, -64 + bob);
             }
             break;
         }

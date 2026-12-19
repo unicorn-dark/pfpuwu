@@ -4,6 +4,8 @@
  * dancefloor bounds for Club Neon DJ.
  */
 
+import { CLUB_NEON_BOUNDS } from '../isometric/stationRegistry';
+
 export const NEON_DROP_COST = 250;
 export const NEON_DROP_DURATION_MS = 15_000;
 export const DJ_TIP_AMOUNT = 50;
@@ -119,5 +121,6 @@ export function clampTempoRatio(ratio: number): number {
 }
 
 export function isPointOnDancefloor(x: number, y: number): boolean {
-    return x >= 7 && x <= 14.5 && y >= 1 && y <= 5.5;
+    const z = CLUB_NEON_BOUNDS.activeZone;
+    return x >= z.minX && x <= z.maxX && y >= z.minY && y <= z.maxY;
 }

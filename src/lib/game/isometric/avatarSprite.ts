@@ -4,7 +4,8 @@
  * walk cycle animations, 6 distinct dance moves, speech bubbles, PTT voice ripples, and name tags.
  */
 
-import { gridToScreen, type IsoDirection } from './isoMath';
+import { gridToScreen, snapPx, type IsoDirection } from './isoMath';
+import { getVisualElevationPx, type WorldZone } from './stationRegistry';
 import { decodeAvatarTraitsUrl, getTraitLayerPaths } from '$lib/utils/avatar';
 import { getCachedTraitImage } from '$lib/utils/traits';
 
@@ -352,15 +353,15 @@ export function renderPlayerAvatar(
     cameraY: number,
     canvasW: number,
     canvasH: number,
-    isLocalPlayer: boolean
+    isLocalPlayer: boolean,
+    zone: WorldZone = 'casino',
+    dpr = 1,
+    compactTag = false
 ) {
     const screen = gridToScreen(player.x, player.y, 0, cameraX, cameraY, canvasW, canvasH);
-    const sx = Math.round(screen.x);
-    const sy = Math.round(screen.y);
-
-    if (sx < -120 || sx > canvasW + 120 || sy < -120 || sy > canvasH + 140) {
-        return;
-    }
+    const elevPx = getVisualElevationPx(zone, player.x, player.y, false);
+    const sx = snapPx(screen.x, dpr);
+    const sy = snapPx(screen.y + elevPx, dpr);
 
     ctx.save();
     ctx.translate(sx, sy);
@@ -372,18 +373,18 @@ export function renderPlayerAvatar(
         ctx.strokeStyle = 'rgba(0, 255, 255, 0.78)';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.ellipse(0, 3, 20 + ringPulse, 10 + ringPulse * 0.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 3, 17 + ringPulse, 8.5 + ringPulse * 0.5, 0, 0, Math.PI * 2);
         ctx.stroke();
     } else if (player.isHouseDealer) {
         ctx.strokeStyle = 'rgba(255, 215, 0, 0.75)';
         ctx.lineWidth = 1.8;
         ctx.beginPath();
-        ctx.ellipse(0, 3, 19, 9.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 3, 17, 8.5, 0, 0, Math.PI * 2);
         ctx.stroke();
     }
     ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
     ctx.beginPath();
-    ctx.ellipse(0, 3, 16, 8, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 3, 14, 7, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
@@ -458,7 +459,7 @@ export function renderPlayerAvatar(
     ctx.rotate(tiltAngle);
     ctx.scale(scaleX, scaleY);
 
-    const AVATAR_SIZE = 62;
+    const AVATAR_SIZE = 60;
     if (drawable) {
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(drawable, -AVATAR_SIZE / 2, -AVATAR_SIZE + 5, AVATAR_SIZE, AVATAR_SIZE);
@@ -503,11 +504,14 @@ export function renderPlayerAvatar(
             ? rawUser
             : '@' + rawUser);
 
-    ctx.font = 'bold 11px "MS Sans Serif", Tahoma, Arial, sans-serif';
+    ctx.font = compactTag
+        ? 'bold 9.5px "MS Sans Serif", Tahoma, Arial, sans-serif'
+        : 'bold 11px "MS Sans Serif", Tahoma, Arial, sans-serif';
     const textMetrics = ctx.measureText(tagText);
-    const tagW = textMetrics.width + 14;
-    const tagH = 17;
+    const tagW = textMetrics.width + (compactTag ? 10 : 14);
+    const tagH = compactTag ? 13 : 17;
 
+    if (compactTag) ctx.globalAlpha = 0.68;
     ctx.fillStyle = player.isHouseDealer
         ? 'rgba(45, 10, 65, 0.92)'
         : isLocalPlayer
@@ -520,7 +524,7 @@ export function renderPlayerAvatar(
         : isLocalPlayer
           ? '#00ffff'
           : '#a0a0b8';
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = compactTag ? 0.9 : 1.2;
     ctx.strokeRect(-tagW / 2, tagY - tagH, tagW, tagH);
 
     ctx.fillStyle = player.isHouseDealer ? '#ffd700' : isLocalPlayer ? '#ffff80' : '#ffffff';

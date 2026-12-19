@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { WorldSimulation } from '$lib/game/isometric/worldSimulation';
-import { CASINO_STATIONS } from '$lib/game/isometric/stationRegistry';
+import { CASINO_STATIONS, ZONE_SPAWNS } from '$lib/game/isometric/stationRegistry';
 
 describe('WorldSimulation discrete HUD emission', () => {
     it('emits onHudChange only when zone, station, prompt, zone name, or dancing changes', () => {
@@ -8,16 +8,16 @@ describe('WorldSimulation discrete HUD emission', () => {
         const onHudChange = vi.fn();
         sim.onHudChange = onHudChange;
 
-        // Initial spawn at (11,11) inside Casino Lounge matches initial lastHud -> 0 emissions
+        // Initial spawn inside Casino matches initial lastHud -> 0 emissions
         expect(sim.emitHudIfChanged()).toBe(false);
         expect(onHudChange).toHaveBeenCalledTimes(0);
 
         // Walk slightly within the same Casino sub-district away from stations -> 0 emissions
-        sim.x = 11.2;
-        sim.y = 11.3;
+        sim.x = ZONE_SPAWNS.casino.x + 0.2;
+        sim.y = ZONE_SPAWNS.casino.y + 0.3;
         expect(sim.emitHudIfChanged()).toBe(false);
-        sim.x = 11.4;
-        sim.y = 11.1;
+        sim.x = ZONE_SPAWNS.casino.x + 0.4;
+        sim.y = ZONE_SPAWNS.casino.y + 0.1;
         expect(sim.emitHudIfChanged()).toBe(false);
         expect(onHudChange).toHaveBeenCalledTimes(0);
 

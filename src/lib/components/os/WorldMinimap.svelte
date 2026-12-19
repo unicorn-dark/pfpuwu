@@ -23,6 +23,7 @@
         x: number;
         y: number;
         zone: WorldZone;
+        layoutVersion?: number;
     }
 
     let {
@@ -33,6 +34,7 @@
         containerHeight,
         zoneCounts,
         remotePlayers = [],
+        getRemotePlayers,
         isDjLive = false,
         openDojoPvpCount = 0,
         museumExhibitCount = 0,
@@ -40,6 +42,7 @@
         isSuspended = false,
         onToggleAtlas,
         onSetZoom,
+        onStepZoom,
         onTeleport,
         onWalkTo,
         onJoinPlayer
@@ -51,6 +54,7 @@
         containerHeight: number;
         zoneCounts: { casino: number; forest: number; museum: number };
         remotePlayers?: AtlasPlayer[];
+        getRemotePlayers?: () => AtlasPlayer[];
         isDjLive?: boolean;
         openDojoPvpCount?: number;
         museumExhibitCount?: number;
@@ -58,6 +62,7 @@
         isSuspended?: boolean;
         onToggleAtlas: (open: boolean) => void;
         onSetZoom: (z: number) => void;
+        onStepZoom?: (dir: -1 | 1) => void;
         onTeleport: (x: number, y: number, label: string, zone: WorldZone) => void;
         onWalkTo: (x: number, y: number) => void;
         onJoinPlayer: (p: AtlasPlayer) => void;
@@ -69,17 +74,25 @@
     let userCollapsedOverride = $state<boolean | null>(null);
     let radarIntervalId: number | null = null;
 
-    const RADAR_W = 112;
-    const RADAR_H = 74;
+    const RADAR_W = 136;
+    const RADAR_H = 88;
     const ATLAS_W = 360;
     const ATLAS_H = 216;
 
-    const isWideEnough = $derived(containerWidth >= 840 && containerHeight >= 520);
+    const isWideEnough = $derived(containerWidth >= 1060 && containerHeight >= 560);
     const isRadarExpanded = $derived(
         userCollapsedOverride !== null ? !userCollapsedOverride : isWideEnough
     );
 
     const staticRadarBases = new Map<string, HTMLCanvasElement>();
+
+    function getLivePeers(): AtlasPlayer[] {
+        return getRemotePlayers ? getRemotePlayers() : remotePlayers;
+    }
+
+    function getCanvasDpr(): number {
+        return typeof window === "undefined" ? 1 : Math.min(2, window.devicePixelRatio || 1);
+    }
 
     $effect(() => {
         if (isAtlasOpen) {
@@ -162,20 +175,21 @@
         };
     }
 
-    function getStaticZoneBase(zone: WorldZone, w: number, h: number): HTMLCanvasElement | null {
+    function getStaticZoneBase(zone: WorldZone, w: number, h: number, dpr = 1): HTMLCanvasElement | null {
         if (typeof document === "undefined") return null;
-        const key = `${zone}:${w}x${h}`;
+        const size = getZoneMapSize(zone);
+        const key = `${zone}:${size}:${w}x${h}:${dpr}`;
         const existing = staticRadarBases.get(key);
         if (existing) return existing;
 
         const c = document.createElement("canvas");
-        c.width = w;
-        c.height = h;
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
         const ctx = c.getContext("2d");
         if (!ctx) return null;
+        ctx.scale(dpr, dpr);
 
         const tiles = getTilesForZone(zone);
-        const size = getZoneMapSize(zone);
 
         ctx.clearRect(0, 0, w, h);
         // Subtle diamond backing frame
@@ -227,12 +241,20 @@
 
     function drawRadarOverlay() {
         if (!radarCanvas || !isRadarExpanded || isSuspended) return;
+        const dpr = getCanvasDpr();
+        const bw = Math.round(RADAR_W * dpr);
+        const bh = Math.round(RADAR_H * dpr);
+        if (radarCanvas.width !== bw || radarCanvas.height !== bh) {
+            radarCanvas.width = bw;
+            radarCanvas.height = bh;
+        }
         const ctx = radarCanvas.getContext("2d");
         if (!ctx) return;
 
-        const base = getStaticZoneBase(currentZone, RADAR_W, RADAR_H);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const base = getStaticZoneBase(currentZone, RADAR_W, RADAR_H, dpr);
         ctx.clearRect(0, 0, RADAR_W, RADAR_H);
-        if (base) ctx.drawImage(base, 0, 0);
+        if (base) ctx.drawImage(base, 0, 0, RADAR_W, RADAR_H);
 
         const size = getZoneMapSize(currentZone);
         const now = performance.now();
@@ -247,10 +269,13 @@
             ctx.fill();
         }
 
-        // Same-zone remote peers
-        for (const peer of remotePlayers) {
+        // Same-zone live remote peers (clamped inside diamond)
+        const peers = getLivePeers();
+        for (const peer of peers) {
             if (peer.zone !== currentZone) continue;
-            const p = projectDiamond(peer.x, peer.y, size, RADAR_W, RADAR_H);
+            const px = Math.max(0, Math.min(size, peer.x));
+            const py = Math.max(0, Math.min(size, peer.y));
+            const p = projectDiamond(px, py, size, RADAR_W, RADAR_H);
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(p.px - 1.5, p.py - 1.5, 3, 3);
         }
@@ -272,12 +297,20 @@
 
     function drawAtlasMap() {
         if (!atlasCanvas || !isAtlasOpen) return;
+        const dpr = getCanvasDpr();
+        const bw = Math.round(ATLAS_W * dpr);
+        const bh = Math.round(ATLAS_H * dpr);
+        if (atlasCanvas.width !== bw || atlasCanvas.height !== bh) {
+            atlasCanvas.width = bw;
+            atlasCanvas.height = bh;
+        }
         const ctx = atlasCanvas.getContext("2d");
         if (!ctx) return;
 
-        const base = getStaticZoneBase(atlasZone, ATLAS_W, ATLAS_H);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const base = getStaticZoneBase(atlasZone, ATLAS_W, ATLAS_H, dpr);
         ctx.clearRect(0, 0, ATLAS_W, ATLAS_H);
-        if (base) ctx.drawImage(base, 0, 0);
+        if (base) ctx.drawImage(base, 0, 0, ATLAS_W, ATLAS_H);
 
         const size = getZoneMapSize(atlasZone);
         const pins = getStationMapPins(atlasZone);
@@ -298,9 +331,10 @@
         }
 
         // Players in viewed atlas zone
-        for (const peer of remotePlayers) {
+        const peers = getLivePeers();
+        for (const peer of peers) {
             if (peer.zone !== atlasZone) continue;
-            const p = projectDiamond(peer.x, peer.y, size, ATLAS_W, ATLAS_H);
+            const p = projectDiamond(Math.max(0, Math.min(size, peer.x)), Math.max(0, Math.min(size, peer.y)), size, ATLAS_W, ATLAS_H);
             ctx.fillStyle = "#00ff88";
             ctx.beginPath();
             ctx.arc(p.px, p.py, 3.2, 0, Math.PI * 2);
@@ -328,18 +362,27 @@
         const px = ((e.clientX - rect.left) / rect.width) * ATLAS_W;
         const py = ((e.clientY - rect.top) / rect.height) * ATLAS_H;
         const size = getZoneMapSize(atlasZone);
-        const { gx, gy } = unprojectDiamond(px, py, size, ATLAS_W, ATLAS_H);
-        if (gx < 1 || gy < 1 || gx >= size - 1 || gy >= size - 1) return;
 
-        // Check if user clicked close to a POI pin first
+        // Pin-first nearest picking in CSS px BEFORE floor bounds check (so North-wall pins never drop top clicks!)
         const pins = getStationMapPins(atlasZone);
+        let bestPin = null;
+        let bestPinDist = 11;
         for (const pin of pins) {
-            if (Math.hypot(gx - pin.x, gy - pin.y) <= 1.6) {
-                onToggleAtlas(false);
-                onTeleport(pin.teleportX, pin.teleportY, pin.label, pin.zone);
-                return;
+            const pp = projectDiamond(pin.x, pin.y, size, ATLAS_W, ATLAS_H);
+            const d = Math.hypot(px - pp.px, py - pp.py);
+            if (d <= bestPinDist) {
+                bestPinDist = d;
+                bestPin = pin;
             }
         }
+        if (bestPin) {
+            onToggleAtlas(false);
+            onTeleport(bestPin.teleportX, bestPin.teleportY, bestPin.label, bestPin.zone);
+            return;
+        }
+
+        const { gx, gy } = unprojectDiamond(px, py, size, ATLAS_W, ATLAS_H);
+        if (gx < 1 || gy < 1 || gx >= size - 1 || gy >= size - 1) return;
 
         onToggleAtlas(false);
         if (atlasZone === currentZone) {
@@ -410,9 +453,9 @@
                 title="Click to open 3-Zone Visual Atlas (M)"
             ></canvas>
             <div class="radar-footer">
-                <button type="button" class="rf-btn" onclick={() => onSetZoom(cameraZoom - 0.1)} title="Zoom Out">−</button>
+                <button type="button" class="rf-btn" onclick={() => (onStepZoom ? onStepZoom(-1) : onSetZoom(cameraZoom - 0.25))} title="Zoom Out">−</button>
                 <button type="button" class="rf-zoom" onclick={() => onSetZoom(1.0)} title="Reset Zoom">{Math.round(cameraZoom * 100)}%</button>
-                <button type="button" class="rf-btn" onclick={() => onSetZoom(cameraZoom + 0.1)} title="Zoom In">+</button>
+                <button type="button" class="rf-btn" onclick={() => (onStepZoom ? onStepZoom(1) : onSetZoom(cameraZoom + 0.25))} title="Zoom In">+</button>
                 <button type="button" class="rf-btn" onclick={() => onToggleAtlas(true)} title="Open Atlas (M)">⤢</button>
                 <button type="button" class="rf-btn" onclick={() => (userCollapsedOverride = true)} title="Collapse Radar">–</button>
             </div>
@@ -585,7 +628,7 @@
     }
 
     .radar-card {
-        width: 118px;
+        width: 142px;
         padding: 3px;
         background: rgba(8, 12, 36, 0.88);
         border: 1px solid rgba(0, 229, 255, 0.55);
@@ -596,11 +639,10 @@
     }
 
     .radar-canvas {
-        width: 112px;
-        height: 74px;
+        width: 136px;
+        height: 88px;
         display: block;
         cursor: pointer;
-        image-rendering: pixelated;
     }
 
     .radar-footer {
@@ -826,13 +868,16 @@
         padding: 4px;
     }
 
+    @container mmo (max-width: 1060px) {
+        .zc-name {
+            display: none;
+        }
+    }
+
     @container mmo (max-width: 780px) {
         .hud-zone-strip {
             top: 40px;
             height: 24px;
-        }
-        .zc-name {
-            display: none;
         }
         .hud-radar-dock {
             top: 40px;

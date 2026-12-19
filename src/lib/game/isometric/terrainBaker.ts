@@ -14,13 +14,26 @@
  */
 
 import { TILE_WIDTH, TILE_HEIGHT } from './isoMath';
-import { getZoneMapSize, isPortalWallGap, type WorldZone } from './stationRegistry';
-import { TileType } from './worldMap';
+import {
+    CLUB_NEON_BOUNDS,
+    FLOOR_LIGHT_POOLS,
+    WALL_FASCIA_SIGNS,
+    ZONE_WALL_HEIGHTS,
+    getVisualElevationPx,
+    getZoneMapSize,
+    isPortalWallGap,
+    type WorldZone
+} from './stationRegistry';
+import { TileType, type ColliderPrimitive } from './worldMap';
 
-export const STATIC_FLOOR_PAD_X = TILE_WIDTH * 2;
-export const STATIC_FLOOR_PAD_Y = 152; // Room for 58px cutaway walls + frieze/signage with zero clipping
+export const STATIC_FLOOR_PAD_X = TILE_WIDTH; // 64px each side
+export const STATIC_FLOOR_PAD_BOTTOM = 64; // 28px island skirt + 16px tile + 20px margin
 export const CUTAWAY_WALL_HEIGHT = 58;
 export const ISLAND_SKIRT_HEIGHT = 28;
+
+export function getStaticFloorPadTop(zone: WorldZone): number {
+    return zone === 'casino' ? 156 : 112;
+}
 
 interface PatternPalette {
     felt: CanvasPattern | null;
@@ -168,8 +181,10 @@ function drawStaticFloorTile(
     const sTile = getTile(tiles, x, y + 1, size);
     const eTile = getTile(tiles, x + 1, y, size);
 
-    // Visual-only elevation for raised DJ Dais in Casino (y<=2, x in 8..13)
-    const isDjDais = zone === 'casino' && y >= 1 && y <= 3 && x >= 8 && x <= 13;
+    // Visual-only elevation for raised DJ Dais in Casino (y: 1..2, x: 9..14 ONLY!)
+    const dais = CLUB_NEON_BOUNDS.dais;
+    const isDjDais =
+        zone === 'casino' && y >= dais.minY && y <= dais.maxY && x >= dais.minX && x <= dais.maxX;
     const raiseY = isDjDais ? -4 : 0;
     const dy = sy + raiseY;
 
@@ -205,9 +220,9 @@ function drawStaticFloorTile(
         return;
     }
 
-    // If raised DJ dais edge faces S or E lower tile, paint crisp glowing riser lip
+    // Paint crisp glowing riser lips along BOTH SW (y === dais.maxY) AND SE (x === dais.maxX) edges
     if (isDjDais) {
-        if (sTile !== TileType.CHECKER_LIGHT && sTile !== TileType.CHECKER_DARK && sTile !== TileType.CARPET_TEAL && sTile !== TileType.VIP_WALKWAY || y === 3) {
+        if (y === dais.maxY) {
             ctx.fillStyle = '#141129';
             ctx.beginPath();
             ctx.moveTo(sx - TILE_WIDTH / 2, dy);
@@ -216,11 +231,11 @@ function drawStaticFloorTile(
             ctx.lineTo(sx - TILE_WIDTH / 2, sy);
             ctx.closePath();
             ctx.fill();
-            ctx.strokeStyle = 'rgba(0, 229, 255, 0.7)';
-            ctx.lineWidth = 1;
+            ctx.strokeStyle = 'rgba(0, 229, 255, 0.78)';
+            ctx.lineWidth = 1.2;
             ctx.stroke();
         }
-        if (x === 13) {
+        if (x === dais.maxX) {
             ctx.fillStyle = '#0d0b1e';
             ctx.beginPath();
             ctx.moveTo(sx + TILE_WIDTH / 2, dy);
@@ -229,8 +244,8 @@ function drawStaticFloorTile(
             ctx.lineTo(sx + TILE_WIDTH / 2, sy);
             ctx.closePath();
             ctx.fill();
-            ctx.strokeStyle = 'rgba(255, 0, 170, 0.65)';
-            ctx.lineWidth = 1;
+            ctx.strokeStyle = 'rgba(255, 0, 170, 0.72)';
+            ctx.lineWidth = 1.2;
             ctx.stroke();
         }
     }
@@ -394,7 +409,7 @@ function drawCutawayWallSegment(
     idx: number,
     isPortalGap: boolean
 ) {
-    const h = isPortalGap ? 14 : zone === 'forest' ? 28 : CUTAWAY_WALL_HEIGHT;
+    const h = isPortalGap ? 14 : ZONE_WALL_HEIGHTS[zone];
     const capH = 6;
     const topCol =
         zone === 'museum' ? '#e8e2d5' : zone === 'forest' ? '#5c3c24' : '#322654';
@@ -535,14 +550,14 @@ function drawWallFasciaSign(
     text: string,
     accent: string,
     bg: string,
-    wallHeight = CUTAWAY_WALL_HEIGHT
+    signYOffset: number
 ) {
     const pos =
         edge === 'north'
             ? tileCenter(tileCoord, 0, originX, originY)
             : tileCenter(0, tileCoord, originX, originY);
     const sx = edge === 'north' ? pos.sx - 12 : pos.sx + 12;
-    const sy = pos.sy - wallHeight * 0.56;
+    const sy = pos.sy - signYOffset;
 
     ctx.save();
     ctx.translate(sx, sy);
@@ -588,17 +603,56 @@ function bakeFloorLightPool(
     ctx.restore();
 }
 
+function bakeColliderPlinth(
+    ctx: CanvasRenderingContext2D,
+    c: ColliderPrimitive,
+    originX: number,
+    originY: number,
+    zone: WorldZone
+) {
+    if (c.kind === 'circle' || c.id.includes('pond') || c.id.includes('tree-') || c.id.includes('sakura') || c.id.includes('pine')) {
+        return;
+    }
+    const cx = (c.minX + c.maxX) / 2;
+    const cy = (c.minY + c.maxY) / 2;
+    const elev = getVisualElevationPx(zone, cx, cy, true);
+    const proj = (gx: number, gy: number) => ({
+        sx: (gx - gy) * (TILE_WIDTH / 2) + originX,
+        sy: (gx + gy) * (TILE_HEIGHT / 2) + originY + elev
+    });
+    const p0 = proj(c.minX, c.minY);
+    const p1 = proj(c.maxX, c.minY);
+    const p2 = proj(c.maxX, c.maxY);
+    const p3 = proj(c.minX, c.maxY);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(p0.sx, p0.sy);
+    ctx.lineTo(p1.sx, p1.sy);
+    ctx.lineTo(p2.sx, p2.sy);
+    ctx.lineTo(p3.sx, p3.sy);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    ctx.fill();
+    ctx.strokeStyle = zone === 'museum' ? 'rgba(90, 72, 42, 0.28)' : 'rgba(255, 255, 255, 0.10)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+}
+
 export function bakeStaticZoneFloor(
     zone: WorldZone,
-    tiles: number[][]
+    tiles: number[][],
+    colliders: ColliderPrimitive[] = []
 ): { canvas: HTMLCanvasElement; originX: number; originY: number; width: number; height: number } | null {
     if (typeof document === 'undefined') return null;
 
     const size = getZoneMapSize(zone);
+    const padTop = getStaticFloorPadTop(zone);
     const width = size * TILE_WIDTH + STATIC_FLOOR_PAD_X * 2;
-    const height = size * TILE_HEIGHT + STATIC_FLOOR_PAD_Y * 2;
+    const height = size * TILE_HEIGHT + padTop + STATIC_FLOOR_PAD_BOTTOM;
     const originX = width / 2;
-    const originY = STATIC_FLOOR_PAD_Y;
+    const originY = padTop;
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -684,20 +738,39 @@ export function bakeStaticZoneFloor(
         }
     }
 
-    // 3. Soft Static Ambient Occlusion Strip along Inner N (y=1) and W (x=1) Wall Bases
+    // 3. Soft Feathered Wall-Foot Ambient Occlusion Strip along Inner N (y=1) and W (x=1) Edges
     ctx.save();
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
     for (let x = 1; x < size - 1; x++) {
+        const elev = getVisualElevationPx(zone, x, 1, true);
         const { sx, sy } = tileCenter(x, 1, originX, originY);
-        traceDiamond(ctx, sx, sy, 0);
+        const topY = sy + elev - TILE_HEIGHT / 2;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.20)';
+        ctx.beginPath();
+        ctx.moveTo(sx - TILE_WIDTH / 2, sy + elev);
+        ctx.lineTo(sx, topY);
+        ctx.lineTo(sx + 10, topY + 5);
+        ctx.lineTo(sx - TILE_WIDTH / 2 + 10, sy + elev + 5);
+        ctx.closePath();
         ctx.fill();
     }
     for (let y = 1; y < size - 1; y++) {
         const { sx, sy } = tileCenter(1, y, originX, originY);
-        traceDiamond(ctx, sx, sy, 0);
+        const topY = sy - TILE_HEIGHT / 2;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+        ctx.beginPath();
+        ctx.moveTo(sx, topY);
+        ctx.lineTo(sx + TILE_WIDTH / 2, sy);
+        ctx.lineTo(sx + TILE_WIDTH / 2 - 10, sy + 5);
+        ctx.lineTo(sx - 10, topY + 5);
+        ctx.closePath();
         ctx.fill();
     }
     ctx.restore();
+
+    // 3.5 Subtle baked solid-footprint plinth outlines (communicates walkability clearly!)
+    for (let i = 0; i < colliders.length; i++) {
+        bakeColliderPlinth(ctx, colliders[i], originX, originY, zone);
+    }
 
     // 4. Habbo-Style Cutaway Perimeter Walls along N (y === 0) & W (x === 0) Edges
     for (let x = 0; x < size; x++) {
@@ -711,38 +784,25 @@ export function bakeStaticZoneFloor(
         drawCutawayWallSegment(ctx, 'west', sx, sy, zone, y, gap);
     }
 
-    // 5. Recessed Architectural District Signage flush on wall planes (replaces giant banners!)
-    if (zone === 'casino') {
-        drawWallFasciaSign(ctx, 'north', 10.5, originX, originY, 'CLUB NEON', '#00ffff', '#0e0a21');
-        drawWallFasciaSign(ctx, 'north', 17.5, originX, originY, 'ARCADE', '#00ff88', '#0a1f1b');
-        drawWallFasciaSign(ctx, 'west', 5.5, originX, originY, 'UWU ROYALE', '#ffd700', '#1d122e');
-        drawWallFasciaSign(ctx, 'west', 15.5, originX, originY, '← MUSEUM', '#e0b0ff', '#1e1033');
-    } else if (zone === 'forest') {
-        drawWallFasciaSign(ctx, 'north', 9.5, originX, originY, 'SAKURA PARK', '#ff9ecb', '#241428', 28);
-        drawWallFasciaSign(ctx, 'west', 13.5, originX, originY, '← CASINO', '#00e5ff', '#10242c', 28);
-    } else {
-        drawWallFasciaSign(ctx, 'north', 10.5, originX, originY, 'GRAND ART MUSEUM', '#ffd700', '#2b1e42');
-        drawWallFasciaSign(ctx, 'west', 10.5, originX, originY, 'RENAISSANCE • VOXEL', '#ffe57f', '#241938');
+    // 5. Recessed Architectural District Signage flush on wall planes (single source: WALL_FASCIA_SIGNS)
+    for (const sign of WALL_FASCIA_SIGNS[zone]) {
+        drawWallFasciaSign(
+            ctx,
+            sign.wall,
+            sign.tileCoord,
+            originX,
+            originY,
+            sign.text,
+            sign.accent,
+            sign.bg,
+            sign.signYOffset
+        );
     }
 
-    // 6. Baked Warm/Neon Floor Light Pools under Hero Zones
-    if (zone === 'casino') {
-        const djPos = tileCenter(10.5, 2.5, originX, originY);
-        bakeFloorLightPool(ctx, djPos.sx, djPos.sy, 170, 85, 'rgba(0, 229, 255, 0.16)');
-        const fntPos = tileCenter(10.5, 17.5, originX, originY);
-        bakeFloorLightPool(ctx, fntPos.sx, fntPos.sy, 130, 65, 'rgba(64, 212, 255, 0.16)');
-        const slotPos = tileCenter(13.5, 13.0, originX, originY);
-        bakeFloorLightPool(ctx, slotPos.sx, slotPos.sy, 120, 60, 'rgba(255, 215, 0, 0.14)');
-        const arcPos = tileCenter(18.0, 7.0, originX, originY);
-        bakeFloorLightPool(ctx, arcPos.sx, arcPos.sy, 120, 60, 'rgba(255, 0, 170, 0.14)');
-    } else if (zone === 'forest') {
-        const firePos = tileCenter(9.5, 9.5, originX, originY);
-        bakeFloorLightPool(ctx, firePos.sx, firePos.sy, 150, 75, 'rgba(255, 145, 0, 0.20)');
-        const shrinePos = tileCenter(14.0, 14.0, originX, originY);
-        bakeFloorLightPool(ctx, shrinePos.sx, shrinePos.sy, 140, 70, 'rgba(105, 240, 174, 0.16)');
-    } else {
-        const rotPos = tileCenter(10.5, 10.5, originX, originY);
-        bakeFloorLightPool(ctx, rotPos.sx, rotPos.sy, 180, 90, 'rgba(255, 232, 163, 0.22)');
+    // 6. Baked Warm/Neon Floor Light Pools under Hero Zones (single source: FLOOR_LIGHT_POOLS)
+    for (const pool of FLOOR_LIGHT_POOLS[zone]) {
+        const pt = tileCenter(pool.x - 0.5, pool.y - 0.5, originX, originY);
+        bakeFloorLightPool(ctx, pt.sx, pt.sy, pool.rx, pool.ry, pool.color);
     }
 
     return { canvas, originX, originY, width, height };

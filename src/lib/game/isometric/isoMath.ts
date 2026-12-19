@@ -93,24 +93,18 @@ export function clamp(val: number, min: number, max: number): number {
     return Math.max(min, Math.min(max, val));
 }
 
+export function snapPx(val: number, dpr = 1): number {
+    return Math.round(val * dpr) / dpr;
+}
+
 /**
- * Determines 4-way isometric direction from vector (dx, dy)
+ * Determines 4-way isometric direction from vector (dx, dy) with symmetric 90° sectors.
  */
 export function getIsoDirection(dx: number, dy: number, fallback: IsoDirection = 'SE'): IsoDirection {
     if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return fallback;
 
-    // In grid space:
-    // +x is South-East
-    // +y is South-West
-    // -x is North-West
-    // -y is North-East
-    if (dx >= 0 && dy >= 0) {
-        return dx >= dy ? 'SE' : 'SW';
-    } else if (dx >= 0 && dy < 0) {
-        return 'NE';
-    } else if (dx < 0 && dy >= 0) {
-        return 'NW';
-    } else {
-        return Math.abs(dx) >= Math.abs(dy) ? 'NW' : 'NE';
+    if (Math.abs(dx) >= Math.abs(dy)) {
+        return dx >= 0 ? 'SE' : 'NW';
     }
+    return dy >= 0 ? 'SW' : 'NE';
 }

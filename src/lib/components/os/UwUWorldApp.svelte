@@ -19,6 +19,7 @@
         getIsoDirection,
         TILE_WIDTH,
         TILE_HEIGHT,
+        snapPx,
         type IsoDirection
     } from "$lib/game/isometric/isoMath";
     import {
@@ -34,17 +35,25 @@
         MUSEUM_OBJECTS,
         MUSEUM_COLLISION_MAP,
         MUSEUM_ANIMATED_TILE_COORDS,
+        PLAYER_COLLISION_RADIUS,
         StaticFloorCache,
+        TileType,
         drawRichIsometricTile,
         resolveMoveWithSliding,
+        type WorldObject,
         type WorldZone
     } from "$lib/game/isometric/worldMap";
     import {
         ZONE_SPAWNS,
         ZONE_META,
+        CLUB_NEON_BOUNDS,
+        ARCADE_CABINETS,
         CASINO_STATIONS,
         CASINO_DICE_SEATS,
+        FOREST_STATIONS,
+        FOREST_POND_BOUNDS,
         HOUSE_DEALERS,
+        getVisualElevationPx,
         getZoneMapSize,
         getPortalTransition,
         findStationAtTile,
@@ -54,7 +63,14 @@
         getHoverLabelForTile
     } from "$lib/game/isometric/stationRegistry";
     import { WorldSimulation, type ActiveStationId } from "$lib/game/isometric/worldSimulation";
-    import { drawWorldObject } from "$lib/game/isometric/worldRenderer";
+    import {
+        drawWorldObject,
+        drawClubNeonDropLasers,
+        drawKoiDockLanternPost,
+        getPropVisualRect,
+        getPropFadeAlpha,
+        clearPropFadeCache
+    } from "$lib/game/isometric/worldRenderer";
     import WorldMinimap from "./WorldMinimap.svelte";
     import { playPaperFlick, playPop } from "$lib/utils/audio";
     import {
@@ -208,7 +224,11 @@
     }
 
     let canvasElement: HTMLCanvasElement | null = $state(null);
+    let canvasWrapperElement: HTMLDivElement | null = $state(null);
     let containerElement: HTMLDivElement | null = $state(null);
+    let isDancingState = $state(false);
+    let lastDeltaSec = 1 / 60;
+    const ZOOM_PRESETS = [0.75, 1.0, 1.25, 1.5] as const;
 
     // Lazy-loaded Museum Studio Modal (3,657 lines split out until needed)
     let MuseumStudioModalComp = $state<any>(null);
@@ -295,9 +315,8 @@
     const synth = new RetroSynthesizer();
     const diceManager = new DiceDuelManager();
     const rouletteManager = new RouletteGameManager();
-    const floorCache = new StaticFloorCache();
-    const forestFloorCache = new StaticFloorCache();
-    const museumFloorCache = new StaticFloorCache();
+    // Single-active-zone floor cache (evicts previous zone backing canvas on switch -> -66% peak VRAM!)
+    const activeFloorCache = new StaticFloorCache();
 
     // Non-Reactive 60 FPS Simulation Container (zero Svelte DOM reconciliations while walking!)
     const sim = new WorldSimulation();
@@ -867,9 +886,10 @@
     });
 
     function spawnClubFloatEmoji(emoji: string) {
+        const dj = CLUB_NEON_BOUNDS.djCenter;
         clubFloatingReacts.push({
-            x: 10.5 + (Math.random() - 0.5) * 3.2,
-            y: 2.3 + (Math.random() - 0.5) * 1.1,
+            x: dj.x + (Math.random() - 0.5) * 3.6,
+            y: dj.y + 1.4 + (Math.random() - 0.5) * 1.1,
             emoji,
             bornMs: performance.now()
         });
@@ -1574,7 +1594,7 @@
             }
         };
         networkManager.onDiceSeatsUpdate = (seats) => {
-            diceManager.seats = seats;
+            diceManager.mergeRemoteSeats(seats);
             diceTick++;
             syncDiceReactiveState();
         };
@@ -1667,17 +1687,16 @@
             activeStation = snap.activeStation;
             nearbyPrompt = snap.nearbyPrompt;
             currentZoneName = snap.currentZoneName;
+            isDancingState = snap.isDancing;
             if (zoneChanged) {
                 showDistrictRibbon(snap.currentZoneName);
             }
         };
 
-        // Lazy-build zone floor caches: build only active Casino zone on mount
-        floorCache.build("casino");
+        // Lazy-build ONLY active zone floor cache on mount
+        activeFloorCache.build("casino");
         preloadIsoAssets(() => {
-            if (forestFloorCache.canvas) {
-                forestFloorCache.build("forest");
-            }
+            activeFloorCache.build(sim.zone);
         });
         initPersistentGraffitiCanvas();
         dealerAvatarSrc = getTransparentDealerDataUrl();
@@ -1702,9 +1721,9 @@
         sim.snapCamera(canvasWidth, canvasHeight);
         refreshZoneCounts();
 
-        if (typeof ResizeObserver !== "undefined" && containerElement) {
+        if (typeof ResizeObserver !== "undefined" && canvasWrapperElement) {
             resizeObserver = new ResizeObserver(() => updateCanvasDimensions());
-            resizeObserver.observe(containerElement);
+            resizeObserver.observe(canvasWrapperElement);
         }
         window.addEventListener("resize", updateCanvasDimensions);
         window.addEventListener("keydown", handleKeyDown);
@@ -1814,6 +1833,8 @@
         clubAudio.onBarCompleted = null;
         clubAudio.stop();
         synth.stop();
+        activeFloorCache.dispose();
+        clearPropFadeCache();
         diceManager.destroy();
         rouletteManager.destroy();
         voiceManager?.destroy();
@@ -1821,10 +1842,11 @@
     });
 
     function updateCanvasDimensions() {
-        if (!containerElement || !canvasElement) return;
-        const rect = containerElement.getBoundingClientRect();
+        const targetEl = canvasWrapperElement || containerElement;
+        if (!targetEl || !canvasElement) return;
+        const rect = targetEl.getBoundingClientRect();
         canvasWidth = Math.max(320, Math.floor(rect.width));
-        canvasHeight = Math.max(280, Math.floor(rect.height));
+        canvasHeight = Math.max(240, Math.floor(rect.height));
 
         // Cap DPR (1.5x mobile / 2x desktop) and share with renderScene so allocation matches transform
         const rawDpr = window.devicePixelRatio || 1;
@@ -1837,14 +1859,30 @@
     }
 
     function setCameraZoom(nextZoom: number) {
-        const clamped = Math.max(0.75, Math.min(1.4, Math.round(nextZoom * 20) / 20));
-        cameraZoom = clamped;
-        sim.cameraZoom = clamped;
+        let closest: number = ZOOM_PRESETS[1];
+        let bestDiff = Infinity;
+        for (const preset of ZOOM_PRESETS) {
+            const diff = Math.abs(preset - nextZoom);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                closest = preset;
+            }
+        }
+        cameraZoom = closest;
+        sim.cameraZoom = closest;
+    }
+
+    function stepCameraZoom(delta: -1 | 1) {
+        let idx = ZOOM_PRESETS.findIndex((p) => Math.abs(p - cameraZoom) < 0.01);
+        if (idx === -1) idx = 1;
+        const nextIdx = Math.max(0, Math.min(ZOOM_PRESETS.length - 1, idx + delta));
+        cameraZoom = ZOOM_PRESETS[nextIdx];
+        sim.cameraZoom = cameraZoom;
     }
 
     function handleCanvasWheel(e: WheelEvent) {
         e.preventDefault();
-        setCameraZoom(cameraZoom + (e.deltaY < 0 ? 0.08 : -0.08));
+        stepCameraZoom(e.deltaY < 0 ? 1 : -1);
     }
 
     function closeAllHudPopovers() {
@@ -1999,10 +2037,27 @@
         setDanceByIndex(currentDanceIndex);
     }
 
+    function stopDancing() {
+        sim.isDancing = false;
+        isDancingState = false;
+        networkManager?.broadcastPosition(
+            sim.x,
+            sim.y,
+            sim.dir,
+            sim.isWalking,
+            false,
+            isSpeaking,
+            DANCE_MOVES[currentDanceIndex].id,
+            true,
+            sim.zone
+        );
+    }
+
     function setDanceByIndex(idx: number) {
         currentDanceIndex = idx;
         const move = DANCE_MOVES[idx];
         sim.isDancing = true;
+        isDancingState = true;
         sim.danceMove = move.id;
         clubHype = applyHypeBoost(clubHype, 8);
         showToast(`✨ Dance Move: ${move.icon} ${move.label} (Keys 1-6)`, 2500);
@@ -2028,21 +2083,26 @@
     }
 
     function switchWorldZone(targetZone: WorldZone, spawnX: number, spawnY: number, notice?: string) {
-        const resolved = resolveMoveWithSliding(spawnX, spawnY, 0, 0, 0.22, targetZone);
+        const resolved = resolveMoveWithSliding(spawnX, spawnY, 0, 0, PLAYER_COLLISION_RADIUS, targetZone);
         sim.setZoneAndSpawn(targetZone, resolved.x, resolved.y, canvasWidth, canvasHeight);
+        sim.hoveredObjectId = null;
         currentZone = targetZone;
         activeStation = "none";
         openCasinoTable = null;
         openParkStation = null;
 
+        // Single-active-zone eviction releases previous backing canvas immediately
+        clearPropFadeCache();
+        if (activeFloorCache.zone !== targetZone) {
+            activeFloorCache.build(targetZone);
+        }
+
         if (targetZone === "forest") {
-            if (!forestFloorCache.canvas) forestFloorCache.build("forest");
             currentTrackId = 11;
             if (isMusicPlaying) clubAudio.playTrack(11);
             showDistrictRibbon("🌸 Sakura Park");
             if (notice) showToast(notice, 3500);
         } else if (targetZone === "museum") {
-            if (!museumFloorCache.canvas) museumFloorCache.build("museum");
             currentTrackId = 10;
             if (isMusicPlaying) clubAudio.playTrack(10);
             loadMuseumState(myUsername).then((mState) => {
@@ -2086,7 +2146,7 @@
             switchWorldZone(targetZone, gx, gy, `⚡ Teleported to ${zoneTitle}!`);
             return;
         }
-        const resolved = resolveMoveWithSliding(gx, gy, 0, 0, 0.22, sim.zone);
+        const resolved = resolveMoveWithSliding(gx, gy, 0, 0, PLAYER_COLLISION_RADIUS, sim.zone);
         sim.x = resolved.x;
         sim.y = resolved.y;
         sim.clearWaypoints();
@@ -2115,7 +2175,7 @@
                 return;
             }
             if (nearest.id === "arcade") {
-                openArcadeModal(sim.x >= 18.5 ? "breaker" : "snake");
+                openArcadeModal(sim.x >= CASINO_STATIONS.arcade.x ? "breaker" : "snake");
                 return;
             }
             if (nearest.id === "graffiti") {
@@ -2341,7 +2401,7 @@
                 x: sim.x,
                 y: sim.y
             },
-            ...(networkManager?.getRemotePlayers() || [])
+            ...(networkManager?.getRemotePlayers("casino") || [])
         ];
         diceManager.updateOccupants(allPlayers, myId);
         diceTick++;
@@ -2911,7 +2971,7 @@
     // --- 7. 2-CABINET ANTI-SATURATION ARCADE HANDLERS ---
     function openArcadeModal(defaultCab?: ArcadeCabinetId) {
         if (!requireXAuth("Sign in with 𝕏 to play Retro Arcade & climb leaderboards.")) return;
-        activeArcadeCabinet = defaultCab ?? (sim.x >= 18.5 ? "breaker" : "snake");
+        activeArcadeCabinet = defaultCab ?? (sim.x >= CASINO_STATIONS.arcade.x ? "breaker" : "snake");
         showArcadeModal = true;
         loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
             arcadeBoards = boards;
@@ -3530,6 +3590,179 @@
         }
     }
 
+    // --- K7 UNIFIED INTERACTIVE SCREEN-SPACE PICKER (Click & Hover Share One Source!) ---
+    function isInteractiveObject(obj: WorldObject): boolean {
+        switch (obj.type) {
+            case 'dice_table':
+            case 'roulette_wheel':
+            case 'blackjack_table':
+            case 'slot_machine':
+            case 'crash_rocket':
+            case 'mines_table':
+            case 'dj_booth':
+            case 'arcade_cabinet':
+            case 'graffiti_wall':
+            case 'museum_pedestal':
+            case 'campfire_pit':
+            case 'picnic_table':
+            case 'koi_dock':
+            case 'canoe_prop':
+            case 'firefly_shrine':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    function getMuseumApproachPoint(ped: { x: number; y: number }): { x: number; y: number } {
+        const size = getZoneMapSize('museum');
+        if (ped.y >= size - 2.0) return { x: ped.x, y: ped.y - 1.2 };
+        if (ped.y <= 2.0) return { x: ped.x, y: ped.y + 1.2 };
+        if (ped.x >= size - 2.0) return { x: ped.x - 1.2, y: ped.y };
+        if (ped.x <= 2.0) return { x: ped.x + 1.2, y: ped.y };
+        // Rotunda pedestal: pick closest side facing the player
+        const candidates = [
+            { x: ped.x, y: ped.y + 1.15 },
+            { x: ped.x, y: ped.y - 1.15 },
+            { x: ped.x + 1.15, y: ped.y },
+            { x: ped.x - 1.15, y: ped.y }
+        ];
+        candidates.sort((a, b) => gridDistance(sim.x, sim.y, a.x, a.y) - gridDistance(sim.x, sim.y, b.x, b.y));
+        return candidates[0];
+    }
+
+    function pickInteractiveAtScreen(screenX: number, screenY: number): WorldObject | null {
+        const zone = sim.zone;
+        const objectsList =
+            zone === "forest" ? FOREST_OBJECTS : zone === "museum" ? MUSEUM_OBJECTS : WORLD_OBJECTS;
+        const interactive = objectsList
+            .filter(isInteractiveObject)
+            .sort(
+                (a, b) =>
+                    calculateDepth(b.x, b.y, b.z || 0, b.depthOffset || 0) -
+                    calculateDepth(a.x, a.y, a.z || 0, a.depthOffset || 0)
+            );
+        const dpr = currentCanvasDpr || 1;
+        for (const obj of interactive) {
+            const sc = gridToScreen(obj.x, obj.y, 0, sim.cameraX, sim.cameraY, canvasWidth, canvasHeight);
+            const elev = getVisualElevationPx(zone, obj.x, obj.y, false);
+            const sx = snapPx(sc.x, dpr);
+            const sy = snapPx(sc.y + elev, dpr);
+            const hasArt =
+                obj.type === "museum_pedestal" &&
+                Boolean(
+                    museumState.spots[obj.data?.spotNumber || 1] &&
+                        isValidArtworkItem(museumState.spots[obj.data?.spotNumber || 1])
+                );
+            const rect = getPropVisualRect(obj, sx, sy, zone, hasArt);
+            // Slightly tighten horizontal hit box on wide tables so adjacent floor clicks walk cleanly
+            const padX = obj.type === "museum_pedestal" || obj.type === "graffiti_wall" ? 0 : Math.round((rect.right - rect.left) * 0.07);
+            if (screenX < rect.left + padX || screenX > rect.right - padX || screenY < rect.top || screenY > rect.bottom) {
+                continue;
+            }
+            // Faded-canopy click-through strictly for non-museum props beyond interactRadius
+            if (obj.type !== "museum_pedestal" && getPropFadeAlpha(obj.id) < 0.7) {
+                const dist = gridDistance(sim.x, sim.y, obj.x, obj.y);
+                if (dist > 3.2 && screenY < sy - 26) continue;
+            }
+            return obj;
+        }
+        return null;
+    }
+
+    function dispatchPickedObject(obj: WorldObject) {
+        const activeSize = getZoneMapSize(sim.zone);
+        const activeCollision =
+            sim.zone === "forest"
+                ? FOREST_COLLISION_MAP
+                : sim.zone === "museum"
+                  ? MUSEUM_COLLISION_MAP
+                  : COLLISION_MAP;
+
+        if (sim.zone === "museum" && obj.type === "museum_pedestal") {
+            const spotNum = obj.data?.spotNumber || 1;
+            if (gridDistance(sim.x, sim.y, obj.x, obj.y) <= 3.3) {
+                openMuseumSpotInspector(spotNum, "inspect");
+                return;
+            }
+            const dest = getMuseumApproachPoint(obj);
+            sim.setWaypoints(
+                findPath(sim.x, sim.y, dest.x, dest.y, MUSEUM_COLLISION_MAP, activeSize, "museum"),
+                `museum_spot_${spotNum}`
+            );
+            return;
+        }
+
+        if (sim.zone === "casino") {
+            if (obj.type === "arcade_cabinet") {
+                const isBreaker = obj.id.endsWith("2");
+                const cab = isBreaker ? ARCADE_CABINETS.breaker : ARCADE_CABINETS.snake;
+                if (gridDistance(sim.x, sim.y, cab.x, cab.y) <= 3.6) {
+                    openArcadeModal(isBreaker ? "breaker" : "snake");
+                    return;
+                }
+                sim.setWaypoints(
+                    findPath(sim.x, sim.y, cab.approach.x, cab.approach.y, activeCollision, activeSize, "casino"),
+                    isBreaker ? "arcade_breaker" : "arcade_snake"
+                );
+                return;
+            }
+            const mapTypeToStation: Partial<Record<WorldObject["type"], keyof typeof CASINO_STATIONS>> = {
+                dj_booth: "dj",
+                graffiti_wall: "graffiti",
+                dice_table: "dice",
+                roulette_wheel: "roulette",
+                crash_rocket: "crash",
+                blackjack_table: "blackjack",
+                slot_machine: "slots",
+                mines_table: "mines"
+            };
+            const stKey = mapTypeToStation[obj.type];
+            if (!stKey) return;
+            const st = CASINO_STATIONS[stKey];
+            const dist = getDistanceToStation(st, sim.x, sim.y);
+            if (dist <= st.interactRadius + 0.8) {
+                if (st.id === "graffiti") openGraffitiModal();
+                else if (st.id === "dj") {
+                    if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
+                } else if (isCasinoStationId(st.id)) {
+                    openCasinoSeat(st.id);
+                }
+                return;
+            }
+            sim.setWaypoints(
+                findPath(sim.x, sim.y, st.teleport.x, st.teleport.y, activeCollision, activeSize, "casino"),
+                st.pendingTarget
+            );
+            return;
+        }
+
+        if (sim.zone === "forest") {
+            const mapTypeToForest: Partial<Record<WorldObject["type"], keyof typeof FOREST_STATIONS>> = {
+                campfire_pit: "campfire",
+                picnic_table: "picnic",
+                koi_dock: "fishing",
+                canoe_prop: "fishing",
+                firefly_shrine: "fireflies"
+            };
+            const stKey = mapTypeToForest[obj.type];
+            if (!stKey) return;
+            const st = FOREST_STATIONS[stKey];
+            const dist = getDistanceToStation(st, sim.x, sim.y);
+            if (dist <= st.interactRadius + 0.7) {
+                if (st.id === "campfire") openParkSeat("debates");
+                else if (st.id === "picnic") openParkSeat("dojo");
+                else if (st.id === "fishing") openParkSeat("derby");
+                else if (st.id === "fireflies") openParkSeat("wishes");
+                return;
+            }
+            sim.setWaypoints(
+                findPath(sim.x, sim.y, st.teleport.x, st.teleport.y, activeCollision, activeSize, "forest"),
+                st.pendingTarget
+            );
+        }
+    }
+
     // --- POINTER & PATHFINDING NAVIGATION ---
     function handleCanvasPointerMove(e: MouseEvent) {
         if (!canvasElement) return;
@@ -3538,6 +3771,9 @@
         const rawY = e.clientY - rect.top;
         const screenX = (rawX - canvasWidth / 2) / cameraZoom + canvasWidth / 2;
         const screenY = (rawY - canvasHeight / 2) / cameraZoom + canvasHeight / 2;
+        const hitObj = pickInteractiveAtScreen(screenX, screenY);
+        sim.hoveredObjectId = hitObj?.id ?? null;
+
         const grid = screenToGrid(screenX, screenY, sim.cameraX, sim.cameraY, canvasWidth, canvasHeight);
         const gx = Math.floor(grid.x);
         const gy = Math.floor(grid.y);
@@ -3551,6 +3787,7 @@
 
     function handleCanvasPointerLeave() {
         sim.hoveredTile = null;
+        sim.hoveredObjectId = null;
     }
 
     function handleCanvasPointerDown(e: MouseEvent | TouchEvent) {
@@ -3575,6 +3812,14 @@
         const screenX = (rawX - canvasWidth / 2) / cameraZoom + canvasWidth / 2;
         const screenY = (rawY - canvasHeight / 2) / cameraZoom + canvasHeight / 2;
 
+        // Stage 1: Front-to-back interactive screen-space sprite picking
+        const hitObj = pickInteractiveAtScreen(screenX, screenY);
+        if (hitObj) {
+            dispatchPickedObject(hitObj);
+            return;
+        }
+
+        // Stage 2: Ground-plane mats, dice seats (walk-then-sit if distant!), pond water, or walk
         const gridPos = screenToGrid(screenX, screenY, sim.cameraX, sim.cameraY, canvasWidth, canvasHeight);
         const gx = Math.floor(gridPos.x);
         const gy = Math.floor(gridPos.y);
@@ -3601,70 +3846,39 @@
             const clickedSeatIdx = diceManager.seats.findIndex((s) => s.tile.x === gx && s.tile.y === gy);
             if (clickedSeatIdx !== -1) {
                 if (!requireXAuth("Sign in with 𝕏 to sit at the Craps table.")) return;
-                sitAtDiceSeat(clickedSeatIdx);
-                openCasinoSeat("dice");
+                const seat = diceManager.seats[clickedSeatIdx];
+                if (gridDistance(sim.x, sim.y, seat.coord.x, seat.coord.y) <= 2.35) {
+                    sitAtDiceSeat(clickedSeatIdx);
+                    openCasinoSeat("dice");
+                } else {
+                    sim.setWaypoints(
+                        findPath(sim.x, sim.y, seat.coord.x, seat.coord.y, activeCollision, activeSize, "casino"),
+                        `dice_seat_${clickedSeatIdx}`
+                    );
+                }
                 return;
             }
-
-            const clickedStation = findStationAtTile("casino", gx, gy);
-            if (clickedStation) {
-                const dist = getDistanceToStation(clickedStation, sim.x, sim.y);
-                if (dist <= clickedStation.interactRadius + 0.8) {
-                    if (clickedStation.id === "graffiti") openGraffitiModal();
-                    else if (clickedStation.id === "arcade") openArcadeModal(sim.x >= 18.5 ? "breaker" : "snake");
-                    else if (clickedStation.id === "dj") {
-                        if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
-                    } else if (isCasinoStationId(clickedStation.id)) {
-                        openCasinoSeat(clickedStation.id);
-                    }
-                    return;
+        } else if (sim.zone === "forest") {
+            if (
+                gx >= FOREST_POND_BOUNDS.minX &&
+                gx <= FOREST_POND_BOUNDS.maxX &&
+                gy >= FOREST_POND_BOUNDS.minY &&
+                gy <= FOREST_POND_BOUNDS.maxY
+            ) {
+                const st = FOREST_STATIONS.fishing;
+                if (getDistanceToStation(st, sim.x, sim.y) <= st.interactRadius + 0.8) {
+                    openParkSeat("derby");
+                } else {
+                    sim.setWaypoints(
+                        findPath(sim.x, sim.y, st.teleport.x, st.teleport.y, activeCollision, activeSize, "forest"),
+                        st.pendingTarget
+                    );
                 }
-                sim.setWaypoints(
-                    findPath(sim.x, sim.y, clickedStation.teleport.x, clickedStation.teleport.y, activeCollision, activeSize),
-                    clickedStation.pendingTarget
-                );
-                return;
-            }
-        } else if (sim.zone === "museum") {
-            const clickedPed = findNearestMuseumPed(gridPos.x, gridPos.y, 1.35);
-            if (clickedPed) {
-                if (gridDistance(sim.x, sim.y, clickedPed.x, clickedPed.y) <= 3.3) {
-                    openMuseumSpotInspector(clickedPed.spotNumber, "inspect");
-                    return;
-                }
-                sim.setWaypoints(
-                    findPath(
-                        sim.x,
-                        sim.y,
-                        clickedPed.x,
-                        Math.min(activeSize - 2, clickedPed.y + 0.9),
-                        MUSEUM_COLLISION_MAP,
-                        activeSize
-                    ),
-                    `museum_spot_${clickedPed.spotNumber}`
-                );
-                return;
-            }
-        } else {
-            const clickedStation = findStationAtTile("forest", gx, gy);
-            if (clickedStation) {
-                const dist = getDistanceToStation(clickedStation, sim.x, sim.y);
-                if (dist <= clickedStation.interactRadius + 0.7) {
-                    if (clickedStation.id === "campfire") openParkSeat("debates");
-                    else if (clickedStation.id === "picnic") openParkSeat("dojo");
-                    else if (clickedStation.id === "fishing") openParkSeat("derby");
-                    else if (clickedStation.id === "fireflies") openParkSeat("wishes");
-                    return;
-                }
-                sim.setWaypoints(
-                    findPath(sim.x, sim.y, clickedStation.teleport.x, clickedStation.teleport.y, activeCollision, activeSize),
-                    clickedStation.pendingTarget
-                );
                 return;
             }
         }
 
-        sim.setWaypoints(findPath(sim.x, sim.y, gridPos.x, gridPos.y, activeCollision, activeSize), null);
+        sim.setWaypoints(findPath(sim.x, sim.y, gridPos.x, gridPos.y, activeCollision, activeSize, sim.zone), null);
     }
 
     // Mobile Virtual Joystick
@@ -3894,6 +4108,7 @@
             isOpaqueStageOpen ||
             (typeof document !== "undefined" && document.hidden);
         if (!hidden) {
+            lastDeltaSec = deltaSec;
             updatePhysics(deltaSec);
             renderScene(now);
         }
@@ -3954,16 +4169,27 @@
             const dx = nextPt.x - sim.x;
             const dy = nextPt.y - sim.y;
             const dist = Math.hypot(dx, dy);
+            const isFinal = sim.activeWaypoints.length === 1;
+            const arriveRadius = isFinal ? 0.16 : 0.1;
 
-            if (dist <= 0.22 || (sim.activeWaypoints.length === 1 && dist <= 0.36 && sim.waypointStuckFrames > 2)) {
+            if (dist <= arriveRadius) {
                 sim.activeWaypoints.shift();
-                sim.waypointStuckFrames = 0;
+                sim.waypointStuckSec = 0;
+                sim.waypointBestDist = Infinity;
                 if (sim.activeWaypoints.length === 0 && sim.pendingInteractionTarget) {
                     const target = sim.pendingInteractionTarget;
                     sim.pendingInteractionTarget = null;
                     if (target === "graffiti") openGraffitiModal();
-                    else if (target === "arcade") openArcadeModal(sim.x >= 18.5 ? "breaker" : "snake");
-                    else if (target === "dj") {
+                    else if (target === "arcade_snake") openArcadeModal("snake");
+                    else if (target === "arcade_breaker") openArcadeModal("breaker");
+                    else if (target === "arcade") openArcadeModal(sim.x >= CASINO_STATIONS.arcade.x ? "breaker" : "snake");
+                    else if (target.startsWith("dice_seat_")) {
+                        const sIdx = parseInt(target.replace("dice_seat_", ""), 10);
+                        if (!Number.isNaN(sIdx)) {
+                            sitAtDiceSeat(sIdx);
+                            openCasinoSeat("dice");
+                        }
+                    } else if (target === "dj") {
                         if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
                     } else if (isCasinoStationId(target)) openCasinoSeat(target);
                     else if (target === "catch_firefly") openFireflyCatcher(activeWildFireflyId);
@@ -3979,32 +4205,53 @@
             } else {
                 moveX = dx / dist;
                 moveY = dy / dist;
+                // Time-based progress monitor (120Hz-safe, repaths instead of deleting corner turns!)
+                if (dist < sim.waypointBestDist - 0.015) {
+                    sim.waypointBestDist = dist;
+                    sim.waypointStuckSec = 0;
+                } else {
+                    sim.waypointStuckSec += deltaSec;
+                    if (!sim.waypointRepathed && sim.waypointStuckSec >= 0.25 && sim.waypointGoal) {
+                        const col =
+                            sim.zone === "forest"
+                                ? FOREST_COLLISION_MAP
+                                : sim.zone === "museum"
+                                  ? MUSEUM_COLLISION_MAP
+                                  : COLLISION_MAP;
+                        const pending = sim.pendingInteractionTarget;
+                        const goal = sim.waypointGoal;
+                        const newPath = findPath(sim.x, sim.y, goal.x, goal.y, col, getZoneMapSize(sim.zone), sim.zone);
+                        sim.activeWaypoints = newPath;
+                        sim.pendingInteractionTarget = pending;
+                        sim.waypointRepathed = true;
+                        sim.waypointStuckSec = 0;
+                        sim.waypointBestDist = Infinity;
+                    } else if (sim.waypointRepathed && sim.waypointStuckSec >= 0.35) {
+                        sim.clearWaypoints();
+                    }
+                }
             }
         }
 
         const len = Math.hypot(moveX, moveY);
         if (len > 0.04) {
+            const oldX = sim.x;
+            const oldY = sim.y;
             const stepX = (moveX / len) * speed * deltaSec;
             const stepY = (moveY / len) * speed * deltaSec;
 
-            const res = resolveMoveWithSliding(sim.x, sim.y, stepX, stepY, 0.22, sim.zone);
+            const res = resolveMoveWithSliding(sim.x, sim.y, stepX, stepY, PLAYER_COLLISION_RADIUS, sim.zone);
             sim.x = res.x;
             sim.y = res.y;
 
-            if (!res.moved) {
-                sim.waypointStuckFrames++;
-                if (sim.waypointStuckFrames > 4) {
-                    if (sim.activeWaypoints.length > 1) sim.activeWaypoints.shift();
-                    else sim.clearWaypoints();
-                    sim.waypointStuckFrames = 0;
-                }
-            } else {
-                sim.waypointStuckFrames = 0;
-            }
-
-            sim.dir = getIsoDirection(stepX, stepY, sim.dir);
+            const rdx = res.x - oldX;
+            const rdy = res.y - oldY;
+            sim.dir = getIsoDirection(res.moved ? rdx : stepX, res.moved ? rdy : stepY, sim.dir);
             sim.isWalking = true;
-            sim.isDancing = false;
+            if (sim.isDancing) {
+                sim.isDancing = false;
+                isDancingState = false;
+            }
             sim.walkAnimTick += deltaSec * 6.5;
         } else {
             sim.isWalking = false;
@@ -4120,8 +4367,8 @@
 
         const dpr = currentCanvasDpr || 1;
         const zone = sim.zone;
-        const camX = sim.cameraX;
-        const camY = sim.cameraY;
+        const camX = snapPx(sim.cameraX, dpr);
+        const camY = snapPx(sim.cameraY, dpr);
 
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -4143,27 +4390,26 @@
         const viewTop = halfH - halfH / cameraZoom - TILE_HEIGHT * 4;
         const viewBottom = halfH + halfH / cameraZoom + TILE_HEIGHT * 3;
 
-        // 2. Viewport-Clipped StaticFloorCache Blit (lazy-built per zone)
-        const activeFloor =
-            zone === "forest" ? forestFloorCache : zone === "museum" ? museumFloorCache : floorCache;
-        if (!activeFloor.canvas) {
-            activeFloor.build(zone);
+        // 2. Viewport-Clipped Single-Active-Zone StaticFloorCache Blit (nearest-neighbor crispness!)
+        if (activeFloorCache.zone !== zone || !activeFloorCache.canvas) {
+            activeFloorCache.build(zone);
         }
-        if (activeFloor.canvas) {
+        if (activeFloorCache.canvas) {
             const mapOriginScreenX = halfW - camX;
             const mapOriginScreenY = halfH - camY;
-            const drawX = Math.round(mapOriginScreenX - activeFloor.originX);
-            const drawY = Math.round(mapOriginScreenY - activeFloor.originY);
+            const drawX = snapPx(mapOriginScreenX - activeFloorCache.originX, dpr);
+            const drawY = snapPx(mapOriginScreenY - activeFloorCache.originY, dpr);
 
             const sx = Math.max(0, Math.floor(viewLeft - drawX));
             const sy = Math.max(0, Math.floor(viewTop - drawY));
-            const sx2 = Math.min(activeFloor.width, Math.ceil(viewRight - drawX));
-            const sy2 = Math.min(activeFloor.height, Math.ceil(viewBottom - drawY));
+            const sx2 = Math.min(activeFloorCache.width, Math.ceil(viewRight - drawX));
+            const sy2 = Math.min(activeFloorCache.height, Math.ceil(viewBottom - drawY));
             const sw = sx2 - sx;
             const sh = sy2 - sy;
 
             if (sw > 0 && sh > 0) {
-                ctx.drawImage(activeFloor.canvas, sx, sy, sw, sh, drawX + sx, drawY + sy, sw, sh);
+                ctx.imageSmoothingEnabled = false;
+                ctx.drawImage(activeFloorCache.canvas, sx, sy, sw, sh, drawX + sx, drawY + sy, sw, sh);
             }
         }
 
@@ -4182,7 +4428,17 @@
             if (screen.x < viewLeft || screen.x > viewRight || screen.y < viewTop || screen.y > viewBottom) {
                 continue;
             }
-            drawRichIsometricTile(ctx, screen.x, screen.y, t.type, t.x, t.y, timeMs, musicBeatEnergy, neonDropActive);
+            drawRichIsometricTile(
+                ctx,
+                snapPx(screen.x, dpr),
+                snapPx(screen.y, dpr),
+                t.type,
+                t.x,
+                t.y,
+                timeMs,
+                musicBeatEnergy,
+                neonDropActive
+            );
         }
 
         const activeCollision =
@@ -4252,86 +4508,16 @@
             }
         }
 
-        // 3. Collect & Depth-Sort World Objects, Dealers & Players
+        // 3. Layer 0 floor props (walkable bridge decks, canoes, flat pond rocks) + Layer 1 standing entities
         renderEntities.length = 0;
         const objectsList =
             zone === "forest" ? FOREST_OBJECTS : zone === "museum" ? MUSEUM_OBJECTS : WORLD_OBJECTS;
 
-        for (let i = 0; i < objectsList.length; i++) {
-            const obj = objectsList[i];
-            const objSc = gridToScreen(obj.x, obj.y, 0, camX, camY, canvasWidth, canvasHeight);
-            if (
-                objSc.x < viewLeft - 220 ||
-                objSc.x > viewRight + 220 ||
-                objSc.y < viewTop - 220 ||
-                objSc.y > viewBottom + 220
-            ) {
-                continue;
-            }
-            renderEntities.push({
-                depth: calculateDepth(obj.x, obj.y, obj.z || 0, obj.depthOffset || 0),
-                type: "obj",
-                payload: obj
-            });
-        }
-
-        if (zone === "casino") {
-            renderEntities.push({
-                depth: calculateDepth(HOUSE_DEALERS.craps.x, HOUSE_DEALERS.craps.y, 0, 40),
-                type: "remote",
-                payload: {
-                    id: "craps_house_dealer",
-                    username: "🦄 Craps Dealer",
-                    avatarUrl: "dealer_unicorn",
-                    isHouseDealer: true,
-                    x: HOUSE_DEALERS.craps.x,
-                    y: HOUSE_DEALERS.craps.y,
-                    dir: "SE",
-                    isWalking: false,
-                    isDancing: diceManager.phase !== "idle",
-                    danceMove: "disco",
-                    isSpeaking: false,
-                    walkAnimTick: timeMs / 250
-                }
-            });
-            renderEntities.push({
-                depth: calculateDepth(HOUSE_DEALERS.blackjack.x, HOUSE_DEALERS.blackjack.y, 0, 40),
-                type: "remote",
-                payload: {
-                    id: "blackjack_house_dealer",
-                    username: "🦄 House Dealer",
-                    avatarUrl: "dealer_unicorn",
-                    isHouseDealer: true,
-                    x: HOUSE_DEALERS.blackjack.x,
-                    y: HOUSE_DEALERS.blackjack.y,
-                    dir: "SE",
-                    isWalking: false,
-                    isDancing: bjPhase === "dealer",
-                    danceMove: "wave",
-                    isSpeaking: false,
-                    walkAnimTick: timeMs / 250
-                }
-            });
-        }
-
-        const remotes = networkManager?.getRemotePlayers(zone) || [];
-        for (let i = 0; i < remotes.length; i++) {
-            const p = remotes[i];
-            renderEntities.push({
-                depth: calculateDepth(p.x, p.y, 0, 50),
-                type: "remote",
-                payload: p
-            });
-        }
-
-        const localDepth = calculateDepth(sim.x, sim.y, 0, 50);
-        renderEntities.push({
-            depth: localDepth,
-            type: "local",
-            payload: null
-        });
-
-        renderEntities.sort((a, b) => a.depth - b.depth);
+        const localSc = gridToScreen(sim.x, sim.y, 0, camX, camY, canvasWidth, canvasHeight);
+        const localElev = getVisualElevationPx(zone, sim.x, sim.y, false);
+        const localScreenX = snapPx(localSc.x, dpr);
+        const localScreenY = snapPx(localSc.y + localElev, dpr);
+        const localDepth = calculateDepth(sim.x, sim.y, 0, 1);
 
         const worldRenderCtx = {
             zone,
@@ -4339,9 +4525,14 @@
             cameraY: camY,
             canvasWidth,
             canvasHeight,
+            dpr,
+            deltaSec: lastDeltaSec,
             localX: sim.x,
             localY: sim.y,
             localDepth,
+            localScreenX,
+            localScreenY,
+            hoveredObjectId: sim.hoveredObjectId,
             dicePhase: diceManager.phase,
             diceLastRollTs: diceManager.lastRollTimestamp,
             diceTableDice: diceManager.tableDice,
@@ -4366,13 +4557,120 @@
             getCachedAvatarImage
         };
 
+        for (let i = 0; i < objectsList.length; i++) {
+            const obj = objectsList[i];
+            const objSc = gridToScreen(obj.x, obj.y, 0, camX, camY, canvasWidth, canvasHeight);
+            if (
+                objSc.x < viewLeft - 220 ||
+                objSc.x > viewRight + 220 ||
+                objSc.y < viewTop - 220 ||
+                objSc.y > viewBottom + 220
+            ) {
+                continue;
+            }
+            if (obj.renderLayer === "floor_prop") {
+                drawWorldObject(ctx, obj, timeMs, worldRenderCtx);
+                if (obj.type === "koi_dock") {
+                    renderEntities.push({
+                        depth: calculateDepth(obj.x - 0.5, obj.y + 0.3, 0, 0),
+                        type: "koi_post" as any,
+                        payload: obj
+                    });
+                }
+                continue;
+            }
+            renderEntities.push({
+                depth: calculateDepth(obj.x, obj.y, obj.z || 0, obj.depthOffset || 0),
+                type: "obj",
+                payload: obj
+            });
+        }
+
+        if (zone === "casino") {
+            renderEntities.push({
+                depth: calculateDepth(HOUSE_DEALERS.craps.x, HOUSE_DEALERS.craps.y, 0, 1),
+                type: "remote",
+                payload: {
+                    id: "craps_house_dealer",
+                    username: "🦄 Craps Dealer",
+                    avatarUrl: "dealer_unicorn",
+                    isHouseDealer: true,
+                    x: HOUSE_DEALERS.craps.x,
+                    y: HOUSE_DEALERS.craps.y,
+                    dir: "SE",
+                    isWalking: false,
+                    isDancing: diceManager.phase !== "idle",
+                    danceMove: "disco",
+                    isSpeaking: false,
+                    walkAnimTick: timeMs / 250
+                }
+            });
+            renderEntities.push({
+                depth: calculateDepth(HOUSE_DEALERS.blackjack.x, HOUSE_DEALERS.blackjack.y, 0, 1),
+                type: "remote",
+                payload: {
+                    id: "blackjack_house_dealer",
+                    username: "🦄 House Dealer",
+                    avatarUrl: "dealer_unicorn",
+                    isHouseDealer: true,
+                    x: HOUSE_DEALERS.blackjack.x,
+                    y: HOUSE_DEALERS.blackjack.y,
+                    dir: "SE",
+                    isWalking: false,
+                    isDancing: bjPhase === "dealer",
+                    danceMove: "wave",
+                    isSpeaking: false,
+                    walkAnimTick: timeMs / 250
+                }
+            });
+        }
+
+        const remotes = networkManager?.getRemotePlayers(zone) || [];
+        for (let i = 0; i < remotes.length; i++) {
+            const p = remotes[i];
+            const pSc = gridToScreen(p.x, p.y, 0, camX, camY, canvasWidth, canvasHeight);
+            if (
+                pSc.x < viewLeft - 140 ||
+                pSc.x > viewRight + 140 ||
+                pSc.y < viewTop - 160 ||
+                pSc.y > viewBottom + 140
+            ) {
+                continue;
+            }
+            renderEntities.push({
+                depth: calculateDepth(p.x, p.y, 0, 1),
+                type: "remote",
+                payload: p
+            });
+        }
+
+        renderEntities.push({
+            depth: localDepth,
+            type: "local",
+            payload: null
+        });
+
+        renderEntities.sort((a, b) => a.depth - b.depth);
+
         const isGhost = !$userProfile;
         for (let i = 0; i < renderEntities.length; i++) {
             const ent = renderEntities[i];
             if (ent.type === "obj") {
                 drawWorldObject(ctx, ent.payload, timeMs, worldRenderCtx);
+            } else if ((ent.type as string) === "koi_post") {
+                drawKoiDockLanternPost(ctx, ent.payload, worldRenderCtx);
             } else if (ent.type === "remote") {
-                renderPlayerAvatar(ctx, ent.payload, camX, camY, canvasWidth, canvasHeight, false);
+                const p = ent.payload;
+                let nearCount = 0;
+                if (!p.isHouseDealer && !p.isSpeaking) {
+                    for (let j = 0; j < remotes.length; j++) {
+                        if (remotes[j].id !== p.id && gridDistance(p.x, p.y, remotes[j].x, remotes[j].y) <= 2.2) {
+                            nearCount++;
+                        }
+                    }
+                    if (gridDistance(p.x, p.y, sim.x, sim.y) <= 2.2) nearCount++;
+                }
+                renderPlayerAvatar(ctx, p, camX, camY, canvasWidth, canvasHeight, false, zone, dpr, nearCount >= 3);
             } else {
                 renderPlayerAvatar(
                     ctx,
@@ -4397,9 +4695,34 @@
                     camY,
                     canvasWidth,
                     canvasHeight,
-                    true
+                    true,
+                    zone,
+                    dpr,
+                    false
                 );
             }
+        }
+
+        // Post-entity additive Club Neon Drop laser sweep
+        drawClubNeonDropLasers(ctx, timeMs, worldRenderCtx);
+
+        // Dual-pass hover ring overlay when hovered tile is behind a foreground prop
+        if (sim.hoveredTile && !activeCollision[sim.hoveredTile.y]?.[sim.hoveredTile.x]) {
+            const hx = sim.hoveredTile.x;
+            const hy = sim.hoveredTile.y;
+            const sc = gridToScreen(hx + 0.5, hy + 0.5, 0, camX, camY, canvasWidth, canvasHeight);
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = "rgba(0, 255, 255, 0.36)";
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(sc.x, sc.y - TILE_HEIGHT / 2);
+            ctx.lineTo(sc.x + TILE_WIDTH / 2, sc.y);
+            ctx.lineTo(sc.x, sc.y + TILE_HEIGHT / 2);
+            ctx.lineTo(sc.x - TILE_WIDTH / 2, sc.y);
+            ctx.closePath();
+            ctx.stroke();
+            ctx.restore();
         }
 
         if (sim.activeWaypoints.length > 0) {
@@ -4481,7 +4804,13 @@
             }
         }
 
-        if (sim.hoveredTile) {
+        if (sim.hoveredObjectId) {
+            const list = zone === "forest" ? FOREST_OBJECTS : zone === "museum" ? MUSEUM_OBJECTS : WORLD_OBJECTS;
+            const hObj = list.find((o) => o.id === sim.hoveredObjectId);
+            if (hObj) {
+                renderHoverTooltip(ctx, Math.floor(hObj.x), Math.floor(hObj.y));
+            }
+        } else if (sim.hoveredTile) {
             renderHoverTooltip(ctx, sim.hoveredTile.x, sim.hoveredTile.y);
         }
 
@@ -4526,7 +4855,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="mmo-container" bind:this={containerElement} onpointerdown={ensureWorldMusicStarted}>
     <!-- Central Game Canvas + Streamlined Game-First Floating HUD -->
-    <div class="canvas-wrapper" role="application" aria-label="Isometric World View">
+    <div class="canvas-wrapper" bind:this={canvasWrapperElement} role="application" aria-label="Isometric World View">
         <canvas
             bind:this={canvasElement}
             onmousedown={handleCanvasPointerDown}
@@ -4735,9 +5064,9 @@
                                 <div class="zoom-control-row">
                                     <span>🔍 Zoom:</span>
                                     <div class="zoom-btns">
-                                        <button type="button" class="win98-btn" onclick={() => setCameraZoom(cameraZoom - 0.1)}>−</button>
+                                        <button type="button" class="win98-btn" onclick={() => stepCameraZoom(-1)}>−</button>
                                         <button type="button" class="win98-btn" onclick={() => setCameraZoom(1.0)}>{Math.round(cameraZoom * 100)}%</button>
-                                        <button type="button" class="win98-btn" onclick={() => setCameraZoom(cameraZoom + 0.1)}>+</button>
+                                        <button type="button" class="win98-btn" onclick={() => stepCameraZoom(1)}>+</button>
                                     </div>
                                 </div>
                             </div>
@@ -4755,14 +5084,17 @@
             containerWidth={canvasWidth}
             containerHeight={canvasHeight}
             {zoneCounts}
-            remotePlayers={(networkManager?.getRemotePlayers() || []).map((p) => ({
-                id: p.id,
-                username: p.username,
-                avatarUrl: p.avatarUrl,
-                x: p.x,
-                y: p.y,
-                zone: p.zone
-            }))}
+            getRemotePlayers={() =>
+                (networkManager?.getRemotePlayers() || []).map((p) => ({
+                    id: p.id,
+                    username: p.username,
+                    avatarUrl: p.avatarUrl,
+                    x: p.x,
+                    y: p.y,
+                    zone: p.zone,
+                    layoutVersion: p.layoutVersion
+                }))
+            }
             isDjLive={isMusicPlaying}
             openDojoPvpCount={openDojoPvpTables.length}
             museumExhibitCount={Object.keys(museumState.spots).length}
@@ -4770,6 +5102,7 @@
             isSuspended={isMinimized || openCasinoTable !== null || openParkStation !== null || showMuseumModal || showArcadeModal || showDJModal || showGraffitiModal}
             onToggleAtlas={(open) => (showAtlasModal = open)}
             onSetZoom={setCameraZoom}
+            onStepZoom={stepCameraZoom}
             onTeleport={teleportTo}
             onWalkTo={(gx, gy) => {
                 const col =
@@ -4778,9 +5111,15 @@
                         : sim.zone === "museum"
                           ? MUSEUM_COLLISION_MAP
                           : COLLISION_MAP;
-                sim.setWaypoints(findPath(sim.x, sim.y, gx, gy, col, getZoneMapSize(sim.zone)), null);
+                sim.setWaypoints(findPath(sim.x, sim.y, gx, gy, col, getZoneMapSize(sim.zone), sim.zone), null);
             }}
-            onJoinPlayer={(peer) => teleportTo(peer.x, peer.y, `@${peer.username}`, peer.zone)}
+            onJoinPlayer={(peer) => {
+                const target =
+                    peer.layoutVersion && peer.layoutVersion !== 2
+                        ? ZONE_SPAWNS[peer.zone]
+                        : { x: peer.x, y: peer.y };
+                teleportTo(target.x, target.y, `@${peer.username}`, peer.zone);
+            }}
         />
 
         {#if districtRibbonText}
@@ -5049,8 +5388,23 @@
         </button>
     </div>
 
-    <!-- Compact Bottom Social Dock -->
+    <!-- Compact Bottom Social Dock (34px, with 1-click Dance button!) -->
     <div class="mmo-action-bar">
+        <button
+            type="button"
+            class="win98-btn dance-toggle-btn {isDancingState ? 'dancing-live' : ''}"
+            onclick={() => {
+                if (isDancingState) {
+                    stopDancing();
+                } else {
+                    setDanceByIndex(currentDanceIndex);
+                }
+            }}
+            title="Toggle Dancing (Keys 1-6 switch dance moves)"
+        >
+            🕺<span class="dance-btn-text"> Dance</span>
+        </button>
+
         <div class="hud-popover-anchor">
             <button
                 type="button"
@@ -5364,47 +5718,47 @@
                         <div class="guide-card">
                             <div class="guide-card-title">🎲 Craps Dice Duel</div>
                             <p>3-round dice showdown vs the Unicorn Dealer or PvP players.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(11.5, 14.5, "Craps Table", "casino")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(CASINO_STATIONS.dice.teleport.x, CASINO_STATIONS.dice.teleport.y, "Craps Table", "casino")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🎡 Meme Roulette</div>
                             <p>Pick your favorite meme sector and spin the wheel.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(19.5, 14.5, "Meme Roulette", "casino")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(CASINO_STATIONS.roulette.teleport.x, CASINO_STATIONS.roulette.teleport.y, "Meme Roulette", "casino")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🃏 Blackjack 21</div>
                             <p>Hit, Stand, or Double Down against the House Dealer.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(11.5, 20.5, "Blackjack 21", "casino")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(CASINO_STATIONS.blackjack.teleport.x, CASINO_STATIONS.blackjack.teleport.y, "Blackjack 21", "casino")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🎰 Golden UwU Slots</div>
                             <p>Pull the lever for 3-of-a-kind jackpots up to 60x.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(20.5, 20.5, "Golden Slots", "casino")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(CASINO_STATIONS.slots.teleport.x, CASINO_STATIONS.slots.teleport.y, "Golden Slots", "casino")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🚀 Rocket Crash</div>
                             <p>Ride the rocket trajectory and cash out before it explodes.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(15.5, 13.8, "Rocket Crash", "casino")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(CASINO_STATIONS.crash.teleport.x, CASINO_STATIONS.crash.teleport.y, "Rocket Crash", "casino")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">💣 Cyber Mines</div>
                             <p>Uncover glowing gems across the 5×5 grid and cash out anytime.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(27.5, 18.2, "Cyber Mines", "casino")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(CASINO_STATIONS.mines.teleport.x, CASINO_STATIONS.mines.teleport.y, "Cyber Mines", "casino")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🕹️ Retro Arcade</div>
-                            <p>Brick Breaker, Cyber Snake, Coin Rush, Whack-A-Glitch & Mines.</p>
+                            <p>Hyper Snake (w/ ghost!) & Neon Breaker CRT cabinets.</p>
                             <button class="win98-btn" onclick={() => { showGuideModal = false; openArcadeModal("snake"); }}>Open Arcade</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🌸 Sakura Park</div>
                             <p>24h Sky Wish Shrine (tip authors!), Samurai Revolver & Speed Gomoku Dojo, Bonfire Hot-Takes & Koi Derby.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(16.0, 16.0, "Sakura Park", "forest")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(ZONE_SPAWNS.forest.x, ZONE_SPAWNS.forest.y, "Sakura Park", "forest")}>Teleport</button>
                         </div>
                         <div class="guide-card">
                             <div class="guide-card-title">🏛️ Grand Art Museum</div>
                             <p>25 Exhibition Pedestals, 2D Gallery Easel, 3D IsoBrick Lego Builder & Personal Art Vault.</p>
-                            <button class="win98-btn" onclick={() => teleportTo(16.0, 15.5, "Grand Art Museum", "museum")}>Teleport</button>
+                            <button class="win98-btn" onclick={() => teleportTo(ZONE_SPAWNS.museum.x, ZONE_SPAWNS.museum.y, "Grand Art Museum", "museum")}>Teleport</button>
                         </div>
                     </div>
                 </div>
@@ -5496,7 +5850,7 @@
             {neonDropEndsAt}
             filterNorm={djFilterNorm}
             tempoRatio={djTempoRatio}
-            isDancing={sim.isDancing}
+            isDancing={isDancingState}
             onClose={() => (showDJModal = false)}
             onTogglePlay={handleClubTogglePlay}
             onDropTrack={handleClubDropTrack}
@@ -5511,8 +5865,8 @@
             onSendHype={handleClubSendHype}
             onTipDj={handleClubTipDj}
             onToggleDance={() => {
-                if (sim.isDancing) {
-                    sim.isDancing = false;
+                if (isDancingState) {
+                    stopDancing();
                 } else {
                     setDanceByIndex(currentDanceIndex);
                 }
@@ -5655,7 +6009,7 @@
 
     <!-- Non-Blocking Zero-WebSocket Ghost Walk-In Preview Bar (S3) -->
     {#if !$userProfile && !$authLoading}
-        <div class="ghost-preview-bar" role="region" aria-label="Preview Mode Notice">
+        <div class="ghost-preview-bar" class:has-prompt={Boolean(nearbyPrompt)} role="region" aria-label="Preview Mode Notice">
             <span class="ghost-preview-text">
                 👻 <strong>Preview Mode</strong> — Walk all 3 rooms & inspect exhibits freely. Sign in with 𝕏 to join live players, chat & wager <code>$UWU</code>.
             </span>
@@ -6760,15 +7114,34 @@
         font-weight: bold;
     }
 
-    /* Bottom Action Bar */
+    /* Bottom Action Bar (compact 34px dock) */
     .mmo-action-bar {
         display: flex;
         align-items: center;
         gap: 6px;
-        padding: 5px 8px;
+        padding: 3px 6px;
         background: #c0c0c0;
         border-top: 2px solid #ffffff;
         flex-shrink: 0;
+        min-height: 34px;
+    }
+
+    .dance-toggle-btn {
+        font-weight: bold;
+        white-space: nowrap;
+        padding: 2px 7px;
+    }
+
+    .dance-toggle-btn.dancing-live {
+        background: #0e7490;
+        color: #ffffff;
+        border-color: #00ffff #004455 #004455 #00ffff;
+    }
+
+    @container mmo (max-width: 600px) {
+        .dance-btn-text {
+            display: none;
+        }
     }
 
     .dance-cycle-btn {
@@ -7677,7 +8050,7 @@
 
     .ghost-preview-bar {
         position: absolute;
-        bottom: 42px;
+        bottom: 44px;
         left: 50%;
         transform: translateX(-50%);
         z-index: 36;
@@ -7692,6 +8065,10 @@
         gap: 10px;
         font-size: 11px;
         flex-wrap: nowrap;
+    }
+
+    .ghost-preview-bar.has-prompt {
+        bottom: 84px;
     }
 
     .ghost-preview-text {

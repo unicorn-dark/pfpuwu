@@ -26,8 +26,8 @@
       "y": 2,
       "w": 43,
       "h": 63,
-      "drawW": 74,
-      "drawH": 108,
+      "drawW": 65,
+      "drawH": 95,
       "groundOffsetY": 7
     },
     "tree_palm_1": {
@@ -35,8 +35,8 @@
       "y": 2,
       "w": 52,
       "h": 62,
-      "drawW": 88,
-      "drawH": 105,
+      "drawW": 78,
+      "drawH": 93,
       "groundOffsetY": 6
     },
     "tree_palm_2": {
@@ -44,8 +44,8 @@
       "y": 2,
       "w": 52,
       "h": 62,
-      "drawW": 88,
-      "drawH": 105,
+      "drawW": 78,
+      "drawH": 93,
       "groundOffsetY": 6
     },
     "tree_sakura_1": {
@@ -53,8 +53,8 @@
       "y": 2,
       "w": 50,
       "h": 61,
-      "drawW": 88,
-      "drawH": 107,
+      "drawW": 75,
+      "drawH": 92,
       "groundOffsetY": 8
     },
     "tree_sakura_2": {
@@ -62,8 +62,8 @@
       "y": 2,
       "w": 50,
       "h": 61,
-      "drawW": 88,
-      "drawH": 107,
+      "drawW": 75,
+      "drawH": 92,
       "groundOffsetY": 8
     },
     "museum_column": {
@@ -108,11 +108,11 @@
       "y": 104,
       "w": 68,
       "h": 58,
-      "drawW": 119,
-      "drawH": 102,
-      "groundOffsetY": 12,
-      "glowAnchorY": -78,
-      "labelAnchorY": -102
+      "drawW": 102,
+      "drawH": 87,
+      "groundOffsetY": 10,
+      "glowAnchorY": -66,
+      "labelAnchorY": -87
     },
     "vip_pillar": {
       "x": 264,
@@ -128,10 +128,10 @@
       "y": 104,
       "w": 75,
       "h": 55,
-      "drawW": 139,
-      "drawH": 102,
-      "groundOffsetY": 28,
-      "glowAnchorY": -56
+      "drawW": 128,
+      "drawH": 94,
+      "groundOffsetY": 31,
+      "glowAnchorY": -49
     },
     "lantern_sakura": {
       "x": 364,
@@ -148,8 +148,8 @@
       "y": 104,
       "w": 43,
       "h": 52,
-      "drawW": 74,
-      "drawH": 89,
+      "drawW": 65,
+      "drawH": 78,
       "groundOffsetY": 7
     },
     "slot_machine": {
@@ -157,11 +157,11 @@
       "y": 104,
       "w": 31,
       "h": 51,
-      "drawW": 54,
-      "drawH": 89,
-      "groundOffsetY": 12,
-      "glowAnchorY": -64,
-      "labelAnchorY": -76
+      "drawW": 47,
+      "drawH": 77,
+      "groundOffsetY": 10,
+      "glowAnchorY": -56,
+      "labelAnchorY": -66
     },
     "canoe": {
       "x": 2,
@@ -181,7 +181,7 @@
       "drawH": 93,
       "groundOffsetY": 22,
       "glowAnchorY": -64,
-      "labelAnchorY": -86
+      "labelAnchorY": -74
     },
     "shadow_xl": {
       "x": 153,
@@ -246,40 +246,40 @@
       "y": 218,
       "w": 49,
       "h": 40,
-      "drawW": 86,
-      "drawH": 70,
-      "groundOffsetY": 16
+      "drawW": 74,
+      "drawH": 60,
+      "groundOffsetY": 14
     },
     "dice_table": {
       "x": 53,
       "y": 218,
       "w": 47,
       "h": 38,
-      "drawW": 85,
-      "drawH": 68,
-      "groundOffsetY": 16,
-      "labelAnchorY": -62
+      "drawW": 71,
+      "drawH": 57,
+      "groundOffsetY": 14,
+      "labelAnchorY": -52
     },
     "blackjack_table": {
       "x": 102,
       "y": 218,
       "w": 47,
       "h": 38,
-      "drawW": 85,
-      "drawH": 68,
-      "groundOffsetY": 16,
-      "labelAnchorY": -62
+      "drawW": 71,
+      "drawH": 57,
+      "groundOffsetY": 14,
+      "labelAnchorY": -52
     },
     "sakura_duel_table": {
       "x": 151,
       "y": 218,
       "w": 47,
       "h": 38,
-      "drawW": 85,
-      "drawH": 68,
-      "groundOffsetY": 16,
-      "glowAnchorY": -46,
-      "labelAnchorY": -66
+      "drawW": 71,
+      "drawH": 57,
+      "groundOffsetY": 14,
+      "glowAnchorY": -38,
+      "labelAnchorY": -56
     },
     "bush_detailed": {
       "x": 200,
@@ -295,10 +295,10 @@
       "y": 218,
       "w": 45,
       "h": 37,
-      "drawW": 81,
-      "drawH": 67,
-      "groundOffsetY": 16,
-      "labelAnchorY": -68
+      "drawW": 68,
+      "drawH": 56,
+      "groundOffsetY": 14,
+      "labelAnchorY": -57
     },
     "museum_pedestal": {
       "x": 291,
@@ -315,10 +315,10 @@
       "y": 218,
       "w": 41,
       "h": 35,
-      "drawW": 72,
-      "drawH": 61,
-      "groundOffsetY": 14,
-      "labelAnchorY": -62
+      "drawW": 62,
+      "drawH": 53,
+      "groundOffsetY": 13,
+      "labelAnchorY": -54
     },
     "sofa_long_ne": {
       "x": 374,

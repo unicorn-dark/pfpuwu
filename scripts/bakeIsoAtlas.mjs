@@ -243,7 +243,7 @@ const SYNTH_PROPS = {
         // Inner felt inset
         p.isoBox(cx, cy - 15, 17, 8, 1, hex('#129c59'), hex('#0a6a3a'), hex('#074d2a'));
         p.applyInkOutline();
-        return { p, baseY: cy + 8, drawScale: 1.8, groundOffsetY: 16, labelAnchorY: -62 };
+        return { p, baseY: cy + 8, drawScale: 1.5, groundOffsetY: 14, labelAnchorY: -52 };
     },
 
     roulette_table: () => {
@@ -254,7 +254,7 @@ const SYNTH_PROPS = {
         p.isoCylinder(cx, cy - 10, 21, 10, 6, hex('#2b1309'), hex('#6e3315'), hex('#401b0a'), hex('#ffd700'));
         p.ellipse(cx, cy - 16, 17, 8, hex('#171226'));
         p.applyInkOutline();
-        return { p, baseY: cy + 8, drawScale: 1.8, groundOffsetY: 16, labelAnchorY: -68 };
+        return { p, baseY: cy + 8, drawScale: 1.5, groundOffsetY: 14, labelAnchorY: -57 };
     },
 
     blackjack_table: () => {
@@ -267,7 +267,7 @@ const SYNTH_PROPS = {
         // Brass chip tray
         p.rect(cx - 8, cy - 21, 16, 3, hex('#d4af37'));
         p.applyInkOutline();
-        return { p, baseY: cy + 8, drawScale: 1.8, groundOffsetY: 16, labelAnchorY: -62 };
+        return { p, baseY: cy + 8, drawScale: 1.5, groundOffsetY: 14, labelAnchorY: -52 };
     },
 
     slot_machine: () => {
@@ -287,7 +287,7 @@ const SYNTH_PROPS = {
         p.line(cx + 12, cy - 18, cx + 15, cy - 29, hex('#d4af37'));
         p.ellipse(cx + 15, cy - 30, 2.2, 2.2, hex('#ff2255'));
         p.applyInkOutline();
-        return { p, baseY: cy + 6, drawScale: 1.75, groundOffsetY: 12, glowAnchorY: -64, labelAnchorY: -76 };
+        return { p, baseY: cy + 6, drawScale: 1.5, groundOffsetY: 10, glowAnchorY: -56, labelAnchorY: -66 };
     },
 
     crash_launchpad: () => {
@@ -319,7 +319,7 @@ const SYNTH_PROPS = {
             }
         }
         p.applyInkOutline();
-        return { p, baseY: cy + 8, drawScale: 1.75, groundOffsetY: 14, labelAnchorY: -62 };
+        return { p, baseY: cy + 8, drawScale: 1.5, groundOffsetY: 13, labelAnchorY: -54 };
     },
 
     arcade_cabinet_1: () => buildArcadeCab('#00e5ff', '#ff00aa', '#2b1055'),
@@ -348,7 +348,7 @@ const SYNTH_PROPS = {
         p.rect(cx - 28, cy - 37, 56, 3, hex('#00e5ff'));
         p.rect(cx - 22, cy - 34, 44, 2, hex('#ff00aa'));
         p.applyInkOutline();
-        return { p, baseY: cy + 12, drawScale: 1.85, groundOffsetY: 22, glowAnchorY: -64, labelAnchorY: -86 };
+        return { p, baseY: cy + 12, drawScale: 1.85, groundOffsetY: 22, glowAnchorY: -64, labelAnchorY: -74 };
     },
 
     club_speaker: () => {
@@ -376,7 +376,7 @@ const SYNTH_PROPS = {
         p.rect(cx + 1, cy - 22, 3, 6, hex('#ffd700'));
         p.rect(cx + 6, cy - 24, 3, 8, hex('#b388ff'));
         p.applyInkOutline();
-        return { p, baseY: cy + 10, drawScale: 1.75, groundOffsetY: 16 };
+        return { p, baseY: cy + 10, drawScale: 1.5, groundOffsetY: 14 };
     },
 
     stool_bar: () => {
@@ -416,7 +416,7 @@ const SYNTH_PROPS = {
         p.isoCylinder(cx, cy - 25, 13, 6, 4, hex('#40d4ff'), hex('#d8d3c8'), hex('#9f988c'), hex('#f5f2eb'));
         p.isoCylinder(cx, cy - 29, 4, 2, 7, hex('#ffd700'), hex('#f5f2eb'), hex('#b5afa2'));
         p.applyInkOutline();
-        return { p, baseY: cy + 16, drawScale: 1.85, groundOffsetY: 28, glowAnchorY: -56 };
+        return { p, baseY: cy + 16, drawScale: 1.71, groundOffsetY: 31, glowAnchorY: -49 };
     },
 
     street_lamp_casino: () => {
@@ -466,7 +466,7 @@ const SYNTH_PROPS = {
         p.rect(cx - 15, cy - 22, 4, 5, hex('#ffe082'));
         p.rect(cx + 11, cy - 22, 4, 5, hex('#ff80ab'));
         p.applyInkOutline();
-        return { p, baseY: cy + 10, drawScale: 1.8, groundOffsetY: 16, glowAnchorY: -46, labelAnchorY: -66 };
+        return { p, baseY: cy + 10, drawScale: 1.5, groundOffsetY: 14, glowAnchorY: -38, labelAnchorY: -56 };
     },
 
     shrine_torii: () => {
@@ -490,7 +490,7 @@ const SYNTH_PROPS = {
         p.rect(cx - 5, cy - 42, 10, 9, hex('#1e1b2e'));
         p.rect(cx - 4, cy - 41, 8, 7, hex('#ffd700'));
         p.applyInkOutline();
-        return { p, baseY: cy + 4, drawScale: 1.75, groundOffsetY: 12, glowAnchorY: -78, labelAnchorY: -102 };
+        return { p, baseY: cy + 4, drawScale: 1.5, groundOffsetY: 10, glowAnchorY: -66, labelAnchorY: -87 };
     },
 
     museum_pedestal: () => {
@@ -591,8 +591,8 @@ function buildVoxelTree(kind, variant) {
             p.set(px, py, hex('#fff0f6'));
         }
         p.applyInkOutline();
-        return { p, baseY: cy + 3, drawScale: 1.75, groundOffsetY: 8 };
-    }
+        return { p, baseY: cy + 3, drawScale: 1.5, groundOffsetY: 8 };
+    },
 
     if (kind === 'pine') {
         p.isoBox(cx, cy, 4, 2, 14, hex('#6d4128'), hex('#5c341e'), hex('#3d2213'));
@@ -612,7 +612,7 @@ function buildVoxelTree(kind, variant) {
             }
         }
         p.applyInkOutline();
-        return { p, baseY: cy + 2, drawScale: 1.72, groundOffsetY: 7 };
+        return { p, baseY: cy + 2, drawScale: 1.5, groundOffsetY: 7 };
     }
 
     // Palm tree
@@ -638,7 +638,7 @@ function buildVoxelTree(kind, variant) {
     p.ellipse(tx - 2, ty + 2, 2.5, 2.5, hex('#5c381e'));
     p.ellipse(tx + 2, ty + 2, 2.5, 2.5, hex('#5c381e'));
     p.applyInkOutline();
-    return { p, baseY: cy + 2, drawScale: 1.7, groundOffsetY: 6 };
+    return { p, baseY: cy + 2, drawScale: 1.5, groundOffsetY: 6 };
 }
 
 function buildShadowStamp(w, h, coreRx, coreRy) {

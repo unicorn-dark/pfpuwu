@@ -515,6 +515,24 @@ export class DiceDuelManager {
     /**
      * Serializes full authoritative state for real-time multiplayer sync.
      */
+    /**
+     * Merges remote seat occupancy/ready/wager state while preserving local
+     * authoritative `coord` and `tile` geometry from CASINO_DICE_SEATS.
+     */
+    public mergeRemoteSeats(incomingSeats: DiceSeat[]) {
+        if (!Array.isArray(incomingSeats)) return;
+        for (let i = 0; i < this.seats.length; i++) {
+            const incoming = incomingSeats.find((s) => s?.seatIndex === this.seats[i].seatIndex) ?? incomingSeats[i];
+            if (!incoming) continue;
+            this.seats[i] = {
+                ...this.seats[i],
+                occupant: incoming.occupant ? { ...incoming.occupant } : null,
+                isReady: Boolean(incoming.isReady),
+                wager: incoming.wager ?? this.seats[i].wager
+            };
+        }
+    }
+
     public getSnapshot(): DiceDuelSnapshot {
         return {
             matchId: this.matchId,
@@ -589,10 +607,7 @@ export class DiceDuelManager {
         this.turnStartedAt = snap.turnStartedAt || Date.now();
 
         if (Array.isArray(snap.seats) && snap.seats.length === 4) {
-            this.seats = snap.seats.map((s) => ({
-                ...s,
-                occupant: s.occupant ? { ...s.occupant } : null
-            }));
+            this.mergeRemoteSeats(snap.seats);
         }
 
         this.scores.clear();

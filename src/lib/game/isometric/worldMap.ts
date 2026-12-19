@@ -1,26 +1,31 @@
 // src/lib/game/isometric/worldMap.ts
 /**
- * Compact Sculpted Isometric Diorama Maps & Corner-Free Collision Engine
- * - Casino Lounge & Club Neon: 22x22
- * - Sakura Park: 20x20
- * - Grand Art Museum (25 pedestals): 22x22
+ * Spacious Isometric Diorama Maps & Unified ZoneCollisionWorld Engine
+ * - Casino Lounge & Club Neon: 24x24 (40-tile pillar-free LED dancefloor!)
+ * - Sakura Park: 20x20 (unobstructed cobblestone cross-paths, open campfire ring!)
+ * - Grand Art Museum (25 pedestals): 22x22 (Cloister + Open-East Rotunda Horseshoe!)
  *
- * Logical navigation, A* pathfinding, and picking stay strictly at z = 0.
- * All stations, seats, roulette mats, portals, and pedestals derive from stationRegistry.ts.
+ * All stations, seats, roulette mats, portals, Club Neon bounds, Forest pond/lilypads,
+ * and Museum pedestals derive strictly from stationRegistry.ts.
  */
 
 import { TILE_WIDTH, TILE_HEIGHT, clamp } from './isoMath';
 import { drawIsoDetailSprite } from './isoAssetLoader';
 import {
     ZONE_SIZES,
+    CLUB_NEON_BOUNDS,
+    ARCADE_CABINETS,
     CASINO_STATIONS,
     CASINO_DICE_SEATS,
     CASINO_ROULETTE_MATS,
     FOREST_STATIONS,
-    FOREST_DOJO_ALT_CENTER,
+    FOREST_POND_BOUNDS,
+    FOREST_LILYPADS,
     MUSEUM_PEDESTAL_LOCATIONS,
+    getPortalsForZone,
     getZoneMapSize,
     isPortalWallGap,
+    type PortalDef,
     type WorldZone
 } from './stationRegistry';
 import { bakeStaticZoneFloor } from './terrainBaker';
@@ -29,6 +34,8 @@ export type { WorldZone };
 
 /** Backwards-compatible default constant matching Casino room size */
 export const MAP_SIZE = ZONE_SIZES.casino;
+
+export const PLAYER_COLLISION_RADIUS = 0.21;
 
 export enum TileType {
     EMPTY = 0,
@@ -93,6 +100,7 @@ export interface WorldObject {
     width: number;
     height: number;
     depthOffset?: number;
+    renderLayer?: 'floor_prop' | 'entity';
     title?: string;
     subtitle?: string;
     badgeColor?: string;
@@ -110,8 +118,65 @@ export interface ZoneTrigger {
     type: 'casino' | 'nightclub' | 'plaza' | 'vault' | 'arcade' | 'forest' | 'museum';
 }
 
+export type ColliderPrimitive =
+    | { id: string; kind: 'circle'; x: number; y: number; r: number }
+    | { id: string; kind: 'rrect'; minX: number; maxX: number; minY: number; maxY: number; cr: number };
+
+export interface ZoneCollisionWorld {
+    zone: WorldZone;
+    size: number;
+    colliders: ColliderPrimitive[];
+    portals: PortalDef[];
+}
+
+// Helper constructors for K1 typed colliders with automatic wall-flush back-edge sealing
+function makeWallFlushRRect(
+    id: string,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+    cr: number,
+    size: number
+): ColliderPrimitive {
+    let minX = cx - w / 2;
+    let maxX = cx + w / 2;
+    let minY = cy - h / 2;
+    let maxY = cy + h / 2;
+    if (minX <= 1.35) minX = 1.0;
+    if (minY <= 1.35) minY = 1.0;
+    if (maxX >= size - 1.35) maxX = size - 1.0;
+    if (maxY >= size - 1.35) maxY = size - 1.0;
+    return { id, kind: 'rrect', minX, maxX, minY, maxY, cr };
+}
+
+function makeWallSealedCircle(
+    id: string,
+    cx: number,
+    cy: number,
+    r: number,
+    size: number
+): ColliderPrimitive {
+    const nearW = cx - r <= 1.8;
+    const nearN = cy - r <= 1.8;
+    const nearE = cx + r >= size - 1.8;
+    const nearS = cy + r >= size - 1.8;
+    if (nearW || nearN || nearE || nearS) {
+        return {
+            id,
+            kind: 'rrect',
+            minX: nearW ? 1.0 : cx - r,
+            maxX: nearE ? size - 1.0 : cx + r,
+            minY: nearN ? 1.0 : cy - r,
+            maxY: nearS ? size - 1.0 : cy + r,
+            cr: Math.min(r, 0.28)
+        };
+    }
+    return { id, kind: 'circle', x: cx, y: cy, r };
+}
+
 // ============================================================================
-// ZONE 1: 🎲 COMPACT CASINO LOUNGE, CLUB NEON, VIP & ARCADE (22x22)
+// ZONE 1: 🎲 HIGH ROLLER CASINO & CLUB NEON (24x24)
 // ============================================================================
 const CASINO_SIZE = ZONE_SIZES.casino;
 export const WORLD_TILES: number[][] = [];
@@ -120,6 +185,9 @@ export const ANIMATED_TILE_COORDS: Array<{ x: number; y: number; type: TileType 
 
 const diceSeatTileKeys = new Set(CASINO_DICE_SEATS.map((s) => `${s.tile.x},${s.tile.y}`));
 const rouletteMatTileKeys = new Set(Object.values(CASINO_ROULETTE_MATS).map((t) => `${t.x},${t.y}`));
+const cnDais = CLUB_NEON_BOUNDS.dais;
+const cnFloor = CLUB_NEON_BOUNDS.dancefloor;
+const cnApron = CLUB_NEON_BOUNDS.apron;
 
 for (let y = 0; y < CASINO_SIZE; y++) {
     WORLD_TILES[y] = [];
@@ -137,77 +205,88 @@ for (let y = 0; y < CASINO_SIZE; y++) {
             continue;
         }
 
-        // Club Neon & DJ Stage (North: y: 1..5, x: 6..15)
-        if (y <= 5 && x >= 6 && x <= 15) {
-            if (x >= 8 && x <= 13 && y >= 3 && y <= 5) {
-                WORLD_TILES[y][x] = (x + y) % 2 === 0 ? TileType.CHECKER_LIGHT : TileType.CHECKER_DARK;
-            } else if ((x === 10 || x === 11) && y === 5) {
-                WORLD_TILES[y][x] = TileType.VIP_WALKWAY;
-            } else {
-                WORLD_TILES[y][x] = TileType.CARPET_TEAL;
-            }
+        // Raised DJ Dais (y: 1..2, x: 9..14)
+        if (x >= cnDais.minX && x <= cnDais.maxX && y >= cnDais.minY && y <= cnDais.maxY) {
+            WORLD_TILES[y][x] = TileType.CARPET_TEAL;
             COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // West VIP Lounge (x: 1..4, y: 6..15)
-        if (x <= 4 && y >= 6 && y <= 15) {
-            if (x >= 2 && x <= 3 && y >= 8 && y <= 13) {
-                WORLD_TILES[y][x] = TileType.GOLD_BORDER;
-            } else {
-                WORLD_TILES[y][x] = TileType.STEEL_GRID;
-            }
+        // Flush 8x5 (40-tile) Pillar-Free Club Neon LED Dance Floor (x: 8..15, y: 3..7)
+        if (x >= cnFloor.minX && x <= cnFloor.maxX && y >= cnFloor.minY && y <= cnFloor.maxY) {
+            WORLD_TILES[y][x] = (x + y) % 2 === 0 ? TileType.CHECKER_LIGHT : TileType.CHECKER_DARK;
             COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // East Retro Arcade, Graffiti Alley & Cyber Mines (x: 16..20, y: 6..15)
-        if (x >= 16 && y >= 6 && y <= 15) {
-            if (x >= 17 && x <= 19 && y >= 13 && y <= 15) {
-                WORLD_TILES[y][x] = TileType.GOLD_BORDER;
-            } else {
-                WORLD_TILES[y][x] = TileType.WOOD_PARQUET;
-            }
+        // Open Club Neon Apron (x: 7..16, y: 3..8)
+        if (x >= cnApron.minX && x <= cnApron.maxX && y >= cnApron.minY && y <= cnApron.maxY) {
+            WORLD_TILES[y][x] = TileType.CARPET_TEAL;
             COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // South Grand Atrium & Fountain Plaza (y: 16..20, x: 5..16)
-        if (y >= 16 && x >= 5 && x <= 16) {
-            if (x >= 10 && x <= 11 && y >= 17 && y <= 18) {
-                WORLD_TILES[y][x] = TileType.WATER;
-                COLLISION_MAP[y][x] = true;
-            } else if (x >= 9 && x <= 12 && y >= 16 && y <= 19) {
+        // Dice seats & Roulette mats
+        if (diceSeatTileKeys.has(`${x},${y}`)) {
+            WORLD_TILES[y][x] = TileType.DICE_SEAT;
+            COLLISION_MAP[y][x] = false;
+            continue;
+        }
+        if (rouletteMatTileKeys.has(`${x},${y}`)) {
+            WORLD_TILES[y][x] = TileType.ROULETTE_MAT;
+            COLLISION_MAP[y][x] = false;
+            continue;
+        }
+
+        // Grand Unobstructed E-W Portal Boulevard (y: 11..13) & N-S VIP Spine (x: 11..12, y: 9..18)
+        if ((y >= 11 && y <= 13) || (x >= 11 && x <= 12 && y >= 9 && y <= 18)) {
+            WORLD_TILES[y][x] = TileType.VIP_WALKWAY;
+            COLLISION_MAP[y][x] = false;
+            continue;
+        }
+
+        // NW Cocktail Bar & VIP Corner (x: 1..6, y: 1..8)
+        if (x <= 6 && y <= 8 && !(x >= 4 && x <= 6 && y >= 7 && y <= 8)) {
+            WORLD_TILES[y][x] = x <= 2 && y >= 3 && y <= 8 ? TileType.GOLD_BORDER : TileType.STEEL_GRID;
+            COLLISION_MAP[y][x] = false;
+            continue;
+        }
+
+        // NE Retro Arcade Corner (x: 17..22, y: 1..5)
+        if (x >= 17 && y <= 5) {
+            WORLD_TILES[y][x] = TileType.WOOD_PARQUET;
+            COLLISION_MAP[y][x] = false;
+            continue;
+        }
+
+        // West Graffiti Corner (x: 1..3, y: 16..20)
+        if (x <= 3 && y >= 16 && y <= 20) {
+            WORLD_TILES[y][x] = TileType.WOOD_PARQUET;
+            COLLISION_MAP[y][x] = false;
+            continue;
+        }
+
+        // South Grand Atrium & Fountain Plaza (MARBLE_WHITE / GOLD_BORDER, NO WATER tiles under fountain!)
+        if (y >= 19 && x >= 7 && x <= 16) {
+            if (x >= 10 && x <= 13 && y >= 19 && y <= 21) {
                 WORLD_TILES[y][x] = TileType.GOLD_BORDER;
-                COLLISION_MAP[y][x] = false;
             } else {
                 WORLD_TILES[y][x] = TileType.MARBLE_WHITE;
-                COLLISION_MAP[y][x] = false;
             }
+            COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // Central High Roller Casino Lounge (x: 5..15, y: 6..15)
-        if (x >= 5 && x <= 15 && y >= 6 && y <= 15) {
-            if (diceSeatTileKeys.has(`${x},${y}`)) {
-                WORLD_TILES[y][x] = TileType.DICE_SEAT;
-            } else if (rouletteMatTileKeys.has(`${x},${y}`)) {
-                WORLD_TILES[y][x] = TileType.ROULETTE_MAT;
-            } else if (
-                ((x === 10 || x === 11) && y >= 6 && y <= 15) ||
-                ((y === 10 || y === 11) && x >= 5 && x <= 15)
-            ) {
-                WORLD_TILES[y][x] = TileType.VIP_WALKWAY;
-            } else if (
-                (x >= 6 && x <= 8 && y >= 7 && y <= 9) ||
-                (x >= 12 && x <= 14 && y >= 6 && y <= 9) ||
-                (x >= 6 && x <= 8 && y >= 12 && y <= 14) ||
-                (x >= 12 && x <= 14 && y >= 12 && y <= 14)
-            ) {
-                WORLD_TILES[y][x] = TileType.GOLD_BORDER;
-            } else {
-                WORLD_TILES[y][x] = TileType.CASINO_FELT;
-            }
+        // Upper & Lower Casino Felt Pits
+        if (
+            (x >= 4 && x <= 6 && y >= 7 && y <= 10) ||
+            (x >= 17 && x <= 19 && y >= 7 && y <= 10) ||
+            (x >= 4 && x <= 6 && y >= 15 && y <= 17) ||
+            (x >= 8 && x <= 10 && y >= 15 && y <= 17) ||
+            (x >= 14 && x <= 17 && y >= 15 && y <= 17) ||
+            (x >= 19 && x <= 21 && y >= 15 && y <= 17)
+        ) {
+            WORLD_TILES[y][x] = TileType.CASINO_FELT;
             COLLISION_MAP[y][x] = false;
             continue;
         }
@@ -235,67 +314,7 @@ for (let y = 0; y < CASINO_SIZE; y++) {
 }
 
 export const WORLD_OBJECTS: WorldObject[] = [
-    // --- CASINO PITS (zero floating banners!) ---
-    {
-        id: 'dice-duel-table',
-        type: 'dice_table',
-        x: CASINO_STATIONS.dice.x,
-        y: CASINO_STATIONS.dice.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 7, y: 8 }],
-        data: { active: true }
-    },
-    {
-        id: 'meme-roulette-wheel',
-        type: 'roulette_wheel',
-        x: CASINO_STATIONS.roulette.x,
-        y: CASINO_STATIONS.roulette.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 13, y: 7 }]
-    },
-    {
-        id: 'blackjack-table',
-        type: 'blackjack_table',
-        x: CASINO_STATIONS.blackjack.x,
-        y: CASINO_STATIONS.blackjack.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 7, y: 13 }]
-    },
-    {
-        id: 'slot-machine-1',
-        type: 'slot_machine',
-        x: 13.5,
-        y: 13.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 13, y: 13 }]
-    },
-    {
-        id: 'slot-machine-2',
-        type: 'slot_machine',
-        x: 14.5,
-        y: 13.5,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: 14, y: 13 }]
-    },
-    {
-        id: 'crash-rocket-terminal',
-        type: 'crash_rocket',
-        x: CASINO_STATIONS.crash.x,
-        y: CASINO_STATIONS.crash.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 10, y: 7 }]
-    },
-    // Casino VIP Pillars framing Club Neon entrance
-    { id: 'vip-pillar-1', type: 'vip_pillar', x: 9.5, y: 5.5, width: 0.6, height: 0.6, solidTiles: [{ x: 9, y: 5 }] },
-    { id: 'vip-pillar-2', type: 'vip_pillar', x: 12.5, y: 5.5, width: 0.6, height: 0.6, solidTiles: [{ x: 12, y: 5 }] },
-
-    // --- CLUB NEON DJ STAGE ---
+    // --- CLUB NEON DJ STAGE (flush on North cutaway wall, ZERO VIP pillars!) ---
     {
         id: 'dj-stage',
         type: 'dj_booth',
@@ -303,91 +322,146 @@ export const WORLD_OBJECTS: WorldObject[] = [
         y: CASINO_STATIONS.dj.y,
         width: 2.0,
         height: 1.0,
+        depthOffset: -500,
         solidTiles: [
-            { x: 10, y: 2 },
-            { x: 11, y: 2 }
+            { x: 11, y: 1 },
+            { x: 12, y: 1 }
         ],
         data: { activeTrack: 1 }
     },
-    { id: 'club-speaker-l', type: 'club_speaker', x: 8.5, y: 2.5, width: 0.6, height: 0.6, solidTiles: [{ x: 8, y: 2 }] },
-    { id: 'club-speaker-r', type: 'club_speaker', x: 13.5, y: 2.5, width: 0.6, height: 0.6, solidTiles: [{ x: 13, y: 2 }] },
-    { id: 'bar-1', type: 'bar_counter', x: 6.5, y: 3.5, width: 1.0, height: 1.0, solidTiles: [{ x: 6, y: 3 }] },
+    { id: 'club-speaker-l', type: 'club_speaker', x: 9.5, y: 1.5, width: 0.64, height: 0.64, solidTiles: [{ x: 9, y: 1 }] },
+    { id: 'club-speaker-r', type: 'club_speaker', x: 14.5, y: 1.5, width: 0.64, height: 0.64, solidTiles: [{ x: 14, y: 1 }] },
 
-    // --- SOUTH PLAZA FOUNTAIN ---
+    // --- NW CLUB BAR & VIP SEATING (flush N & W walls, phantom stool removed!) ---
+    { id: 'bar-1', type: 'bar_counter', x: 4.5, y: 1.5, width: 1.2, height: 0.84, solidTiles: [{ x: 4, y: 1 }] },
+    { id: 'vip-sofa-1', type: 'sofa', x: 1.5, y: 4.5, width: 0.84, height: 0.84, solidTiles: [{ x: 1, y: 4 }] },
+    { id: 'vip-sofa-2', type: 'sofa', x: 1.5, y: 7.5, width: 0.84, height: 0.84, solidTiles: [{ x: 1, y: 7 }] },
+
+    // --- NE RETRO ARCADE (flush N wall, Δx = 3.0 so Champion Holograms never collide!) ---
     {
-        id: 'central-fountain',
-        type: 'fountain',
-        x: 11.0,
-        y: 18.0,
-        width: 2.0,
-        height: 2.0,
-        solidTiles: [
-            { x: 10, y: 17 },
-            { x: 11, y: 17 },
-            { x: 10, y: 18 },
-            { x: 11, y: 18 }
-        ]
+        id: 'arcade-cabinet-1',
+        type: 'arcade_cabinet',
+        x: ARCADE_CABINETS.snake.x,
+        y: ARCADE_CABINETS.snake.y,
+        width: 0.8,
+        height: 0.8,
+        solidTiles: [{ x: 19, y: 1 }]
     },
-    { id: 'lamp-1', type: 'street_lamp', x: 8.5, y: 16.5, width: 0.5, height: 0.5, solidTiles: [{ x: 8, y: 16 }] },
-    { id: 'lamp-2', type: 'street_lamp', x: 13.5, y: 16.5, width: 0.5, height: 0.5, solidTiles: [{ x: 13, y: 16 }] },
-    { id: 'tree-1', type: 'palm_tree', x: 6.5, y: 18.5, width: 0.7, height: 0.7, solidTiles: [{ x: 6, y: 18 }] },
-    { id: 'tree-2', type: 'palm_tree', x: 15.5, y: 18.5, width: 0.7, height: 0.7, solidTiles: [{ x: 15, y: 18 }] },
+    {
+        id: 'arcade-cabinet-2',
+        type: 'arcade_cabinet',
+        x: ARCADE_CABINETS.breaker.x,
+        y: ARCADE_CABINETS.breaker.y,
+        width: 0.8,
+        height: 0.8,
+        solidTiles: [{ x: 22, y: 1 }]
+    },
 
-    // --- WEST VIP LOUNGE ---
-    { id: 'vip-sofa-1', type: 'sofa', x: 2.5, y: 7.5, width: 1.0, height: 1.0, solidTiles: [{ x: 2, y: 7 }] },
-    { id: 'vip-sofa-2', type: 'sofa', x: 3.5, y: 13.5, width: 1.0, height: 1.0, solidTiles: [{ x: 3, y: 13 }] },
-    { id: 'vip-lamp-west', type: 'street_lamp', x: 2.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 2, y: 14 }] },
-
-    // --- EAST ARCADE, GRAFFITI WALL & CYBER MINES ---
-    { id: 'arcade-cabinet-1', type: 'arcade_cabinet', x: 17.5, y: 7.5, width: 0.9, height: 0.9, solidTiles: [{ x: 17, y: 7 }] },
-    { id: 'arcade-cabinet-2', type: 'arcade_cabinet', x: 19.5, y: 7.5, width: 0.9, height: 0.9, solidTiles: [{ x: 19, y: 7 }] },
+    // --- WEST CUTAWAY WALL GRAFFITI BILLBOARD (parallel to x=0, skew -0.5) ---
     {
         id: 'graffiti-billboard',
         type: 'graffiti_wall',
         x: CASINO_STATIONS.graffiti.x,
         y: CASINO_STATIONS.graffiti.y,
-        width: 2.0,
-        height: 1.0,
+        width: 0.72,
+        height: 1.9,
+        depthOffset: -590,
         solidTiles: [
-            { x: 17, y: 12 },
-            { x: 18, y: 12 }
+            { x: 1, y: 18 },
+            { x: 1, y: 19 }
         ]
+    },
+
+    // --- UPPER CASINO PITS (100% north of y = 11..13 boulevard!) ---
+    {
+        id: 'dice-duel-table',
+        type: 'dice_table',
+        x: CASINO_STATIONS.dice.x,
+        y: CASINO_STATIONS.dice.y,
+        width: 0.84,
+        height: 0.84,
+        solidTiles: [{ x: 5, y: 8 }],
+        data: { active: true }
+    },
+    {
+        id: 'meme-roulette-wheel',
+        type: 'roulette_wheel',
+        x: CASINO_STATIONS.roulette.x,
+        y: CASINO_STATIONS.roulette.y,
+        width: 0.84,
+        height: 0.84,
+        solidTiles: [{ x: 18, y: 8 }]
+    },
+
+    // --- LOWER CASINO PITS (2 full rows south of y = 11..13 boulevard!) ---
+    {
+        id: 'crash-rocket-terminal',
+        type: 'crash_rocket',
+        x: CASINO_STATIONS.crash.x,
+        y: CASINO_STATIONS.crash.y,
+        width: 0.84,
+        height: 0.84,
+        solidTiles: [{ x: 5, y: 16 }]
+    },
+    {
+        id: 'blackjack-table',
+        type: 'blackjack_table',
+        x: CASINO_STATIONS.blackjack.x,
+        y: CASINO_STATIONS.blackjack.y,
+        width: 0.84,
+        height: 0.84,
+        solidTiles: [{ x: 9, y: 16 }]
+    },
+    {
+        id: 'slot-machine-1',
+        type: 'slot_machine',
+        x: 15.5,
+        y: 16.5,
+        width: 0.84,
+        height: 0.8,
+        solidTiles: [{ x: 15, y: 16 }]
+    },
+    {
+        id: 'slot-machine-2',
+        type: 'slot_machine',
+        x: 16.5,
+        y: 16.5,
+        width: 0.84,
+        height: 0.8,
+        solidTiles: [{ x: 16, y: 16 }]
     },
     {
         id: 'cyber-mines-table',
         type: 'mines_table',
         x: CASINO_STATIONS.mines.x,
         y: CASINO_STATIONS.mines.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 18, y: 14 }]
-    }
+        width: 0.82,
+        height: 0.82,
+        solidTiles: [{ x: 20, y: 16 }]
+    },
+
+    // --- SOUTH GRAND ATRIUM FOUNTAIN & CORNER PALMS ---
+    {
+        id: 'central-fountain',
+        type: 'fountain',
+        x: 12.0,
+        y: 20.2,
+        width: 1.92,
+        height: 1.92,
+        solidTiles: [
+            { x: 11, y: 19 },
+            { x: 12, y: 19 },
+            { x: 11, y: 20 },
+            { x: 12, y: 20 }
+        ]
+    },
+    { id: 'tree-nw', type: 'palm_tree', x: 1.5, y: 1.5, width: 0.6, height: 0.6, solidTiles: [{ x: 1, y: 1 }] },
+    { id: 'tree-sw', type: 'palm_tree', x: 1.5, y: 22.0, width: 0.6, height: 0.6, solidTiles: [{ x: 1, y: 22 }] },
+    { id: 'tree-se', type: 'palm_tree', x: 21.8, y: 21.8, width: 0.6, height: 0.6, solidTiles: [{ x: 21, y: 21 }] }
 ];
 
-WORLD_OBJECTS.forEach((obj) => {
-    obj.solidTiles?.forEach((t) => {
-        if (t.y >= 0 && t.y < CASINO_SIZE && t.x >= 0 && t.x < CASINO_SIZE) {
-            COLLISION_MAP[t.y][t.x] = true;
-        }
-    });
-});
-
-// Keep seats, roulette mats, spawn, and portal corridors guaranteed walkable
-for (const s of CASINO_DICE_SEATS) COLLISION_MAP[s.tile.y][s.tile.x] = false;
-for (const m of Object.values(CASINO_ROULETTE_MATS)) COLLISION_MAP[m.y][m.x] = false;
-COLLISION_MAP[10][10] = false;
-COLLISION_MAP[11][10] = false;
-COLLISION_MAP[10][11] = false;
-COLLISION_MAP[11][11] = false;
-for (let y = 9; y <= 12; y++) {
-    COLLISION_MAP[y][0] = false;
-    COLLISION_MAP[y][1] = false;
-    COLLISION_MAP[y][CASINO_SIZE - 2] = false;
-    COLLISION_MAP[y][CASINO_SIZE - 1] = false;
-}
-
 // ============================================================================
-// ZONE 2: 🌸 COMPACT SAKURA PARK (20x20)
+// ZONE 2: 🌸 SAKURA PARK (20x20)
 // ============================================================================
 const FOREST_SIZE = ZONE_SIZES.forest;
 export const FOREST_TILES: number[][] = [];
@@ -409,8 +483,20 @@ for (let y = 0; y < FOREST_SIZE; y++) {
             continue;
         }
 
-        // Cobblestone Cross-Paths
-        if ((y >= 9 && y <= 10 && x >= 1 && x <= 18) || (x >= 9 && x <= 10 && y >= 3 && y <= 17)) {
+        // Koi Pond (x: 3..7, y: 14..16 -> leaves 2 full south bank rows y: 17..18!)
+        if (
+            x >= FOREST_POND_BOUNDS.minX &&
+            x <= FOREST_POND_BOUNDS.maxX &&
+            y >= FOREST_POND_BOUNDS.minY &&
+            y <= FOREST_POND_BOUNDS.maxY
+        ) {
+            FOREST_TILES[y][x] = TileType.WATER;
+            FOREST_COLLISION_MAP[y][x] = true;
+            continue;
+        }
+
+        // Unobstructed Cobblestone Cross-Paths
+        if ((y >= 9 && y <= 10 && x >= 1 && x <= 18) || (x >= 9 && x <= 10 && y >= 2 && y <= 17)) {
             FOREST_TILES[y][x] = TileType.STONE_PATH;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
@@ -424,35 +510,17 @@ for (let y = 0; y < FOREST_SIZE; y++) {
             continue;
         }
 
-        // SW Crystal Koi Pond & Pier (x: 4..7, y: 13..17)
-        if (x >= 4 && x <= 7 && y >= 13 && y <= 17) {
-            if (x >= 5 && x <= 6 && y === 13) {
-                FOREST_TILES[y][x] = TileType.WOOD_PARQUET;
-                FOREST_COLLISION_MAP[y][x] = false;
-            } else if (x >= 5 && x <= 7 && y >= 14 && y <= 16) {
-                FOREST_TILES[y][x] = TileType.WATER;
-                FOREST_COLLISION_MAP[y][x] = true;
-            } else {
-                FOREST_TILES[y][x] = TileType.FLOWER_PATCH;
-                FOREST_COLLISION_MAP[y][x] = false;
-            }
-            continue;
-        }
-
-        // NW & NE Sakura Duel Dojo Clearings
-        if (
-            (x >= 5 && x <= 7 && y >= 4 && y <= 6) ||
-            (x >= 13 && x <= 15 && y >= 4 && y <= 6)
-        ) {
+        // NW Sakura Duel Dojo Courtyard
+        if (x >= 4 && x <= 7 && y >= 3 && y <= 6) {
             FOREST_TILES[y][x] = TileType.FLOWER_PATCH;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
 
-        // SE Sky Wish Shrine Sanctuary (x: 13..16, y: 13..16)
-        if (x >= 13 && x <= 16 && y >= 13 && y <= 16) {
+        // SE Sky Wish Shrine Sanctuary
+        if (x >= 14 && x <= 17 && y >= 14 && y <= 17) {
             FOREST_TILES[y][x] =
-                x >= 13 && x <= 15 && y >= 13 && y <= 15 ? TileType.GOLD_BORDER : TileType.FLOWER_PATCH;
+                x >= 14 && x <= 16 && y >= 14 && y <= 16 ? TileType.GOLD_BORDER : TileType.FLOWER_PATCH;
             FOREST_COLLISION_MAP[y][x] = false;
             continue;
         }
@@ -477,100 +545,85 @@ for (let y = 0; y < FOREST_SIZE; y++) {
 }
 
 export const FOREST_OBJECTS: WorldObject[] = [
-    // Central Bonfire & Log Benches
+    // Central Bonfire & Spaced Solid Log Benches (0 road-blocking lamps!)
     {
         id: 'forest-campfire',
         type: 'campfire_pit',
         x: FOREST_STATIONS.campfire.x,
         y: FOREST_STATIONS.campfire.y,
-        width: 1.0,
-        height: 1.0,
+        width: 0.72,
+        height: 0.72,
         solidTiles: [{ x: 10, y: 10 }]
     },
-    { id: 'forest-bench-nw', type: 'log_bench', x: 8.5, y: 8.5, width: 0.8, height: 0.8, solidTiles: [{ x: 8, y: 8 }] },
-    { id: 'forest-bench-ne', type: 'log_bench', x: 11.5, y: 8.5, width: 0.8, height: 0.8, solidTiles: [{ x: 11, y: 8 }] },
-    { id: 'forest-bench-sw', type: 'log_bench', x: 8.5, y: 11.5, width: 0.8, height: 0.8, solidTiles: [{ x: 8, y: 11 }] },
-    { id: 'forest-bench-se', type: 'log_bench', x: 11.5, y: 11.5, width: 0.8, height: 0.8, solidTiles: [{ x: 11, y: 11 }] },
+    { id: 'forest-bench-nw', type: 'log_bench', x: 7.5, y: 7.5, width: 0.58, height: 0.44, solidTiles: [{ x: 7, y: 7 }] },
+    { id: 'forest-bench-ne', type: 'log_bench', x: 12.5, y: 7.5, width: 0.58, height: 0.44, solidTiles: [{ x: 12, y: 7 }] },
+    { id: 'forest-bench-sw', type: 'log_bench', x: 7.5, y: 12.5, width: 0.58, height: 0.44, solidTiles: [{ x: 7, y: 12 }] },
+    { id: 'forest-bench-se', type: 'log_bench', x: 12.5, y: 12.5, width: 0.58, height: 0.44, solidTiles: [{ x: 12, y: 12 }] },
 
-    // Sakura Duel Dojo Tables
+    // Single Iconic NW Sakura Duel Dojo Courtyard
     {
         id: 'forest-dojo-1',
         type: 'picnic_table',
         x: FOREST_STATIONS.picnic.x,
         y: FOREST_STATIONS.picnic.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 6, y: 5 }]
-    },
-    {
-        id: 'forest-dojo-2',
-        type: 'picnic_table',
-        x: FOREST_DOJO_ALT_CENTER.x,
-        y: FOREST_DOJO_ALT_CENTER.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 14, y: 5 }]
+        width: 0.84,
+        height: 0.84,
+        solidTiles: [{ x: 5, y: 4 }]
     },
 
-    // Koi Pond Pier & Boat
+    // NE Sakura Camp Glade
+    { id: 'f-tent-1', type: 'camp_tent', x: 16.5, y: 4.5, width: 1.3, height: 0.9, solidTiles: [{ x: 16, y: 4 }] },
+
+    // Koi Pond Pier (Layer 0 floor_prop deck!) & Boat
     {
         id: 'forest-koi-dock',
         type: 'koi_dock',
-        x: 6.0,
-        y: 13.5,
+        x: 8.0,
+        y: 15.5,
         width: 1.0,
         height: 1.0,
+        renderLayer: 'floor_prop',
         solidTiles: []
     },
-    { id: 'f-canoe-1', type: 'canoe_prop', x: 6.5, y: 15.8, width: 0.8, height: 0.8, solidTiles: [] },
+    {
+        id: 'f-canoe-1',
+        type: 'canoe_prop',
+        x: 4.8,
+        y: 15.4,
+        width: 0.8,
+        height: 0.8,
+        renderLayer: 'floor_prop',
+        solidTiles: []
+    },
 
-    // Sky Wish Shrine Torii Gate
+    // SE Sky Wish Shrine Torii Gate
     {
         id: 'forest-firefly-shrine',
         type: 'firefly_shrine',
         x: FOREST_STATIONS.fireflies.x,
         y: FOREST_STATIONS.fireflies.y,
-        width: 1.0,
-        height: 1.0,
-        solidTiles: [{ x: 14, y: 14 }]
+        width: 1.1,
+        height: 0.84,
+        solidTiles: [{ x: 15, y: 15 }]
     },
 
-    // Harmonized Pixel-Voxel Sakura & Pine Canopy Perimeter
-    { id: 'f-sakura-1', type: 'sakura_tree', x: 3.5, y: 4.5, width: 0.8, height: 0.8, solidTiles: [{ x: 3, y: 4 }] },
-    { id: 'f-sakura-2', type: 'sakura_tree', x: 16.5, y: 3.5, width: 0.8, height: 0.8, solidTiles: [{ x: 16, y: 3 }] },
-    { id: 'f-sakura-3', type: 'sakura_tree', x: 3.5, y: 15.5, width: 0.8, height: 0.8, solidTiles: [{ x: 3, y: 15 }] },
-    { id: 'f-sakura-4', type: 'sakura_tree', x: 17.5, y: 12.5, width: 0.8, height: 0.8, solidTiles: [{ x: 17, y: 12 }] },
-    { id: 'f-sakura-5', type: 'sakura_tree', x: 9.5, y: 2.5, width: 0.8, height: 0.8, solidTiles: [{ x: 9, y: 2 }] },
-    { id: 'f-pine-1', type: 'pine_tree', x: 2.5, y: 2.5, width: 0.8, height: 0.8, solidTiles: [{ x: 2, y: 2 }] },
-    { id: 'f-pine-2', type: 'pine_tree', x: 17.5, y: 6.5, width: 0.8, height: 0.8, solidTiles: [{ x: 17, y: 6 }] },
-    { id: 'f-pine-3', type: 'pine_tree', x: 2.5, y: 17.5, width: 0.8, height: 0.8, solidTiles: [{ x: 2, y: 17 }] },
-    { id: 'f-pine-4', type: 'pine_tree', x: 17.5, y: 17.5, width: 0.8, height: 0.8, solidTiles: [{ x: 17, y: 17 }] },
-    { id: 'f-pine-5', type: 'pine_tree', x: 12.5, y: 2.5, width: 0.8, height: 0.8, solidTiles: [{ x: 12, y: 2 }] },
-    { id: 'f-tent-1', type: 'camp_tent', x: 13.5, y: 7.5, width: 1.0, height: 1.0, solidTiles: [{ x: 13, y: 7 }] },
-    { id: 'f-rock-1', type: 'rock', x: 4.4, y: 14.2, width: 0.6, height: 0.6, solidTiles: [] },
-    { id: 'f-rock-2', type: 'rock', x: 12.4, y: 15.6, width: 0.6, height: 0.6, solidTiles: [] },
-    { id: 'f-bush-1', type: 'bush', x: 5.5, y: 2.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-2', type: 'bush', x: 16.5, y: 8.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-bush-3', type: 'bush', x: 9.5, y: 17.5, width: 0.5, height: 0.5, solidTiles: [] },
-    { id: 'f-lamp-1', type: 'street_lamp', x: 7.5, y: 9.5, width: 0.5, height: 0.5, solidTiles: [{ x: 7, y: 9 }] },
-    { id: 'f-lamp-2', type: 'street_lamp', x: 12.5, y: 9.5, width: 0.5, height: 0.5, solidTiles: [{ x: 12, y: 9 }] },
-    { id: 'f-lamp-3', type: 'street_lamp', x: 12.5, y: 13.5, width: 0.5, height: 0.5, solidTiles: [{ x: 12, y: 13 }] }
+    // Habbo Rule #1: Back-wall trees strictly on N/W walls flanking signs!
+    { id: 'f-sakura-1', type: 'sakura_tree', x: 1.5, y: 1.5, width: 0.6, height: 0.6, solidTiles: [{ x: 1, y: 1 }] },
+    { id: 'f-sakura-2', type: 'sakura_tree', x: 5.5, y: 1.5, width: 0.6, height: 0.6, solidTiles: [{ x: 5, y: 1 }] },
+    { id: 'f-sakura-3', type: 'sakura_tree', x: 15.5, y: 1.5, width: 0.6, height: 0.6, solidTiles: [{ x: 15, y: 1 }] },
+    { id: 'f-pine-1', type: 'pine_tree', x: 18.5, y: 1.5, width: 0.6, height: 0.6, solidTiles: [{ x: 18, y: 1 }] },
+    { id: 'f-pine-2', type: 'pine_tree', x: 1.5, y: 5.5, width: 0.6, height: 0.6, solidTiles: [{ x: 1, y: 5 }] },
+    { id: 'f-sakura-4', type: 'sakura_tree', x: 1.5, y: 18.5, width: 0.6, height: 0.6, solidTiles: [{ x: 1, y: 18 }] },
+
+    // Non-blocking decorative rocks & bushes tucked cleanly along pond/edges
+    { id: 'f-rock-1', type: 'rock', x: 3.2, y: 13.4, width: 0.5, height: 0.5, renderLayer: 'floor_prop', solidTiles: [] },
+    { id: 'f-rock-2', type: 'rock', x: 13.2, y: 17.6, width: 0.5, height: 0.5, renderLayer: 'floor_prop', solidTiles: [] },
+    { id: 'f-bush-1', type: 'bush', x: 17.8, y: 8.2, width: 0.4, height: 0.4, solidTiles: [] },
+    { id: 'f-bush-2', type: 'bush', x: 9.5, y: 18.2, width: 0.4, height: 0.4, solidTiles: [] }
 ];
 
-FOREST_OBJECTS.forEach((obj) => {
-    obj.solidTiles?.forEach((t) => {
-        if (t.y >= 0 && t.y < FOREST_SIZE && t.x >= 0 && t.x < FOREST_SIZE) {
-            FOREST_COLLISION_MAP[t.y][t.x] = true;
-        }
-    });
-});
-for (let y = 8; y <= 11; y++) {
-    FOREST_COLLISION_MAP[y][0] = false;
-    FOREST_COLLISION_MAP[y][1] = false;
-}
-
 // ============================================================================
-// ZONE 3: 🏛️ COMPACT GRAND ART MUSEUM (22x22, ALL 25 PEDESTALS!)
+// ZONE 3: 🏛️ GRAND ART MUSEUM (22x22, CLOISTER + OPEN-EAST ROTUNDA, ALL 25 SPOTS)
 // ============================================================================
 const MUSEUM_SIZE = ZONE_SIZES.museum;
 export const MUSEUM_TILES: number[][] = [];
@@ -600,31 +653,23 @@ for (let y = 0; y < MUSEUM_SIZE; y++) {
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-        // Royal Velvet Gallery Cross-Walkways
-        if (((x === 10 || x === 11) && y >= 2 && y <= 19) || ((y === 10 || y === 11) && x >= 2 && x <= 20)) {
+        // Royal Velvet East Portal Approach Avenue (y: 9..12, x: 14..20)
+        if (y >= 9 && y <= 12 && x >= 14 && x <= 20) {
             MUSEUM_TILES[y][x] = TileType.VIP_WALKWAY;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-        // Central Grand Rotunda (x: 8..13, y: 8..13)
-        if (x >= 8 && x <= 13 && y >= 8 && y <= 13) {
-            MUSEUM_TILES[y][x] = (x + y) % 2 === 0 ? TileType.GOLD_BORDER : TileType.MARBLE_WHITE;
+        // Central Grand Rotunda (x: 6..15, y: 6..15)
+        if (x >= 6 && x <= 15 && y >= 6 && y <= 15) {
+            MUSEUM_TILES[y][x] =
+                x >= 8 && x <= 13 && y >= 8 && y <= 13 && (x + y) % 2 === 0
+                    ? TileType.GOLD_BORDER
+                    : TileType.MARBLE_WHITE;
             MUSEUM_COLLISION_MAP[y][x] = false;
             continue;
         }
-        // Four Warm Parquet Corner Gallery Wings
-        if (
-            (x >= 2 && x <= 8 && y >= 2 && y <= 7) ||
-            (x >= 13 && x <= 19 && y >= 2 && y <= 7) ||
-            (x >= 2 && x <= 8 && y >= 14 && y <= 19) ||
-            (x >= 13 && x <= 19 && y >= 14 && y <= 19)
-        ) {
-            MUSEUM_TILES[y][x] = TileType.WOOD_PARQUET;
-            MUSEUM_COLLISION_MAP[y][x] = false;
-            continue;
-        }
-
-        MUSEUM_TILES[y][x] = TileType.MARBLE_WHITE;
+        // Outer Cloister Gallery Promenade
+        MUSEUM_TILES[y][x] = TileType.WOOD_PARQUET;
         MUSEUM_COLLISION_MAP[y][x] = false;
     }
 }
@@ -637,96 +682,288 @@ for (let y = 0; y < MUSEUM_SIZE; y++) {
     }
 }
 
-export const MUSEUM_OBJECTS: WorldObject[] = [
-    ...MUSEUM_PEDESTAL_LOCATIONS.map((loc) => ({
-        id: `museum-spot-${loc.spotNumber}`,
-        type: 'museum_pedestal' as const,
-        x: loc.x,
-        y: loc.y,
-        width: 0.9,
-        height: 0.9,
-        solidTiles: [{ x: Math.floor(loc.x), y: Math.floor(loc.y) }],
-        data: { spotNumber: loc.spotNumber, wingName: loc.wingName }
-    })),
-    // Classical Columns framing the Rotunda corners
-    { id: 'museum-col-1', type: 'museum_column', x: 7.5, y: 7.5, width: 0.5, height: 0.5, solidTiles: [{ x: 7, y: 7 }] },
-    { id: 'museum-col-2', type: 'museum_column', x: 14.5, y: 7.5, width: 0.5, height: 0.5, solidTiles: [{ x: 14, y: 7 }] },
-    { id: 'museum-col-3', type: 'museum_column', x: 7.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 7, y: 14 }] },
-    { id: 'museum-col-4', type: 'museum_column', x: 14.5, y: 14.5, width: 0.5, height: 0.5, solidTiles: [{ x: 14, y: 14 }] }
+export const MUSEUM_OBJECTS: WorldObject[] = MUSEUM_PEDESTAL_LOCATIONS.map((loc) => ({
+    id: `museum-spot-${loc.spotNumber}`,
+    type: 'museum_pedestal' as const,
+    x: loc.x,
+    y: loc.y,
+    width: 0.74,
+    height: 0.74,
+    solidTiles: [{ x: Math.floor(loc.x), y: Math.floor(loc.y) }],
+    data: { spotNumber: loc.spotNumber, wingName: loc.wingName }
+}));
+
+// ============================================================================
+// UNIFIED TYPED COLLISION WORLDS (K1)
+// ============================================================================
+const CASINO_COLLIDERS: ColliderPrimitive[] = [
+    makeWallFlushRRect('dj-stage', 12.0, 1.5, 2.0, 0.9, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('club-speaker-l', 9.5, 1.5, 0.64, 0.64, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('club-speaker-r', 14.5, 1.5, 0.64, 0.64, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('bar-1', 4.5, 1.5, 1.2, 0.84, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('vip-sofa-1', 1.5, 4.5, 0.84, 0.84, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('vip-sofa-2', 1.5, 7.5, 0.84, 0.84, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('arcade-cabinet-1', ARCADE_CABINETS.snake.x, ARCADE_CABINETS.snake.y, 0.8, 0.8, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('arcade-cabinet-2', ARCADE_CABINETS.breaker.x, ARCADE_CABINETS.breaker.y, 0.8, 0.8, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('graffiti-billboard', 1.5, 18.5, 0.72, 1.9, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('dice-duel-table', 5.5, 8.5, 0.84, 0.84, 0.16, CASINO_SIZE),
+    makeWallFlushRRect('meme-roulette-wheel', 18.5, 8.5, 0.84, 0.84, 0.16, CASINO_SIZE),
+    makeWallFlushRRect('crash-rocket-terminal', 5.5, 16.0, 0.84, 0.84, 0.16, CASINO_SIZE),
+    makeWallFlushRRect('blackjack-table', 9.0, 16.5, 0.84, 0.84, 0.16, CASINO_SIZE),
+    // Merged twin slot machines (zero internal seam crack!)
+    makeWallFlushRRect('slots-merged', 16.0, 16.5, 1.76, 0.8, 0.16, CASINO_SIZE),
+    makeWallFlushRRect('cyber-mines-table', 20.5, 16.5, 0.82, 0.82, 0.16, CASINO_SIZE),
+    { id: 'central-fountain', kind: 'circle', x: 12.0, y: 20.2, r: 0.96 },
+    makeWallSealedCircle('tree-nw', 1.5, 1.5, 0.3, CASINO_SIZE),
+    makeWallSealedCircle('tree-sw', 1.5, 22.0, 0.3, CASINO_SIZE),
+    makeWallSealedCircle('tree-se', 21.8, 21.8, 0.3, CASINO_SIZE)
 ];
 
-MUSEUM_OBJECTS.forEach((obj) => {
-    obj.solidTiles?.forEach((t) => {
-        if (t.y >= 0 && t.y < MUSEUM_SIZE && t.x >= 0 && t.x < MUSEUM_SIZE) {
-            MUSEUM_COLLISION_MAP[t.y][t.x] = true;
-        }
-    });
-});
-for (let y = 9; y <= 12; y++) {
-    MUSEUM_COLLISION_MAP[y][MUSEUM_SIZE - 2] = false;
-    MUSEUM_COLLISION_MAP[y][MUSEUM_SIZE - 1] = false;
+const FOREST_COLLIDERS: ColliderPrimitive[] = [
+    { id: 'forest-campfire', kind: 'circle', x: 10.0, y: 10.0, r: 0.36 },
+    makeWallFlushRRect('forest-bench-nw', 7.5, 7.5, 0.58, 0.44, 0.14, FOREST_SIZE),
+    makeWallFlushRRect('forest-bench-ne', 12.5, 7.5, 0.58, 0.44, 0.14, FOREST_SIZE),
+    makeWallFlushRRect('forest-bench-sw', 7.5, 12.5, 0.58, 0.44, 0.14, FOREST_SIZE),
+    makeWallFlushRRect('forest-bench-se', 12.5, 12.5, 0.58, 0.44, 0.14, FOREST_SIZE),
+    makeWallFlushRRect('forest-dojo-1', 5.5, 4.5, 0.84, 0.84, 0.16, FOREST_SIZE),
+    makeWallFlushRRect('f-tent-1', 16.5, 4.5, 1.3, 0.9, 0.16, FOREST_SIZE),
+    makeWallFlushRRect('forest-firefly-shrine', 15.5, 15.5, 1.1, 0.84, 0.16, FOREST_SIZE),
+    {
+        id: 'forest-pond',
+        kind: 'rrect',
+        minX: FOREST_POND_BOUNDS.minX,
+        maxX: FOREST_POND_BOUNDS.maxX + 1,
+        minY: FOREST_POND_BOUNDS.minY,
+        maxY: FOREST_POND_BOUNDS.maxY + 1,
+        cr: 0.18
+    },
+    makeWallSealedCircle('f-sakura-1', 1.5, 1.5, 0.3, FOREST_SIZE),
+    makeWallSealedCircle('f-sakura-2', 5.5, 1.5, 0.3, FOREST_SIZE),
+    makeWallSealedCircle('f-sakura-3', 15.5, 1.5, 0.3, FOREST_SIZE),
+    makeWallSealedCircle('f-pine-1', 18.5, 1.5, 0.3, FOREST_SIZE),
+    makeWallSealedCircle('f-pine-2', 1.5, 5.5, 0.3, FOREST_SIZE),
+    makeWallSealedCircle('f-sakura-4', 1.5, 18.5, 0.3, FOREST_SIZE)
+];
+
+const MUSEUM_COLLIDERS: ColliderPrimitive[] = MUSEUM_PEDESTAL_LOCATIONS.map((loc) =>
+    makeWallFlushRRect(`museum-spot-${loc.spotNumber}`, loc.x, loc.y, 0.74, 0.74, 0.14, MUSEUM_SIZE)
+);
+
+export const ZONE_COLLISION_WORLDS: Record<WorldZone, ZoneCollisionWorld> = {
+    casino: {
+        zone: 'casino',
+        size: CASINO_SIZE,
+        colliders: CASINO_COLLIDERS,
+        portals: getPortalsForZone('casino')
+    },
+    forest: {
+        zone: 'forest',
+        size: FOREST_SIZE,
+        colliders: FOREST_COLLIDERS,
+        portals: getPortalsForZone('forest')
+    },
+    museum: {
+        zone: 'museum',
+        size: MUSEUM_SIZE,
+        colliders: MUSEUM_COLLIDERS,
+        portals: getPortalsForZone('museum')
+    }
+};
+
+export function getZoneCollisionWorld(zone: WorldZone = 'casino'): ZoneCollisionWorld {
+    return ZONE_COLLISION_WORLDS[zone] ?? ZONE_COLLISION_WORLDS.casino;
 }
+
+function signedDistCircle(px: number, py: number, x: number, y: number, r: number): number {
+    return Math.hypot(px - x, py - y) - r;
+}
+
+function signedDistRoundedRect(
+    px: number,
+    py: number,
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number,
+    cr: number
+): number {
+    const r = Math.min(cr, (maxX - minX) / 2, (maxY - minY) / 2);
+    const rx = clamp(px, minX + r, maxX - r);
+    const ry = clamp(py, minY + r, maxY - r);
+    if (px >= minX + r && px <= maxX - r && py >= minY + r && py <= maxY - r) {
+        return -Math.min(px - minX, maxX - px, py - minY, maxY - py);
+    }
+    return Math.hypot(px - rx, py - ry) - r;
+}
+
+function isPointInPortalGapY(portals: PortalDef[], edge: 'west' | 'east', py: number): boolean {
+    for (let i = 0; i < portals.length; i++) {
+        const p = portals[i];
+        if (p.wallEdge === edge && py >= p.wallMinY && py <= p.wallMaxY + 1) return true;
+    }
+    return false;
+}
+
+function isInsideWorldBounds(px: number, py: number, world: ZoneCollisionWorld, margin = 0): boolean {
+    const inWest = isPointInPortalGapY(world.portals, 'west', py);
+    const inEast = isPointInPortalGapY(world.portals, 'east', py);
+    const minX = inWest ? 0.2 : 1.0 + margin;
+    const maxX = inEast ? world.size - 0.2 : world.size - 1.0 - margin;
+    return px >= minX && px <= maxX && py >= 1.0 + margin && py <= world.size - 1.0 - margin;
+}
+
+export function minColliderSignedDist(world: ZoneCollisionWorld, px: number, py: number): number {
+    const inWest = isPointInPortalGapY(world.portals, 'west', py);
+    const inEast = isPointInPortalGapY(world.portals, 'east', py);
+    let d = Math.min(py - 1.0, world.size - 1.0 - py);
+    if (!inWest) d = Math.min(d, px - 1.0);
+    if (!inEast) d = Math.min(d, world.size - 1.0 - px);
+
+    // Rounded portal doorway jambs (cornerR = 0.18) so entering/exiting never snags
+    for (let i = 0; i < world.portals.length; i++) {
+        const p = world.portals[i];
+        const wallX = p.wallEdge === 'west' ? 1.0 : world.size - 1.0;
+        const jTop = signedDistCircle(px, py, wallX, p.wallMinY, 0.02);
+        const jBot = signedDistCircle(px, py, wallX, p.wallMaxY + 1, 0.02);
+        if (jTop < d) d = jTop;
+        if (jBot < d) d = jBot;
+    }
+
+    const cols = world.colliders;
+    for (let i = 0; i < cols.length; i++) {
+        const c = cols[i];
+        const cd =
+            c.kind === 'circle'
+                ? signedDistCircle(px, py, c.x, c.y, c.r)
+                : signedDistRoundedRect(px, py, c.minX, c.maxX, c.minY, c.maxY, c.cr);
+        if (cd < d) d = cd;
+    }
+    return d;
+}
+
+export function sweptCircleClear(
+    world: ZoneCollisionWorld,
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    radius = PLAYER_COLLISION_RADIUS
+): boolean {
+    const dist = Math.hypot(bx - ax, by - ay);
+    const steps = Math.max(2, Math.ceil(dist * 10));
+    for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        if (minColliderSignedDist(world, ax + (bx - ax) * t, ay + (by - ay) * t) < radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Populate legacy boolean COLLISION_MAPs cleanly from ZoneCollisionWorld
+function syncBooleanCollisionMap(world: ZoneCollisionWorld, map: boolean[][]) {
+    for (let y = 1; y < world.size - 1; y++) {
+        for (let x = 1; x < world.size - 1; x++) {
+            map[y][x] = minColliderSignedDist(world, x + 0.5, y + 0.5) < 0.05;
+        }
+    }
+    for (const p of world.portals) {
+        const edgeX = p.wallEdge === 'west' ? 0 : world.size - 1;
+        for (let y = p.wallMinY; y <= p.wallMaxY; y++) {
+            map[y][edgeX] = false;
+        }
+    }
+}
+
+syncBooleanCollisionMap(ZONE_COLLISION_WORLDS.casino, COLLISION_MAP);
+syncBooleanCollisionMap(ZONE_COLLISION_WORLDS.forest, FOREST_COLLISION_MAP);
+syncBooleanCollisionMap(ZONE_COLLISION_WORLDS.museum, MUSEUM_COLLISION_MAP);
 
 // ============================================================================
 // DISTRICT SUB-ZONES (for 2s arrival ribbon & top-left label)
 // ============================================================================
 export const ZONES: ZoneTrigger[] = [
-    { id: 'zone-nightclub', name: '🪩 Club Neon DJ Stage', minX: 6, maxX: 15, minY: 1, maxY: 5, type: 'nightclub' },
-    { id: 'zone-casino', name: '🎲 High Roller Casino', minX: 5, maxX: 15, minY: 6, maxY: 15, type: 'casino' },
-    { id: 'zone-plaza', name: '⛲ Grand Atrium Plaza', minX: 5, maxX: 16, minY: 16, maxY: 20, type: 'plaza' },
-    { id: 'zone-vault', name: '🍸 West VIP Lounge', minX: 1, maxX: 4, minY: 6, maxY: 15, type: 'vault' },
-    { id: 'zone-arcade', name: '🕹️ Retro Arcade & Alley', minX: 16, maxX: 21, minY: 6, maxY: 15, type: 'arcade' }
+    { id: 'zone-nightclub', name: '🪩 Club Neon DJ Stage', minX: 7, maxX: 16, minY: 1, maxY: 8, type: 'nightclub' },
+    { id: 'zone-vault', name: '🍸 West VIP Bar & Lounge', minX: 1, maxX: 6, minY: 1, maxY: 8, type: 'vault' },
+    { id: 'zone-arcade', name: '🕹️ Retro Arcade', minX: 17, maxX: 22, minY: 1, maxY: 5, type: 'arcade' },
+    { id: 'zone-plaza', name: '⛲ Grand Atrium Plaza', minX: 7, maxX: 16, minY: 19, maxY: 22, type: 'plaza' },
+    { id: 'zone-casino', name: '🎲 High Roller Casino', minX: 1, maxX: 22, minY: 6, maxY: 22, type: 'casino' }
 ];
 
 export const FOREST_ZONES: ZoneTrigger[] = [
-    { id: 'forest-campfire', name: '🔥 Bonfire Hot-Take Arena', minX: 8, maxX: 11, minY: 8, maxY: 11, type: 'forest' },
-    { id: 'forest-picnic-nw', name: '⚔️ Sakura Duel Dojo', minX: 4, maxX: 16, minY: 3, maxY: 7, type: 'forest' },
-    { id: 'forest-pond', name: '🏁 Midnight Koi Derby Pond', minX: 3, maxX: 8, minY: 12, maxY: 17, type: 'forest' },
-    { id: 'forest-shrine', name: '🏮 Sky Wish Lantern Shrine', minX: 12, maxX: 17, minY: 12, maxY: 17, type: 'forest' }
+    { id: 'forest-campfire', name: '🔥 Bonfire Hot-Take Arena', minX: 7, maxX: 13, minY: 7, maxY: 13, type: 'forest' },
+    { id: 'forest-picnic-nw', name: '⚔️ Sakura Duel Dojo', minX: 2, maxX: 8, minY: 2, maxY: 7, type: 'forest' },
+    { id: 'forest-pond', name: '🏁 Midnight Koi Derby Pond', minX: 2, maxX: 9, minY: 13, maxY: 18, type: 'forest' },
+    { id: 'forest-shrine', name: '🏮 Sky Wish Lantern Shrine', minX: 13, maxX: 18, minY: 13, maxY: 18, type: 'forest' }
 ];
 
 export const MUSEUM_ZONES: ZoneTrigger[] = [
-    { id: 'museum-rotunda', name: '🏛️ Grand Rotunda (#11–#15)', minX: 8, maxX: 13, minY: 8, maxY: 13, type: 'museum' },
-    { id: 'museum-nw', name: '🖼️ NW Renaissance (#1–#5)', minX: 1, maxX: 9, minY: 1, maxY: 7, type: 'museum' },
-    { id: 'museum-ne', name: '🧱 NE Voxel Pavilion (#6–#10)', minX: 12, maxX: 20, minY: 1, maxY: 7, type: 'museum' },
-    { id: 'museum-sw', name: '🎨 SW Modern Wing (#16–#20)', minX: 1, maxX: 9, minY: 14, maxY: 20, type: 'museum' },
-    { id: 'museum-se', name: '✨ SE Holo Wing (#21–#25)', minX: 12, maxX: 20, minY: 14, maxY: 20, type: 'museum' }
+    { id: 'museum-rotunda', name: '🏛️ Grand Rotunda (#18–#25)', minX: 5, maxX: 15, minY: 5, maxY: 16, type: 'museum' },
+    { id: 'museum-north', name: '🖼️ North Cloister (#1–#5)', minX: 1, maxX: 20, minY: 1, maxY: 4, type: 'museum' },
+    { id: 'museum-west', name: '🧱 West Cloister (#6–#9)', minX: 1, maxX: 4, minY: 4, maxY: 19, type: 'museum' },
+    { id: 'museum-south', name: '🎨 South Cloister (#10–#15)', minX: 1, maxX: 20, minY: 17, maxY: 20, type: 'museum' },
+    { id: 'museum-east', name: '✨ East Cloister (#16–#17)', minX: 16, maxX: 20, minY: 4, maxY: 18, type: 'museum' }
 ];
 
 // ============================================================================
-// COLLISION & SLIDING (ZONE-SIZE AWARE, STRICTLY z = 0)
+// COLLISION & SLIDING (K1+K2: ADAPTIVE SUB-STEPS, MTV & GEOMETRIC ESCAPER)
 // ============================================================================
-export function isWalkable(gx: number, gy: number, radius = 0.2, zone: WorldZone = 'casino'): boolean {
-    const size = getZoneMapSize(zone);
-    const colMap =
-        zone === 'forest' ? FOREST_COLLISION_MAP : zone === 'museum' ? MUSEUM_COLLISION_MAP : COLLISION_MAP;
+export function isWalkable(
+    gx: number,
+    gy: number,
+    radius = PLAYER_COLLISION_RADIUS,
+    zone: WorldZone = 'casino'
+): boolean {
+    const world = getZoneCollisionWorld(zone);
+    if (!isInsideWorldBounds(gx, gy, world, 0)) return false;
+    return minColliderSignedDist(world, gx, gy) >= radius - 0.001;
+}
 
-    const pMinY = zone === 'forest' ? 8 : 9;
-    const pMaxY = zone === 'forest' ? 12 : 13;
-    if (zone === 'casino' && (gx >= size - 2 || gx <= 2) && gy >= pMinY && gy <= pMaxY) return true;
-    if (zone === 'forest' && gx <= 2 && gy >= pMinY && gy <= pMaxY) return true;
-    if (zone === 'museum' && gx >= size - 2 && gy >= pMinY && gy <= pMaxY) return true;
-
-    if (gx < 1 + radius || gx >= size - 1 - radius || gy < 1 + radius || gy >= size - 1 - radius) {
-        return false;
-    }
-
-    const minTx = Math.floor(gx - radius);
-    const maxTx = Math.floor(gx + radius);
-    const minTy = Math.floor(gy - radius);
-    const maxTy = Math.floor(gy + radius);
-
-    for (let ty = minTy; ty <= maxTy; ty++) {
-        for (let tx = minTx; tx <= maxTx; tx++) {
-            if (tx < 0 || tx >= size || ty < 0 || ty >= size) return false;
-            if (colMap[ty][tx]) {
-                const closestX = clamp(gx, tx, tx + 1);
-                const closestY = clamp(gy, ty, ty + 1);
-                if (Math.hypot(gx - closestX, gy - closestY) < radius) return false;
+function resolveCircleVsPrimitive(
+    px: number,
+    py: number,
+    c: ColliderPrimitive,
+    radius: number
+): { x: number; y: number } {
+    if (c.kind === 'circle') {
+        const dx = px - c.x;
+        const dy = py - c.y;
+        const dist = Math.hypot(dx, dy);
+        const minDist = c.r + radius;
+        if (dist < minDist) {
+            if (dist > 0.0001) {
+                const push = minDist - dist;
+                return { x: px + (dx / dist) * push, y: py + (dy / dist) * push };
             }
+            return { x: px + minDist, y: py };
         }
+        return { x: px, y: py };
     }
-    return true;
+
+    const r = Math.min(c.cr, (c.maxX - c.minX) / 2, (c.maxY - c.minY) / 2);
+    const rx = clamp(px, c.minX + r, c.maxX - r);
+    const ry = clamp(py, c.minY + r, c.maxY - r);
+    const dx = px - rx;
+    const dy = py - ry;
+    const dist = Math.hypot(dx, dy);
+    const minDist = r + radius;
+    if (dist < minDist) {
+        if (dist > 0.0001) {
+            const push = minDist - dist;
+            return { x: px + (dx / dist) * push, y: py + (dy / dist) * push };
+        }
+        // Deep inside flat core: push along nearest edge normal
+        const dL = px - c.minX;
+        const dR = c.maxX - px;
+        const dT = py - c.minY;
+        const dB = c.maxY - py;
+        const m = Math.min(dL, dR, dT, dB);
+        if (m === dL) return { x: c.minX - radius, y: py };
+        if (m === dR) return { x: c.maxX + radius, y: py };
+        if (m === dT) return { x: px, y: c.minY - radius };
+        return { x: px, y: c.maxY + radius };
+    }
+    return { x: px, y: py };
 }
 
 export function resolveMoveWithSliding(
@@ -734,98 +971,84 @@ export function resolveMoveWithSliding(
     curY: number,
     deltaX: number,
     deltaY: number,
-    radius = 0.22,
+    radius = PLAYER_COLLISION_RADIUS,
     zone: WorldZone = 'casino'
-): { x: number; y: number; moved: boolean } {
-    const size = getZoneMapSize(zone);
-    const colMap =
-        zone === 'forest' ? FOREST_COLLISION_MAP : zone === 'museum' ? MUSEUM_COLLISION_MAP : COLLISION_MAP;
+): { x: number; y: number; moved: boolean; escaped?: boolean } {
+    const world = getZoneCollisionWorld(zone);
+    const size = world.size;
     let px = curX;
     let py = curY;
+    let escaped = false;
 
-    const pMinY = zone === 'forest' ? 8 : 9;
-    const pMaxY = zone === 'forest' ? 11 : 12;
-
-    const curTx = Math.floor(px);
-    const curTy = Math.floor(py);
-    const inPortalCorridor =
-        (zone === 'casino' && (curTx >= size - 2 || curTx <= 1) && curTy >= pMinY && curTy <= pMaxY) ||
-        (zone === 'forest' && curTx <= 1 && curTy >= pMinY && curTy <= pMaxY) ||
-        (zone === 'museum' && curTx >= size - 2 && curTy >= pMinY && curTy <= pMaxY);
-
-    if (
-        !inPortalCorridor &&
-        (curTx <= 0 || curTx >= size - 1 || curTy <= 0 || curTy >= size - 1 || colMap[curTy]?.[curTx])
-    ) {
-        for (let r = 1; r <= 5; r++) {
-            let escaped = false;
-            for (let dy = -r; dy <= r && !escaped; dy++) {
-                for (let dx = -r; dx <= r && !escaped; dx++) {
-                    const nx = clamp(curTx + dx, 1, size - 2);
-                    const ny = clamp(curTy + dy, 1, size - 2);
-                    if (!colMap[ny]?.[nx]) {
-                        px = nx + 0.5;
-                        py = ny + 0.5;
-                        escaped = true;
-                    }
+    // Geometric-only stuck-escaper (NEVER queries colMap[curTy][curTx] -> zero rubberband!)
+    const outOfBounds = !isInsideWorldBounds(px, py, world, 0);
+    const deeplyEmbedded = minColliderSignedDist(world, px, py) < -0.02;
+    if (outOfBounds || deeplyEmbedded) {
+        outer: for (let r = 0.25; r <= 3.0; r += 0.25) {
+            for (let k = 0; k < 16; k++) {
+                const ang = (k / 16) * Math.PI * 2;
+                const cx = clamp(px + Math.cos(ang) * r, 1 + radius, size - 1 - radius);
+                const cy = clamp(py + Math.sin(ang) * r, 1 + radius, size - 1 - radius);
+                if (isWalkable(cx, cy, radius, zone)) {
+                    px = cx;
+                    py = cy;
+                    escaped = true;
+                    break outer;
                 }
             }
-            if (escaped) break;
         }
     }
 
-    const subSteps = 2;
+    const totalDist = Math.hypot(deltaX, deltaY);
+    const subSteps = Math.max(1, Math.ceil(totalDist / Math.max(0.05, radius * 0.45)));
     const stepX = deltaX / subSteps;
     const stepY = deltaY / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
-        const minXBound = (zone === 'forest' || zone === 'casino') && py >= pMinY && py <= pMaxY + 1 ? 0.2 : 1 + radius;
-        const maxXBound =
-            (zone === 'casino' || zone === 'museum') && py >= pMinY && py <= pMaxY + 1
-                ? size - 0.2
-                : size - 1 - radius;
-        px = clamp(px + stepX, minXBound, maxXBound);
-        py = clamp(py + stepY, 1 + radius, size - 1 - radius);
+        px += stepX;
+        py += stepY;
 
-        const baseTx = Math.floor(px);
-        const baseTy = Math.floor(py);
+        for (let pass = 0; pass < 4; pass++) {
+            const inWest = isPointInPortalGapY(world.portals, 'west', py);
+            const inEast = isPointInPortalGapY(world.portals, 'east', py);
+            const minXBound = inWest ? 0.2 : 1.0 + radius;
+            const maxXBound = inEast ? size - 0.2 : size - 1.0 - radius;
+            px = clamp(px, minXBound, maxXBound);
+            py = clamp(py, 1.0 + radius, size - 1.0 - radius);
 
-        for (let pass = 0; pass < 2; pass++) {
-            for (let ty = baseTy - 1; ty <= baseTy + 1; ty++) {
-                for (let tx = baseTx - 1; tx <= baseTx + 1; tx++) {
-                    if (tx < 0 || tx >= size || ty < 0 || ty >= size) continue;
-                    if (!colMap[ty][tx]) continue;
+            // Smooth rounded portal doorway jamb caps
+            for (let i = 0; i < world.portals.length; i++) {
+                const p = world.portals[i];
+                const wallX = p.wallEdge === 'west' ? 1.0 : size - 1.0;
+                const topRes = resolveCircleVsPrimitive(
+                    px,
+                    py,
+                    { id: 'jamb-top', kind: 'circle', x: wallX, y: p.wallMinY, r: 0.02 },
+                    radius
+                );
+                px = topRes.x;
+                py = topRes.y;
+                const botRes = resolveCircleVsPrimitive(
+                    px,
+                    py,
+                    { id: 'jamb-bot', kind: 'circle', x: wallX, y: p.wallMaxY + 1, r: 0.02 },
+                    radius
+                );
+                px = botRes.x;
+                py = botRes.y;
+            }
 
-                    const closestX = clamp(px, tx, tx + 1);
-                    const closestY = clamp(py, ty, ty + 1);
-                    const diffX = px - closestX;
-                    const diffY = py - closestY;
-                    const dist = Math.hypot(diffX, diffY);
-
-                    if (dist < radius) {
-                        if (dist > 0.0001) {
-                            const overlap = radius - dist;
-                            px += (diffX / dist) * overlap;
-                            py += (diffY / dist) * overlap;
-                        } else {
-                            const cx = tx + 0.5;
-                            const cy = ty + 0.5;
-                            const odx = px - cx;
-                            const ody = py - cy;
-                            if (Math.abs(odx) >= Math.abs(ody)) {
-                                px = odx >= 0 ? tx + 1 + radius : tx - radius;
-                            } else {
-                                py = ody >= 0 ? ty + 1 + radius : ty - radius;
-                            }
-                        }
-                    }
-                }
+            const cols = world.colliders;
+            for (let i = 0; i < cols.length; i++) {
+                const res = resolveCircleVsPrimitive(px, py, cols[i], radius);
+                px = res.x;
+                py = res.y;
             }
         }
     }
 
     const actualMoved = Math.hypot(px - curX, py - curY) > 0.0005;
-    return { x: px, y: py, moved: actualMoved };
+    return { x: px, y: py, moved: actualMoved, escaped };
 }
 
 export function getCurrentZone(gx: number, gy: number, zone: WorldZone = 'casino'): ZoneTrigger | null {
@@ -861,23 +1084,26 @@ export function drawRichIsometricTile(
 ) {
     ctx.save();
     const isWater = type === TileType.WATER;
-    const isDjRaise =
-        (type === TileType.CHECKER_LIGHT || type === TileType.CHECKER_DARK) && gy <= 3;
-    const cy = isWater ? sy + 6 : isDjRaise ? sy - 4 : sy;
+    const cy = isWater ? sy + 6 : sy;
 
+    // -0.5px expansion seals seams against baked static floor diamonds
     ctx.beginPath();
-    ctx.moveTo(sx, cy - TILE_HEIGHT / 2);
-    ctx.lineTo(sx + TILE_WIDTH / 2, cy);
-    ctx.lineTo(sx, cy + TILE_HEIGHT / 2);
-    ctx.lineTo(sx - TILE_WIDTH / 2, cy);
+    ctx.moveTo(sx, cy - TILE_HEIGHT / 2 - 0.5);
+    ctx.lineTo(sx + TILE_WIDTH / 2 + 0.5, cy);
+    ctx.lineTo(sx, cy + TILE_HEIGHT / 2 + 0.5);
+    ctx.lineTo(sx - TILE_WIDTH / 2 - 0.5, cy);
     ctx.closePath();
+
+    const sp = CLUB_NEON_BOUNDS.spotlight;
+    const isSpotlight = gx >= sp.minX && gx <= sp.maxX && gy >= sp.minY && gy <= sp.maxY;
 
     switch (type) {
         case TileType.CHECKER_LIGHT: {
             const energy = Math.max(0, Math.min(1, beatEnergy));
+            const spotBoost = isSpotlight ? 24 : 0;
             if (neonDropActive) {
                 const hue = (timeMs * 0.24 + (gx + gy) * 34) % 360;
-                const lit = 48 + energy * 24;
+                const lit = 48 + energy * 24 + (isSpotlight ? 8 : 0);
                 ctx.fillStyle = `hsl(${hue.toFixed(0)}, 96%, ${lit.toFixed(0)}%)`;
                 ctx.fill();
                 ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
@@ -885,20 +1111,26 @@ export function drawRichIsometricTile(
                 ctx.stroke();
             } else {
                 const beat = Math.sin(timeMs / 210 + (gx + gy) * 0.55);
-                const boost = energy * 38;
+                const boost = energy * 38 + spotBoost;
                 const r = Math.min(255, Math.floor(18 + boost * 0.9));
                 const g = Math.min(255, Math.floor(190 + 48 * beat + boost));
                 const b = Math.min(255, Math.floor(225 + 25 * beat + boost * 0.6));
                 ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
                 ctx.fill();
+                if (isSpotlight) {
+                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                }
             }
             break;
         }
         case TileType.CHECKER_DARK: {
             const energy = Math.max(0, Math.min(1, beatEnergy));
+            const spotBoost = isSpotlight ? 24 : 0;
             if (neonDropActive) {
                 const hue = (timeMs * 0.24 + (gx - gy) * 38 + 180) % 360;
-                const lit = 42 + energy * 24;
+                const lit = 42 + energy * 24 + (isSpotlight ? 8 : 0);
                 ctx.fillStyle = `hsl(${hue.toFixed(0)}, 94%, ${lit.toFixed(0)}%)`;
                 ctx.fill();
                 ctx.strokeStyle = 'rgba(255, 240, 120, 0.4)';
@@ -906,12 +1138,17 @@ export function drawRichIsometricTile(
                 ctx.stroke();
             } else {
                 const beat = Math.cos(timeMs / 210 + (gx + gy) * 0.55);
-                const boost = energy * 42;
+                const boost = energy * 42 + spotBoost;
                 const r = Math.min(255, Math.floor(198 + 42 * beat + boost));
                 const g = Math.min(255, Math.floor(26 + boost * 0.7));
                 const b = Math.min(255, Math.floor(165 + 65 * beat + boost * 0.8));
                 ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
                 ctx.fill();
+                if (isSpotlight) {
+                    ctx.strokeStyle = 'rgba(255, 230, 255, 0.22)';
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                }
             }
             break;
         }
@@ -927,10 +1164,17 @@ export function drawRichIsometricTile(
             ctx.arc(sx, cy, 6 + wave * 2.5, 0, Math.PI);
             ctx.stroke();
 
-            if ((gx === 5 && gy === 15) || (gx === 7 && gy === 16)) {
-                drawIsoDetailSprite(ctx, 'lily_large', sx, cy, 1.0, wave * 1.1, 0);
-            } else if (gx === 6 && gy === 14) {
-                drawIsoDetailSprite(ctx, 'lily_small', sx, cy, 0.95, -wave, 1);
+            const lily = FOREST_LILYPADS.find((l) => l.x === gx && l.y === gy);
+            if (lily) {
+                drawIsoDetailSprite(
+                    ctx,
+                    lily.kind,
+                    sx,
+                    cy,
+                    lily.kind === 'lily_large' ? 1.0 : 0.95,
+                    lily.kind === 'lily_large' ? wave * 1.1 : -wave,
+                    lily.kind === 'lily_large' ? 0 : 1
+                );
             }
             break;
         }
@@ -1011,19 +1255,34 @@ export function drawRichIsometricTile(
 
 export class StaticFloorCache {
     public canvas: HTMLCanvasElement | null = null;
+    public zone: WorldZone | null = null;
     public originX = 0;
     public originY = 0;
     public width = 0;
     public height = 0;
 
     public build(zone: WorldZone = 'casino') {
+        this.dispose();
         const tiles = zone === 'forest' ? FOREST_TILES : zone === 'museum' ? MUSEUM_TILES : WORLD_TILES;
-        const baked = bakeStaticZoneFloor(zone, tiles);
+        const colliders = getZoneCollisionWorld(zone).colliders;
+        const baked = bakeStaticZoneFloor(zone, tiles, colliders);
         if (!baked) return;
         this.canvas = baked.canvas;
+        this.zone = zone;
         this.originX = baked.originX;
         this.originY = baked.originY;
         this.width = baked.width;
         this.height = baked.height;
+    }
+
+    public dispose() {
+        if (this.canvas) {
+            this.canvas.width = 0;
+            this.canvas.height = 0;
+            this.canvas = null;
+        }
+        this.zone = null;
+        this.width = 0;
+        this.height = 0;
     }
 }

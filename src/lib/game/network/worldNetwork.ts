@@ -15,18 +15,24 @@ import { supabase } from '$lib/supabaseClient';
 import { toCompactAvatarUrl } from '$lib/utils/avatar';
 import type { PlayerAvatarState, DanceMoveType } from '../isometric/avatarSprite';
 import type { IsoDirection } from '../isometric/isoMath';
-import { lerp } from '../isometric/isoMath';
+import { lerp, clamp } from '../isometric/isoMath';
+import { LAYOUT_VERSION, ZONE_SPAWNS, getZoneMapSize } from '../isometric/stationRegistry';
 import type { PlayerScore, DiceSeat, DiceDuelSnapshot } from '../activities/diceDuel';
 import type { RouletteSector } from '../activities/rouletteGame';
 import type { PlayerEconomyStats, UwuTransferRecord } from '../economy/worldEconomy';
 import type { PublicShotgunView, DuelLastEvent, ShotgunItem } from '../activities/shotgunDuel';
 import type { ClubFxEvent } from '../activities/clubNeon';
 
+function dataSafeNum(v: unknown, fallback: number): number {
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
 export interface RemotePlayer extends PlayerAvatarState {
     targetX: number;
     targetY: number;
     lastNetworkTs: number;
     zone: 'casino' | 'forest' | 'museum';
+    layoutVersion?: number;
 }
 
 export type DojoPvPItem = ShotgunItem;
@@ -128,7 +134,7 @@ export class WorldNetworkManager {
     }
 
     private getZoneChannelName(zone: 'casino' | 'forest' | 'museum'): string {
-        return `uwu_world:zone_${zone}_v1`;
+        return `uwu_world:zone_${zone}_v${LAYOUT_VERSION}`;
     }
 
     public getAdaptiveBroadcastIntervalMs(zone: 'casino' | 'forest' | 'museum' = this.currentZoneName): number {
@@ -146,6 +152,7 @@ export class WorldNetworkManager {
             y: this.localPlayerState.y,
             dir: this.localPlayerState.dir,
             zone: this.localPlayerState.zone || this.currentZoneName,
+            lv: LAYOUT_VERSION,
             chips: this.localPlayerState.chips ?? 2500,
             wins: this.localPlayerState.wins ?? 0,
             losses: this.localPlayerState.losses ?? 0
@@ -174,13 +181,18 @@ export class WorldNetworkManager {
                 const p = this.remotePlayers.get(payload.id);
                 if (p) {
                     const zoneChanged = payload.zone && payload.zone !== p.zone;
-                    p.targetX = payload.x;
-                    p.targetY = payload.y;
+                    const zName = (payload.zone || p.zone || zone) as 'casino' | 'forest' | 'museum';
+                    const maxCoord = getZoneMapSize(zName) - 0.5;
+                    const clampedX = clamp(dataSafeNum(payload.x, ZONE_SPAWNS[zName].x), 0.5, maxCoord);
+                    const clampedY = clamp(dataSafeNum(payload.y, ZONE_SPAWNS[zName].y), 0.5, maxCoord);
+                    p.targetX = clampedX;
+                    p.targetY = clampedY;
                     if (zoneChanged) {
-                        p.x = payload.x;
-                        p.y = payload.y;
-                        p.zone = payload.zone;
+                        p.x = clampedX;
+                        p.y = clampedY;
+                        p.zone = zName;
                     }
+                    p.layoutVersion = LAYOUT_VERSION;
                     p.dir = payload.dir;
                     p.isWalking = payload.isWalking;
                     p.isDancing = payload.isDancing;
@@ -191,24 +203,29 @@ export class WorldNetworkManager {
                     if (typeof payload.losses === 'number') p.losses = payload.losses;
                     p.lastNetworkTs = Date.now();
                 } else {
+                    const zName = (payload.zone || zone) as 'casino' | 'forest' | 'museum';
+                    const maxCoord = getZoneMapSize(zName) - 0.5;
+                    const clampedX = clamp(dataSafeNum(payload.x, ZONE_SPAWNS[zName].x), 0.5, maxCoord);
+                    const clampedY = clamp(dataSafeNum(payload.y, ZONE_SPAWNS[zName].y), 0.5, maxCoord);
                     this.remotePlayers.set(payload.id, {
                         id: payload.id,
                         username: payload.username || 'player',
                         avatarUrl: payload.avatarUrl || '/unicorn.png',
-                        x: payload.x,
-                        y: payload.y,
-                        targetX: payload.x,
-                        targetY: payload.y,
+                        x: clampedX,
+                        y: clampedY,
+                        targetX: clampedX,
+                        targetY: clampedY,
                         dir: payload.dir,
                         isWalking: payload.isWalking,
                         isDancing: payload.isDancing,
                         danceMove: payload.danceMove || 'disco',
                         isSpeaking: payload.isSpeaking,
                         walkAnimTick: 0,
-                        chips: payload.chips ?? 2500,
-                        wins: payload.wins ?? 0,
-                        losses: payload.losses ?? 0,
-                        zone: payload.zone || zone,
+                        chips: dataSafeNum(payload.chips, 2500),
+                        wins: dataSafeNum(payload.wins, 0),
+                        losses: dataSafeNum(payload.losses, 0),
+                        zone: zName,
+                        layoutVersion: LAYOUT_VERSION,
                         lastNetworkTs: Date.now()
                     });
                     this.onPeerJoined(payload.id, this.hasInitialPresenceSynced);
@@ -338,16 +355,22 @@ export class WorldNetworkManager {
                         activeIds.add(data.id);
 
                         if (data.id !== this.localUserId) {
+                            const peerZone = (data.zone || 'casino') as 'casino' | 'forest' | 'museum';
+                            const sp = ZONE_SPAWNS[peerZone] || ZONE_SPAWNS.casino;
+                            const maxCoord = getZoneMapSize(peerZone) - 0.5;
+                            const px = clamp(typeof data.x === 'number' ? data.x : sp.x, 0.5, maxCoord);
+                            const py = clamp(typeof data.y === 'number' ? data.y : sp.y, 0.5, maxCoord);
+                            const peerLv = typeof data.lv === 'number' ? data.lv : 1;
                             if (!this.remotePlayers.has(data.id)) {
                                 this.remotePlayers.set(data.id, {
                                     id: data.id,
                                     username: data.username || 'player',
                                     displayName: data.displayName,
                                     avatarUrl: data.avatarUrl || '/unicorn.png',
-                                    x: data.x ?? 11.0,
-                                    y: data.y ?? 11.0,
-                                    targetX: data.x ?? 11.0,
-                                    targetY: data.y ?? 11.0,
+                                    x: px,
+                                    y: py,
+                                    targetX: px,
+                                    targetY: py,
                                     dir: data.dir || 'SE',
                                     isWalking: false,
                                     isDancing: false,
@@ -357,13 +380,15 @@ export class WorldNetworkManager {
                                     chips: data.chips ?? 2500,
                                     wins: data.wins ?? 0,
                                     losses: data.losses ?? 0,
-                                    zone: data.zone || 'casino',
+                                    zone: peerZone,
+                                    layoutVersion: peerLv,
                                     lastNetworkTs: Date.now()
                                 });
                                 newlyJoined.push(data.id);
                             } else {
                                 const existing = this.remotePlayers.get(data.id)!;
-                                if (data.zone) existing.zone = data.zone;
+                                if (data.zone) existing.zone = peerZone;
+                                existing.layoutVersion = peerLv;
                             }
                         }
                     }

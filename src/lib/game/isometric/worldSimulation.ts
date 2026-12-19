@@ -79,9 +79,14 @@ export class WorldSimulation {
     public cameraZoom = 1.0;
 
     public hoveredTile: { x: number; y: number } | null = null;
+    public hoveredObjectId: string | null = null;
     public activeWaypoints: Point[] = [];
     public pendingInteractionTarget: string | null = null;
     public waypointStuckFrames = 0;
+    public waypointStuckSec = 0;
+    public waypointBestDist = Infinity;
+    public waypointRepathed = false;
+    public waypointGoal: Point | null = null;
 
     public particles: WorldParticle[] = [];
     public wildFireflies: WildFireflyEntity[] = WILD_FIREFLY_ANCHORS.map((f) => ({
@@ -109,12 +114,20 @@ export class WorldSimulation {
         this.activeWaypoints = pts;
         this.pendingInteractionTarget = pendingTarget;
         this.waypointStuckFrames = 0;
+        this.waypointStuckSec = 0;
+        this.waypointBestDist = Infinity;
+        this.waypointRepathed = false;
+        this.waypointGoal = pts.length > 0 ? { ...pts[pts.length - 1] } : null;
     }
 
     public clearWaypoints() {
         this.activeWaypoints = [];
         this.pendingInteractionTarget = null;
         this.waypointStuckFrames = 0;
+        this.waypointStuckSec = 0;
+        this.waypointBestDist = Infinity;
+        this.waypointRepathed = false;
+        this.waypointGoal = null;
     }
 
     public snapCamera(canvasW: number, canvasH: number) {
