@@ -1,10 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import {
+    BREAKER_BREACH_Y,
+    BREAKER_DAILY_TARGET,
+    BREAKER_PADDLE_MIN_W,
+    BREAKER_PADDLE_START_W,
+    COIN_DAILY_TARGET,
     MAX_GHOST_JSON_BYTES,
     SNAKE_GRID_H,
     SNAKE_GRID_W,
+    applyBreakerWallCrush,
+    applyCoinRushCatch,
     buildSnakeGhostPayload,
+    computeBreakerBallSpeed,
     computeBreakerComboPoints,
+    computeBreakerGauntletClearBonus,
+    computeBreakerPaddleWidth,
     computeGhostSnakeAtTick,
     computeProgressiveDailyPot,
     computeSnakeFeverMultiplier,
@@ -14,9 +24,13 @@ import {
     encodeGhostSteps,
     generateBreakerWave,
     generateDailySnakeHazards,
+    getBreakerStageConfig,
     getDailyPeriodKey,
     getDailySeedString,
+    normalizeBreakerBallVelocity,
     parseSnakeGhostPayload,
+    retractBreakerBricks,
+    rollCoinRushItem,
     type GhostDir
 } from '$lib/game/activities/arcadeEngine';
 
@@ -109,5 +123,97 @@ describe('arcadeEngine pure logic', () => {
         const bosses = s3.filter((b) => b.kind === 'boss');
         expect(bosses.length).toBe(4);
         expect(bosses.every((b) => b.hp === 4)).toBe(true);
+    });
+
+    it('calibrates daily targets and Neon Breaker B5b stage ramp + Overdrive', () => {
+        expect(BREAKER_DAILY_TARGET).toBe(2000);
+        expect(COIN_DAILY_TARGET).toBe(650);
+
+        const speeds = [1, 2, 3, 4, 5, 6, 7, 8].map((s) => computeBreakerBallSpeed(s, 0));
+        for (let i = 1; i < speeds.length; i++) {
+            expect(speeds[i]).toBeGreaterThan(speeds[i - 1]);
+        }
+        expect(speeds[0]).toBe(260);
+        expect(speeds[5]).toBe(445);
+        expect(speeds[7]).toBe(535);
+        // Rally cap rises uncapped in Overdrive
+        expect(getBreakerStageConfig(7).maxRallySpeed).toBeGreaterThan(getBreakerStageConfig(6).maxRallySpeed);
+        expect(computeBreakerBallSpeed(1, 999)).toBe(330);
+        expect(computeBreakerBallSpeed(8, 999)).toBe(675);
+
+        // Paddle shrink curve: 76 -> 48 (S1-S5), 41 (S6), 38 floor (S7+)
+        expect(computeBreakerPaddleWidth(1, false)).toBe(BREAKER_PADDLE_START_W);
+        expect(computeBreakerPaddleWidth(5, false)).toBe(48);
+        expect(computeBreakerPaddleWidth(6, false)).toBe(41);
+        expect(computeBreakerPaddleWidth(7, false)).toBe(BREAKER_PADDLE_MIN_W);
+        expect(computeBreakerPaddleWidth(20, false)).toBe(BREAKER_PADDLE_MIN_W);
+        expect(getBreakerStageConfig(6).wideAllowed).toBe(false);
+        expect(computeBreakerPaddleWidth(6, true)).toBe(41);
+
+        // Keyboard speed scales cleanly with stage
+        expect(getBreakerStageConfig(5).keyboardPaddleSpeed).toBeGreaterThan(
+            getBreakerStageConfig(1).keyboardPaddleSpeed
+        );
+        expect(computeBreakerGauntletClearBonus(3)).toBe(1750);
+        expect(computeBreakerGauntletClearBonus(1)).toBe(1250);
+    });
+
+    it('normalizeBreakerBallVelocity preserves magnitude and prevents stall angles', () => {
+        const horiz = normalizeBreakerBallVelocity(500, 0.01, 400);
+        expect(Math.hypot(horiz.vx, horiz.vy)).toBeCloseTo(400, 4);
+        expect(Math.abs(horiz.vy)).toBeGreaterThanOrEqual(400 * 0.32 - 0.01);
+
+        const vert = normalizeBreakerBallVelocity(0.001, -400, 400);
+        expect(Math.hypot(vert.vx, vert.vy)).toBeCloseTo(400, 4);
+        expect(Math.abs(vert.vx)).toBeGreaterThanOrEqual(400 * 0.14 - 0.01);
+    });
+
+    it('applyBreakerWallCrush ejects trapped balls and detects breach; retractBreakerBricks clamps to minTopY', () => {
+        const bricks = [
+            { id: 1, x: 100, y: 120, w: 48, h: 15, hp: 2, maxHp: 2, pts: 40, color: '#fff', kind: 'armored' as const },
+            { id: 2, x: 100, y: 256, w: 48, h: 15, hp: 1, maxHp: 1, pts: 20, color: '#fff', kind: 'normal' as const }
+        ];
+        const balls = [{ x: 124, y: 132, vx: 120, vy: -200, r: 5 }];
+        const res = applyBreakerWallCrush(bricks, 16, balls, BREAKER_BREACH_Y);
+        expect(res.breached).toBe(true);
+        // Ball must not overlap brick 1 after drop
+        const b1 = bricks[0];
+        const overlaps =
+            balls[0].x + 5 > b1.x &&
+            balls[0].x - 5 < b1.x + b1.w &&
+            balls[0].y + 5 > b1.y &&
+            balls[0].y - 5 < b1.y + b1.h;
+        expect(overlaps).toBe(false);
+
+        retractBreakerBricks(bricks, 200, 34);
+        expect(bricks[0].y).toBe(34);
+    });
+
+    it('rollCoinRushItem is deterministic, matches ebbe980 point values, and floors score at 0', () => {
+        const r1 = createMulberry32(999);
+        const r2 = createMulberry32(999);
+        const seq1 = Array.from({ length: 20 }, () => rollCoinRushItem(r1));
+        const seq2 = Array.from({ length: 20 }, () => rollCoinRushItem(r2));
+        expect(seq1).toEqual(seq2);
+
+        const expectedPts: Record<string, number> = {
+            coin: 25,
+            gem: 50,
+            unicorn: 85,
+            bomb: -65,
+            skull: -95
+        };
+        const r3 = createMulberry32(42);
+        const seen = new Set<string>();
+        for (let i = 0; i < 200; i++) {
+            const item = rollCoinRushItem(r3);
+            seen.add(item.kind);
+            expect(item.pts).toBe(expectedPts[item.kind]);
+            expect(item.isHazard).toBe(item.pts < 0);
+        }
+        expect(seen.size).toBe(5);
+
+        expect(applyCoinRushCatch(20, -95)).toBe(0);
+        expect(applyCoinRushCatch(100, 85)).toBe(185);
     });
 });

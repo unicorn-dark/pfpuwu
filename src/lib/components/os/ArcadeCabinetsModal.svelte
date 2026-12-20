@@ -5,13 +5,29 @@
 		ARCADE_CHAMPION_BONUS,
 		ARCADE_TARGET_PAYOUT,
 		ARCADE_TOKEN_COST,
+		BREAKER_BREACH_Y,
+		BREAKER_CRUSH_RETRACT_PX,
 		BREAKER_DAILY_TARGET,
+		BREAKER_GAUNTLET_STAGES,
+		BREAKER_START_LIVES,
+		COIN_DAILY_TARGET,
+		COIN_RUSH_BASKET_SPEED,
+		COIN_RUSH_BASKET_W,
+		COIN_RUSH_DURATION_SEC,
+		COIN_RUSH_SPAWN_RATE_PER_SEC,
+		COIN_RUSH_STAGE_H,
+		COIN_RUSH_STAGE_W,
 		SNAKE_DAILY_TARGET,
 		SNAKE_FEVER_WINDOW_MS,
 		SNAKE_GRID_H,
 		SNAKE_GRID_W,
+		applyBreakerWallCrush,
+		applyCoinRushCatch,
 		buildSnakeGhostPayload,
+		computeBreakerBallSpeed,
 		computeBreakerComboPoints,
+		computeBreakerGauntletClearBonus,
+		computeBreakerPaddleWidth,
 		computeGhostSnakeAtTick,
 		computeProgressiveDailyPot,
 		computeSnakeFeverMultiplier,
@@ -20,14 +36,23 @@
 		decodeGhostSteps,
 		generateBreakerWave,
 		generateDailySnakeHazards,
+		getBreakerStageConfig,
 		getDailyPeriodKey,
 		getDailySeedString,
 		hashSeed,
+		normalizeBreakerBallVelocity,
 		parseSnakeGhostPayload,
+		retractBreakerBricks,
+		rollCoinRushItem,
 		type ArcadeCabinetId,
 		type BreakerBrickDef,
+		type CoinRushSpawnDef,
 		type GhostDir
 	} from '$lib/game/activities/arcadeEngine';
+	import {
+		getCachedAvatarImage,
+		getTransparentAvatarDataUrl
+	} from '$lib/game/isometric/avatarSprite';
 	import type { ArcadeCabinetBoards } from '$lib/game/economy/worldEconomy';
 
 	interface Props {
@@ -60,8 +85,8 @@
 		onRunCompleted
 	}: Props = $props();
 
-	const CW = 440;
-	const CH = 308;
+	const CW = COIN_RUSH_STAGE_W; // 440
+	const CH = COIN_RUSH_STAGE_H; // 308
 	const CELL = 22; // 20 * 22 = 440, 14 * 22 = 308
 
 	let activeCab = $state<ArcadeCabinetId>('snake');
@@ -70,39 +95,59 @@
 	let runPhase = $state<'idle' | 'playing' | 'ended'>('idle');
 	let statusBanner = $state('Pick a cabinet and beat the daily seed!');
 	let currentScore = $state(0);
-	let currentLives = $state(3);
+	let currentLives = $state(BREAKER_START_LIVES);
 	let currentStage = $state(1);
+	let breakerSpeedHud = $state(260);
+	let breakerPaddleHud = $state(76);
+	let breakerCrushLeftSec = $state<number | null>(null);
+	let breakerIsOverdrive = $state(false);
+	let coinTimeLeft = $state(COIN_RUSH_DURATION_SEC);
 	let comboBadge = $state('');
 	let crtCanvas = $state<HTMLCanvasElement | null>(null);
 
 	let rafId: number | null = null;
 	let lastFrameMs = 0;
+	let backdropPressStarted = false;
 
 	const dailySeed = $derived(getDailySeedString());
 	const dailyPeriod = $derived(getDailyPeriodKey());
 	const activeList = $derived(
-		boardScope === 'daily' ? boards.daily[activeCab] : boards.alltime[activeCab]
+		boardScope === 'daily' ? (boards.daily[activeCab] ?? []) : (boards.alltime[activeCab] ?? [])
 	);
-	const dailyChamp = $derived(boards.daily[activeCab][0] || null);
+	const dailyChamp = $derived((boards.daily[activeCab] ?? [])[0] || null);
 	const dailyPot = $derived(
-		computeProgressiveDailyPot(boards.daily.snake.length + boards.daily.breaker.length)
+		computeProgressiveDailyPot(
+			(boards.daily.snake?.length ?? 0) +
+				(boards.daily.breaker?.length ?? 0) +
+				(boards.daily.coin?.length ?? 0)
+		)
 	);
 	const activeTarget = $derived(
-		activeCab === 'snake' ? SNAKE_DAILY_TARGET : BREAKER_DAILY_TARGET
+		activeCab === 'snake'
+			? SNAKE_DAILY_TARGET
+			: activeCab === 'breaker'
+				? BREAKER_DAILY_TARGET
+				: COIN_DAILY_TARGET
 	);
 
-	// Cached Ghost Avatar Image for #1 Snake Champion
-	let ghostAvatarImg: HTMLImageElement | null = null;
+	// Cached Ghost Avatar drawable for #1 Snake Champion (supports compact trait URLs!)
+	let ghostAvatarDrawable: HTMLCanvasElement | HTMLImageElement | null = null;
 	let ghostAvatarUrl = '';
 	function preloadGhostAvatar(url?: string) {
-		if (!url || typeof Image === 'undefined' || url === ghostAvatarUrl) return;
+		if (!url || typeof window === 'undefined' || url === ghostAvatarUrl) return;
 		ghostAvatarUrl = url;
-		const img = new Image();
-		img.crossOrigin = 'anonymous';
-		img.onload = () => {
-			ghostAvatarImg = img;
-		};
-		img.src = url;
+		const cached = getCachedAvatarImage(url);
+		if (cached) {
+			ghostAvatarDrawable = cached;
+		}
+		void getTransparentAvatarDataUrl(url).then((dataUrl) => {
+			if (ghostAvatarUrl !== url) return;
+			const img = new Image();
+			img.onload = () => {
+				if (ghostAvatarUrl === url) ghostAvatarDrawable = img;
+			};
+			img.src = dataUrl;
+		});
 	}
 
 	// =========================================================================
@@ -126,13 +171,15 @@
 	let touchStartPos: { x: number; y: number } | null = null;
 
 	// =========================================================================
-	// NEON BREAKER OVERDRIVE STATE (Canvas-owned 60fps physics)
+	// NEON BREAKER OVERDRIVE B5b STATE (5-Stage Gauntlet -> 1-Life Overdrive)
 	// =========================================================================
 	interface BreakerBall {
 		x: number;
 		y: number;
 		vx: number;
 		vy: number;
+		r: number;
+		piercedBrickIds: Set<number>;
 	}
 	interface BreakerCapsule {
 		x: number;
@@ -148,6 +195,13 @@
 		color: string;
 		life: number;
 	}
+	interface FloatPop {
+		x: number;
+		y: number;
+		text: string;
+		color: string;
+		life: number;
+	}
 
 	let bricks: BreakerBrickDef[] = [];
 	let balls: BreakerBall[] = [];
@@ -155,12 +209,25 @@
 	let sparks: Spark[] = [];
 	let paddleX = (CW - 76) / 2;
 	let paddleW = 76;
+	let rallyHits = 0;
+	let crushTimerSec = 0;
 	let wideUntilMs = 0;
 	let fireUntilMs = 0;
 	let breakerCombo = 0;
 	let breakerShake = 0;
 	let breakerKeysLeft = false;
 	let breakerKeysRight = false;
+
+	// =========================================================================
+	// COIN RUSH '98 STATE (C1: Faithful 25s Daily-Seeded Falling Catcher)
+	// =========================================================================
+	let coinItems: CoinRushSpawnDef[] = [];
+	let coinPops: FloatPop[] = [];
+	let coinRng: () => number = Math.random;
+	let coinSpawnAccum = 0;
+	let coinElapsedSec = 0;
+	let coinBasketX = (CW - COIN_RUSH_BASKET_W) / 2;
+	let coinShake = 0;
 
 	function stopLoop() {
 		if (rafId !== null) {
@@ -234,7 +301,6 @@
 		comboBadge = '';
 		spawnSnakeFood();
 
-		// Load today's #1 PFP ghost replay if present
 		const champ = boards.daily.snake[0];
 		const parsed = parseSnakeGhostPayload(champ?.ghost_json, dailySeed);
 		if (parsed) {
@@ -272,7 +338,6 @@
 
 		if (hitWall || hitHaz || hitSelf) {
 			if (snakeShieldReady) {
-				// Fever Shield saves you once!
 				snakeShieldReady = false;
 				snakeCombo = 0;
 				comboBadge = '🛡️ SHIELD BROKEN!';
@@ -327,7 +392,6 @@
 		ctx.fillStyle = '#070914';
 		ctx.fillRect(0, 0, CW, CH);
 
-		// Subtle CRT grid
 		ctx.strokeStyle = 'rgba(0, 229, 255, 0.08)';
 		ctx.lineWidth = 1;
 		for (let x = 0; x <= CW; x += CELL) {
@@ -343,7 +407,6 @@
 			ctx.stroke();
 		}
 
-		// Hazards
 		for (const h of snakeHazards) {
 			const hx = h.x * CELL;
 			const hy = h.y * CELL;
@@ -354,7 +417,6 @@
 			ctx.strokeRect(hx + 2, hy + 2, CELL - 4, CELL - 4);
 		}
 
-		// Ghost trail of #1 Daily Champion
 		if (snakeGhostSteps.length > 0 && runPhase !== 'idle') {
 			const gSegs = computeGhostSnakeAtTick(
 				snakeGhostSteps,
@@ -372,19 +434,18 @@
 				ctx.fillStyle = i === 0 ? '#fde047' : '#38bdf8';
 				ctx.fillRect(s.x * CELL + 4, s.y * CELL + 4, CELL - 8, CELL - 8);
 			}
-			if (gSegs[0] && ghostAvatarImg) {
-				ctx.globalAlpha = 0.72;
+			if (gSegs[0] && ghostAvatarDrawable) {
+				ctx.globalAlpha = 0.78;
 				ctx.beginPath();
 				ctx.arc(gSegs[0].x * CELL + CELL / 2, gSegs[0].y * CELL + CELL / 2, 9, 0, Math.PI * 2);
 				ctx.save();
 				ctx.clip();
-				ctx.drawImage(ghostAvatarImg, gSegs[0].x * CELL + 2, gSegs[0].y * CELL + 2, 18, 18);
+				ctx.drawImage(ghostAvatarDrawable, gSegs[0].x * CELL + 2, gSegs[0].y * CELL + 2, 18, 18);
 				ctx.restore();
 			}
 			ctx.restore();
 		}
 
-		// Food
 		const pulse = Math.sin(nowMs / 150) * 1.6;
 		const fx = snakeFood.x * CELL + CELL / 2;
 		const fy = snakeFood.y * CELL + CELL / 2;
@@ -394,7 +455,6 @@
 		const icon = snakeFood.kind === 'unicorn' ? '🦄' : snakeFood.kind === 'slow' ? '🧲' : '🟣';
 		ctx.fillText(icon, fx, fy + pulse * 0.4);
 
-		// Local Snake
 		const isFever = snakeCombo >= 4;
 		for (let i = snakeSegs.length - 1; i >= 0; i--) {
 			const s = snakeSegs[i];
@@ -405,7 +465,9 @@
 				ctx.fillStyle = isFever ? '#fde047' : '#00ff88';
 			} else {
 				const t = i / Math.max(1, snakeSegs.length);
-				ctx.fillStyle = isFever ? `rgba(251, 191, 36, ${1 - t * 0.5})` : `rgba(0, 229, 255, ${1 - t * 0.55})`;
+				ctx.fillStyle = isFever
+					? `rgba(251, 191, 36, ${1 - t * 0.5})`
+					: `rgba(0, 229, 255, ${1 - t * 0.55})`;
 			}
 			ctx.fillRect(x, y, sz, sz);
 			if (i === 0 && snakeShieldReady) {
@@ -416,7 +478,9 @@
 		}
 	}
 
-	// --- NEON BREAKER ---
+	// =========================================================================
+	// NEON BREAKER OVERDRIVE (B5b)
+	// =========================================================================
 	function spawnSparks(x: number, y: number, color: string, count = 8) {
 		for (let i = 0; i < count; i++) {
 			const ang = Math.random() * Math.PI * 2;
@@ -425,8 +489,29 @@
 		}
 	}
 
+	function syncBreakerHud(stage: number, nowMs: number) {
+		const cfg = getBreakerStageConfig(stage);
+		breakerIsOverdrive = cfg.isOverdrive;
+		breakerSpeedHud = Math.round(computeBreakerBallSpeed(stage, rallyHits));
+		breakerPaddleHud = Math.round(computeBreakerPaddleWidth(stage, nowMs < wideUntilMs));
+		breakerCrushLeftSec =
+			cfg.crushIntervalSec !== null ? Math.max(0, Math.ceil(cfg.crushIntervalSec - crushTimerSec)) : null;
+	}
+
 	function resetBallOnPaddle() {
-		balls = [{ x: paddleX + paddleW / 2, y: CH - 34, vx: 165 * (Math.random() > 0.5 ? 1 : -1), vy: -215 }];
+		const spd = computeBreakerBallSpeed(currentStage, rallyHits);
+		const dirX = Math.random() > 0.5 ? 0.56 : -0.56;
+		const vel = normalizeBreakerBallVelocity(dirX, -0.82, spd);
+		balls = [
+			{
+				x: paddleX + paddleW / 2,
+				y: CH - 34,
+				vx: vel.vx,
+				vy: vel.vy,
+				r: 5,
+				piercedBrickIds: new Set<number>()
+			}
+		];
 	}
 
 	function startBreakerRun() {
@@ -436,45 +521,85 @@
 
 		currentScore = 0;
 		currentStage = 1;
-		currentLives = 3;
+		currentLives = BREAKER_START_LIVES;
+		rallyHits = 0;
+		crushTimerSec = 0;
 		breakerCombo = 0;
 		comboBadge = '';
-		paddleW = 76;
-		paddleX = (CW - paddleW) / 2;
 		wideUntilMs = 0;
 		fireUntilMs = 0;
+		const nowMs = performance.now();
+		paddleW = computeBreakerPaddleWidth(1, false);
+		paddleX = (CW - paddleW) / 2;
 		capsules = [];
 		sparks = [];
 		bricks = generateBreakerWave(1, dailySeed);
 		resetBallOnPaddle();
+		syncBreakerHud(1, nowMs);
 		runPhase = 'playing';
-		statusBanner = `Stage 1 — Daily seed ${dailySeed}! Reach Stage 3 for the Cyber Boss Core!`;
-		lastFrameMs = performance.now();
+		statusBanner = `5-Stage Gauntlet → 1-Life Overdrive! No extra lives — speed & wall crush ramp each stage!`;
+		lastFrameMs = nowMs;
 		rafId = requestAnimationFrame(tickLoop);
 	}
 
 	function stepBreaker(dtSec: number, nowMs: number) {
-		if (breakerKeysLeft) paddleX -= 330 * dtSec;
-		if (breakerKeysRight) paddleX += 330 * dtSec;
-		paddleW = nowMs < wideUntilMs ? 114 : 76;
+		const cfg = getBreakerStageConfig(currentStage);
+		if (breakerKeysLeft) paddleX -= cfg.keyboardPaddleSpeed * dtSec;
+		if (breakerKeysRight) paddleX += cfg.keyboardPaddleSpeed * dtSec;
+		paddleW = computeBreakerPaddleWidth(currentStage, nowMs < wideUntilMs);
 		paddleX = Math.max(4, Math.min(CW - paddleW - 4, paddleX));
 		const fireActive = nowMs < fireUntilMs;
 
-		// Capsules
+		// Descending Wall Crush timer (Stage 3+)
+		if (cfg.crushIntervalSec !== null) {
+			crushTimerSec += dtSec;
+			if (crushTimerSec >= cfg.crushIntervalSec) {
+				crushTimerSec = 0;
+				const crush = applyBreakerWallCrush(bricks, cfg.crushDropPx, balls, BREAKER_BREACH_Y);
+				breakerShake = 5;
+				casinoAudio.playSlotReelTick(190);
+				if (crush.breached) {
+					currentLives--;
+					breakerCombo = 0;
+					comboBadge = '🚨 WALL BREACH!';
+					casinoAudio.playRevolverDryFire();
+					if (currentLives <= 0) {
+						finishRun();
+						return;
+					}
+					retractBreakerBricks(bricks, BREAKER_CRUSH_RETRACT_PX);
+					rallyHits = Math.max(0, rallyHits - 4);
+					resetBallOnPaddle();
+				} else {
+					comboBadge = '⬇️ WALL CRUSH!';
+				}
+			}
+		}
+
+		// Capsules (Wide disabled in Overdrive!)
 		const nextCaps: BreakerCapsule[] = [];
 		for (const cap of capsules) {
 			cap.y += cap.vy * dtSec;
 			if (cap.y >= CH - 24 && cap.y <= CH - 6 && cap.x >= paddleX - 6 && cap.x <= paddleX + paddleW + 6) {
 				casinoAudio.playChipClack(2);
 				if (cap.kind === 'multi' && balls.length < 3) {
-					const ref = balls[0] || { x: paddleX + paddleW / 2, y: CH - 40, vx: 160, vy: -210 };
-					balls.push({ x: ref.x, y: ref.y, vx: -ref.vx * 1.05, vy: ref.vy });
+					const ref = balls[0];
+					const spd = computeBreakerBallSpeed(currentStage, rallyHits);
+					const v = normalizeBreakerBallVelocity(ref ? -ref.vx : 180, ref ? ref.vy : -220, spd);
+					balls.push({
+						x: ref ? ref.x : paddleX + paddleW / 2,
+						y: ref ? ref.y : CH - 40,
+						vx: v.vx,
+						vy: v.vy,
+						r: 5,
+						piercedBrickIds: new Set<number>()
+					});
 					comboBadge = '⚡ MULTI-BALL!';
 				} else if (cap.kind === 'fire') {
-					fireUntilMs = nowMs + 6000;
+					fireUntilMs = nowMs + 5500;
 					comboBadge = '🔥 PIERCE BALL!';
-				} else if (cap.kind === 'wide') {
-					wideUntilMs = nowMs + 8000;
+				} else if (cap.kind === 'wide' && cfg.wideAllowed) {
+					wideUntilMs = nowMs + 6500;
 					comboBadge = '🧲 WIDE PADDLE!';
 				} else if (cap.kind === 'bonus') {
 					currentScore += 150;
@@ -486,52 +611,80 @@
 		}
 		capsules = nextCaps;
 
-		// Balls
+		// Sub-stepped 2-axis AABB ball physics (anti-tunneling at 500-700 px/s!)
 		const aliveBalls: BreakerBall[] = [];
 		for (const ball of balls) {
-			ball.x += ball.vx * dtSec;
-			ball.y += ball.vy * dtSec;
+			const moveDist = Math.hypot(ball.vx, ball.vy) * dtSec;
+			const subSteps = Math.min(6, Math.max(1, Math.ceil(moveDist / 4)));
+			const subDt = dtSec / subSteps;
 
-			if (ball.x <= 6) {
-				ball.x = 6;
-				ball.vx = Math.abs(ball.vx);
-			} else if (ball.x >= CW - 6) {
-				ball.x = CW - 6;
-				ball.vx = -Math.abs(ball.vx);
-			}
-			if (ball.y <= 6) {
-				ball.y = 6;
-				ball.vy = Math.abs(ball.vy);
-			}
+			for (let s = 0; s < subSteps; s++) {
+				ball.x += ball.vx * subDt;
+				ball.y += ball.vy * subDt;
 
-			// Paddle bounce
-			if (
-				ball.vy > 0 &&
-				ball.y >= CH - 24 &&
-				ball.y <= CH - 10 &&
-				ball.x >= paddleX - 5 &&
-				ball.x <= paddleX + paddleW + 5
-			) {
-				const norm = (ball.x - (paddleX + paddleW / 2)) / (paddleW / 2);
-				const spd = Math.min(340, Math.hypot(ball.vx, ball.vy) * 1.015);
-				const angle = norm * 1.1;
-				ball.vx = Math.sin(angle) * spd;
-				ball.vy = -Math.max(180, Math.cos(angle) * spd);
-				ball.y = CH - 25;
-				breakerCombo = 0;
-				casinoAudio.playSlotReelTick(340);
-			}
+				if (ball.x <= ball.r) {
+					ball.x = ball.r;
+					ball.vx = Math.abs(ball.vx);
+					ball.piercedBrickIds.clear();
+				} else if (ball.x >= CW - ball.r) {
+					ball.x = CW - ball.r;
+					ball.vx = -Math.abs(ball.vx);
+					ball.piercedBrickIds.clear();
+				}
+				if (ball.y <= ball.r) {
+					ball.y = ball.r;
+					ball.vy = Math.abs(ball.vy);
+					ball.piercedBrickIds.clear();
+				}
 
-			// Brick collisions
-			for (let i = bricks.length - 1; i >= 0; i--) {
-				const b = bricks[i];
+				// Paddle bounce
 				if (
-					ball.x >= b.x - 5 &&
-					ball.x <= b.x + b.w + 5 &&
-					ball.y >= b.y - 5 &&
-					ball.y <= b.y + b.h + 5
+					ball.vy > 0 &&
+					ball.y + ball.r >= CH - 20 &&
+					ball.y - ball.r <= CH - 10 &&
+					ball.x >= paddleX - 4 &&
+					ball.x <= paddleX + paddleW + 4
 				) {
-					if (!fireActive) ball.vy = -ball.vy;
+					rallyHits++;
+					const norm = Math.max(-0.96, Math.min(0.96, (ball.x - (paddleX + paddleW / 2)) / (paddleW / 2)));
+					const spd = computeBreakerBallSpeed(currentStage, rallyHits);
+					const angle = norm * 1.08;
+					const vel = normalizeBreakerBallVelocity(Math.sin(angle), -Math.cos(angle), spd);
+					ball.vx = vel.vx;
+					ball.vy = -Math.abs(vel.vy);
+					ball.y = CH - 20 - ball.r - 0.5;
+					ball.piercedBrickIds.clear();
+					breakerCombo = 0;
+					casinoAudio.playSlotReelTick(340);
+				}
+
+				// Brick collisions (per-ball piercedBrickIds + dominant-axis bounce)
+				for (let i = bricks.length - 1; i >= 0; i--) {
+					const b = bricks[i];
+					const ox = Math.min(ball.x + ball.r, b.x + b.w) - Math.max(ball.x - ball.r, b.x);
+					const oy = Math.min(ball.y + ball.r, b.y + b.h) - Math.max(ball.y - ball.r, b.y);
+					if (ox <= 0 || oy <= 0) {
+						if (ball.piercedBrickIds.has(b.id)) ball.piercedBrickIds.delete(b.id);
+						continue;
+					}
+					if (fireActive && ball.piercedBrickIds.has(b.id)) continue;
+
+					if (fireActive) {
+						ball.piercedBrickIds.add(b.id);
+					} else {
+						const spd = computeBreakerBallSpeed(currentStage, rallyHits);
+						if (ox < oy) {
+							ball.x += ball.x < b.x + b.w / 2 ? -ox : ox;
+							ball.vx = -ball.vx;
+						} else {
+							ball.y += ball.y < b.y + b.h / 2 ? -oy : oy;
+							ball.vy = -ball.vy;
+						}
+						const vel = normalizeBreakerBallVelocity(ball.vx, ball.vy, spd);
+						ball.vx = vel.vx;
+						ball.vy = vel.vy;
+					}
+
 					b.hp -= fireActive ? 2 : 1;
 					breakerCombo++;
 					if (b.hp <= 0) {
@@ -539,12 +692,15 @@
 						currentScore += earned;
 						spawnSparks(b.x + b.w / 2, b.y + b.h / 2, b.color, b.kind === 'boss' ? 16 : 8);
 						if (b.kind === 'boss') breakerShake = 6;
-						if (Math.random() < (b.kind === 'gold' ? 0.55 : 0.16)) {
-							const kinds: Array<BreakerCapsule['kind']> = ['multi', 'fire', 'wide', 'bonus'];
+						const baseDropChance = b.kind === 'gold' ? 0.52 : 0.16;
+						if (Math.random() < baseDropChance * cfg.capsuleDropScale) {
+							const kinds: Array<BreakerCapsule['kind']> = cfg.wideAllowed
+								? ['multi', 'fire', 'wide', 'bonus']
+								: ['multi', 'fire', 'bonus'];
 							capsules.push({
 								x: b.x + b.w / 2,
 								y: b.y + b.h / 2,
-								vy: 115,
+								vy: 120,
 								kind: kinds[Math.floor(Math.random() * kinds.length)]
 							});
 						}
@@ -564,23 +720,37 @@
 		}
 		balls = aliveBalls;
 
-		// Sparks
 		sparks = sparks
 			.map((sp) => ({ ...sp, x: sp.x + sp.vx * dtSec, y: sp.y + sp.vy * dtSec, life: sp.life - dtSec }))
 			.filter((sp) => sp.life > 0);
 		breakerShake = Math.max(0, breakerShake - dtSec * 24);
 
-		// Stage clear!
+		// Stage clear! (ZERO life regen; S5 awards Gauntlet Clear Bonus -> 1-Life Overdrive!)
 		if (bricks.length === 0) {
-			const stageBonus = 150 + currentStage * 50;
-			currentScore += stageBonus;
-			currentStage++;
-			currentLives = Math.min(4, currentLives + 1);
+			if (currentStage === BREAKER_GAUNTLET_STAGES) {
+				const clearBonus = computeBreakerGauntletClearBonus(currentLives);
+				currentScore += clearBonus;
+				currentStage++;
+				currentLives = 1; // Sudden-Death Overdrive!
+				wideUntilMs = 0;
+				comboBadge = `🔥 GAUNTLET CLEAR +${clearBonus}!`;
+				statusBanner = `⚠️ SUDDEN-DEATH OVERDRIVE (1 LIFE)! Survive the speed & crush!`;
+				casinoAudio.playWinFanfare('big');
+			} else {
+				const stageBonus = 150 + currentStage * 50;
+				currentScore += stageBonus;
+				currentStage++;
+				comboBadge = `STAGE ${currentStage}! +${stageBonus}`;
+				statusBanner = currentStage >= 3
+					? `⚠️ Stage ${currentStage}${currentStage > BREAKER_GAUNTLET_STAGES ? ' OVERDRIVE' : ''}: Wall Crush active!`
+					: `⚡ Stage ${currentStage} unleashed! Faster ball & tighter paddle!`;
+				casinoAudio.playWinFanfare('small');
+			}
+			rallyHits = 0;
+			crushTimerSec = 0;
 			bricks = generateBreakerWave(currentStage, dailySeed);
 			resetBallOnPaddle();
-			comboBadge = `STAGE ${currentStage}! +${stageBonus}`;
-			statusBanner = currentStage >= 3 ? `⚠️ Stage ${currentStage}: CYBER BOSS CORE!` : `⚡ Stage ${currentStage} unleashed!`;
-			casinoAudio.playWinFanfare('small');
+			syncBreakerHud(currentStage, nowMs);
 			return;
 		}
 
@@ -588,27 +758,44 @@
 		if (balls.length === 0) {
 			currentLives--;
 			breakerCombo = 0;
+			rallyHits = Math.max(0, rallyHits - 3);
 			if (currentLives <= 0) {
 				finishRun();
-			} else {
-				casinoAudio.playRevolverDryFire();
-				resetBallOnPaddle();
+				return;
 			}
+			casinoAudio.playRevolverDryFire();
+			resetBallOnPaddle();
 		}
+
+		syncBreakerHud(currentStage, nowMs);
 	}
 
 	function drawBreaker(nowMs: number) {
 		const ctx = crtCanvas?.getContext('2d');
 		if (!ctx) return;
 
+		const cfg = getBreakerStageConfig(currentStage);
 		ctx.save();
 		if (breakerShake > 0.2) {
 			ctx.translate((Math.random() - 0.5) * breakerShake, (Math.random() - 0.5) * breakerShake);
 		}
-		ctx.fillStyle = '#070914';
+		ctx.fillStyle = cfg.isOverdrive ? '#140614' : '#070914';
 		ctx.fillRect(0, 0, CW, CH);
 
-		// Bricks
+		// Red dashed wall-crush breach danger line (Stage 3+)
+		if (cfg.crushIntervalSec !== null) {
+			const warnPulse = 0.35 + 0.35 * Math.abs(Math.sin(nowMs / 240));
+			ctx.save();
+			ctx.strokeStyle = `rgba(255, 46, 99, ${warnPulse})`;
+			ctx.lineWidth = 1.5;
+			ctx.setLineDash([6, 4]);
+			ctx.beginPath();
+			ctx.moveTo(0, BREAKER_BREACH_Y);
+			ctx.lineTo(CW, BREAKER_BREACH_Y);
+			ctx.stroke();
+			ctx.restore();
+		}
+
 		for (const b of bricks) {
 			ctx.fillStyle = b.hp === 1 && b.kind === 'armored' ? '#fb7185' : b.color;
 			ctx.fillRect(b.x, b.y, b.w, b.h);
@@ -624,7 +811,6 @@
 			}
 		}
 
-		// Capsules
 		ctx.font = '13px sans-serif';
 		ctx.textAlign = 'center';
 		ctx.textBaseline = 'middle';
@@ -633,26 +819,179 @@
 			ctx.fillText(ico, c.x, c.y);
 		}
 
-		// Paddle
-		ctx.fillStyle = nowMs < wideUntilMs ? '#38bdf8' : '#00ff88';
+		ctx.fillStyle = nowMs < wideUntilMs ? '#38bdf8' : cfg.isOverdrive ? '#ff2e63' : '#00ff88';
 		ctx.fillRect(paddleX, CH - 20, paddleW, 10);
 		ctx.strokeStyle = '#ffffff';
 		ctx.strokeRect(paddleX, CH - 20, paddleW, 10);
 
-		// Balls
 		const fireActive = nowMs < fireUntilMs;
 		for (const ball of balls) {
-			ctx.fillStyle = fireActive ? '#f97316' : '#ffffff';
+			ctx.fillStyle = fireActive ? '#f97316' : cfg.isOverdrive ? '#fde047' : '#ffffff';
 			ctx.beginPath();
-			ctx.arc(ball.x, ball.y, 5.5, 0, Math.PI * 2);
+			ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
 			ctx.fill();
 		}
+
+		for (const sp of sparks) {
+			ctx.globalAlpha = Math.max(0, sp.life / 0.35);
+			ctx.fillStyle = sp.color;
+			ctx.fillRect(sp.x, sp.y, 3, 3);
+		}
+		ctx.restore();
+	}
+
+	// =========================================================================
+	// COIN RUSH '98 (C1: Faithful 25s Daily-Seeded Catcher)
+	// =========================================================================
+	function startCoinRushRun() {
+		if (playMode === 'token' && !onPayTokenEntry()) return;
+		stopLoop();
+		casinoAudio.playChipClack(2);
+
+		coinRng = createMulberry32(hashSeed(`coin:${dailySeed}`));
+		coinItems = [];
+		coinPops = [];
+		sparks = [];
+		coinSpawnAccum = 0;
+		coinElapsedSec = 0;
+		coinTimeLeft = COIN_RUSH_DURATION_SEC;
+		coinBasketX = (CW - COIN_RUSH_BASKET_W) / 2;
+		coinShake = 0;
+		currentScore = 0;
+		currentStage = 1;
+		currentLives = 1;
+		comboBadge = '';
+		runPhase = 'playing';
+		statusBanner = `Catch 🪙+25 💎+50 🦄+85 — dodge 💣-65 💀-95! Daily seed ${dailySeed}!`;
+		lastFrameMs = performance.now();
+		rafId = requestAnimationFrame(tickLoop);
+	}
+
+	function stepCoinRush(dtSec: number) {
+		if (breakerKeysLeft) coinBasketX -= COIN_RUSH_BASKET_SPEED * dtSec;
+		if (breakerKeysRight) coinBasketX += COIN_RUSH_BASKET_SPEED * dtSec;
+		coinBasketX = Math.max(4, Math.min(CW - COIN_RUSH_BASKET_W - 4, coinBasketX));
+
+		coinElapsedSec += dtSec;
+		coinTimeLeft = Math.max(0, COIN_RUSH_DURATION_SEC - coinElapsedSec);
+
+		coinSpawnAccum += COIN_RUSH_SPAWN_RATE_PER_SEC * dtSec;
+		while (coinSpawnAccum >= 1) {
+			coinSpawnAccum -= 1;
+			coinItems.push(rollCoinRushItem(coinRng, CW));
+		}
+
+		const kept: CoinRushSpawnDef[] = [];
+		for (const item of coinItems) {
+			item.y += item.vy * dtSec;
+			const caught =
+				item.y >= CH - 34 &&
+				item.y <= CH - 8 &&
+				item.x >= coinBasketX - 10 &&
+				item.x <= coinBasketX + COIN_RUSH_BASKET_W + 10;
+			if (caught) {
+				currentScore = applyCoinRushCatch(currentScore, item.pts);
+				coinPops.push({
+					x: item.x,
+					y: CH - 40,
+					text: item.pts > 0 ? `+${item.pts}` : `${item.pts}`,
+					color: item.isHazard ? '#ff2e63' : item.kind === 'unicorn' ? '#fde047' : '#00ff88',
+					life: 0.55
+				});
+				if (item.isHazard) {
+					coinShake = 6;
+					comboBadge = `${item.emoji} ${item.pts}`;
+					casinoAudio.playRevolverDryFire();
+					spawnSparks(item.x, item.y, '#ff2e63', 10);
+				} else {
+					comboBadge = item.kind === 'unicorn' ? '🦄 +85!' : '';
+					casinoAudio.playSlotReelTick(item.kind === 'unicorn' ? 880 : item.kind === 'gem' ? 680 : 520);
+					spawnSparks(item.x, item.y, item.kind === 'gem' ? '#38bdf8' : '#fde047', 6);
+				}
+				continue;
+			}
+			if (item.y < CH + 24) kept.push(item);
+		}
+		coinItems = kept;
+
+		coinPops = coinPops
+			.map((p) => ({ ...p, y: p.y - 38 * dtSec, life: p.life - dtSec }))
+			.filter((p) => p.life > 0);
+		sparks = sparks
+			.map((sp) => ({ ...sp, x: sp.x + sp.vx * dtSec, y: sp.y + sp.vy * dtSec, life: sp.life - dtSec }))
+			.filter((sp) => sp.life > 0);
+		coinShake = Math.max(0, coinShake - dtSec * 24);
+
+		if (coinTimeLeft <= 0) {
+			finishRun();
+		}
+	}
+
+	function drawCoinRush(nowMs: number) {
+		const ctx = crtCanvas?.getContext('2d');
+		if (!ctx) return;
+
+		ctx.save();
+		if (coinShake > 0.2) {
+			ctx.translate((Math.random() - 0.5) * coinShake, (Math.random() - 0.5) * coinShake);
+		}
+
+		// Warm retro arcade vault gradient
+		const bg = ctx.createLinearGradient(0, 0, 0, CH);
+		bg.addColorStop(0, '#0a0818');
+		bg.addColorStop(1, '#1c1230');
+		ctx.fillStyle = bg;
+		ctx.fillRect(0, 0, CW, CH);
+
+		// Subtle horizontal speed grid
+		ctx.strokeStyle = 'rgba(250, 204, 21, 0.08)';
+		ctx.lineWidth = 1;
+		for (let y = 28; y < CH; y += 28) {
+			ctx.beginPath();
+			ctx.moveTo(0, y);
+			ctx.lineTo(CW, y);
+			ctx.stroke();
+		}
+
+		// Final 5s urgency pulse border
+		if (runPhase === 'playing' && coinTimeLeft <= 5) {
+			const pulse = 0.2 + 0.35 * Math.abs(Math.sin(nowMs / 110));
+			ctx.strokeStyle = `rgba(255, 46, 99, ${pulse})`;
+			ctx.lineWidth = 6;
+			ctx.strokeRect(3, 3, CW - 6, CH - 6);
+		}
+
+		// Falling items
+		ctx.font = '20px sans-serif';
+		ctx.textAlign = 'center';
+		ctx.textBaseline = 'middle';
+		for (const item of coinItems) {
+			ctx.fillText(item.emoji, item.x, item.y);
+		}
+
+		// Golden CRT Catcher Basket
+		ctx.fillStyle = '#f59e0b';
+		ctx.fillRect(coinBasketX, CH - 24, COIN_RUSH_BASKET_W, 12);
+		ctx.fillStyle = '#fde047';
+		ctx.fillRect(coinBasketX + 3, CH - 24, COIN_RUSH_BASKET_W - 6, 4);
+		ctx.strokeStyle = '#ffffff';
+		ctx.lineWidth = 1.5;
+		ctx.strokeRect(coinBasketX, CH - 24, COIN_RUSH_BASKET_W, 12);
 
 		// Sparks
 		for (const sp of sparks) {
 			ctx.globalAlpha = Math.max(0, sp.life / 0.35);
 			ctx.fillStyle = sp.color;
 			ctx.fillRect(sp.x, sp.y, 3, 3);
+		}
+		ctx.globalAlpha = 1;
+
+		// Score popups
+		ctx.font = 'bold 12px monospace';
+		for (const p of coinPops) {
+			ctx.globalAlpha = Math.max(0, p.life / 0.55);
+			ctx.fillStyle = p.color;
+			ctx.fillText(p.text, p.x, p.y);
 		}
 		ctx.restore();
 	}
@@ -670,9 +1009,12 @@
 				stepSnake(nowMs);
 			}
 			drawSnake(nowMs);
-		} else {
+		} else if (activeCab === 'breaker') {
 			stepBreaker(dtSec, nowMs);
 			drawBreaker(nowMs);
+		} else {
+			stepCoinRush(dtSec);
+			drawCoinRush(nowMs);
 		}
 
 		if (runPhase === 'playing') {
@@ -715,28 +1057,51 @@
 		runPhase = 'idle';
 		currentScore = 0;
 		comboBadge = '';
+		breakerKeysLeft = false;
+		breakerKeysRight = false;
+		coinTimeLeft = COIN_RUSH_DURATION_SEC;
 		statusBanner =
 			next === 'snake'
 				? `Hyper Snake '98 — Daily seed ${dailySeed}`
-				: `Neon Breaker Overdrive — Daily seed ${dailySeed}`;
-		if (next === 'snake') drawSnake(performance.now());
-		else {
+				: next === 'breaker'
+					? `Neon Breaker Overdrive — 5-Stage Gauntlet → 1-Life Overdrive!`
+					: `Coin Rush '98 — 25s Daily-Seeded Catcher (Target ${COIN_DAILY_TARGET})`;
+		if (next === 'snake') {
+			drawSnake(performance.now());
+		} else if (next === 'breaker') {
+			currentStage = 1;
+			currentLives = BREAKER_START_LIVES;
+			rallyHits = 0;
+			crushTimerSec = 0;
+			paddleW = computeBreakerPaddleWidth(1, false);
+			paddleX = (CW - paddleW) / 2;
 			bricks = generateBreakerWave(1, dailySeed);
+			syncBreakerHud(1, performance.now());
 			drawBreaker(performance.now());
+		} else {
+			coinItems = [];
+			coinPops = [];
+			coinBasketX = (CW - COIN_RUSH_BASKET_W) / 2;
+			drawCoinRush(performance.now());
 		}
 	}
 
 	function handleStart() {
 		if (activeCab === 'snake') startSnakeRun();
-		else startBreakerRun();
+		else if (activeCab === 'breaker') startBreakerRun();
+		else startCoinRushRun();
 	}
 
 	function handlePointerMove(e: MouseEvent | TouchEvent) {
-		if (activeCab !== 'breaker' || !crtCanvas) return;
+		if ((activeCab !== 'breaker' && activeCab !== 'coin') || !crtCanvas) return;
 		const rect = crtCanvas.getBoundingClientRect();
 		const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
 		const relX = ((clientX - rect.left) / rect.width) * CW;
-		paddleX = Math.max(4, Math.min(CW - paddleW - 4, relX - paddleW / 2));
+		if (activeCab === 'breaker') {
+			paddleX = Math.max(4, Math.min(CW - paddleW - 4, relX - paddleW / 2));
+		} else {
+			coinBasketX = Math.max(4, Math.min(CW - COIN_RUSH_BASKET_W - 4, relX - COIN_RUSH_BASKET_W / 2));
+		}
 	}
 
 	function handleTouchStart(e: TouchEvent) {
@@ -757,7 +1122,7 @@
 
 	function handleKeyDown(e: KeyboardEvent) {
 		const tag = (e.target as HTMLElement | null)?.tagName;
-		if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 		if (e.code === 'Escape') {
 			e.preventDefault();
 			onClose();
@@ -783,6 +1148,17 @@
 		if (e.code === 'ArrowRight' || e.code === 'KeyD') breakerKeysRight = false;
 	}
 
+	function handleOverlayPointerDown(e: PointerEvent) {
+		backdropPressStarted = e.target === e.currentTarget;
+	}
+
+	function handleOverlayClick(e: MouseEvent) {
+		if (backdropPressStarted && e.target === e.currentTarget) {
+			onClose();
+		}
+		backdropPressStarted = false;
+	}
+
 	onMount(() => {
 		activeCab = initialCabinet;
 		window.addEventListener('keydown', handleKeyDown);
@@ -799,11 +1175,11 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="arc-overlay" onclick={onClose}>
+<div class="arc-overlay" onpointerdown={handleOverlayPointerDown} onclick={handleOverlayClick}>
 	<div class="arc-window win98-window" onclick={(e) => e.stopPropagation()}>
 		<div class="arc-titlebar">
 			<div class="t-left">
-				<span class="t-main">🕹️ UWU ARCADE — 2-CABINET CRT LOUNGE</span>
+				<span class="t-main">🕹️ UWU ARCADE — 3-CABINET CRT LOUNGE</span>
 				<span class="seed-pill">📅 {dailySeed}</span>
 			</div>
 			<div class="t-right">
@@ -814,7 +1190,6 @@
 		</div>
 
 		<div class="arc-body">
-			<!-- Cabinet Tabs & Play Mode -->
 			<div class="arc-top-bar">
 				<div class="cab-tabs">
 					<button
@@ -829,7 +1204,14 @@
 						class="cab-btn {activeCab === 'breaker' ? 'active' : ''}"
 						onclick={() => switchCabinet('breaker')}
 					>
-						🧱 Neon Breaker Overdrive
+						🧱 Neon Breaker
+					</button>
+					<button
+						type="button"
+						class="cab-btn coin-tab {activeCab === 'coin' ? 'active' : ''}"
+						onclick={() => switchCabinet('coin')}
+					>
+						🪙 Coin Rush '98
 					</button>
 				</div>
 
@@ -854,21 +1236,29 @@
 			</div>
 
 			<div class="arc-grid">
-				<!-- LEFT: CRT CABINET -->
 				<div class="crt-panel">
 					<div class="crt-hud">
 						<span>SCORE: <strong>{currentScore}</strong></span>
 						<span>TARGET: <strong>{activeTarget}</strong></span>
 						{#if activeCab === 'breaker'}
-							<span>STAGE: <strong>{currentStage}</strong></span>
+							<span>STG: <strong>{currentStage}</strong>{#if breakerIsOverdrive} <em class="od-tag">OVERDRIVE</em>{/if}</span>
+							<span>SPD: <strong>{breakerSpeedHud}</strong></span>
+							<span>PAD: <strong>{breakerPaddleHud}</strong></span>
+							{#if breakerCrushLeftSec !== null}
+								<span class="crush-hud">CRUSH: <strong>{breakerCrushLeftSec}s</strong></span>
+							{/if}
 							<span>❤️ <strong>{currentLives}</strong></span>
+						{:else if activeCab === 'coin'}
+							<span class={coinTimeLeft <= 5 && runPhase === 'playing' ? 'urgent-time' : ''}>
+								⏱️ <strong>{coinTimeLeft.toFixed(1)}s</strong>
+							</span>
 						{/if}
 						{#if comboBadge}
 							<span class="combo-pill">{comboBadge}</span>
 						{/if}
 					</div>
 
-					<div class="crt-frame">
+					<div class="crt-frame {activeCab === 'coin' && runPhase === 'playing' && coinTimeLeft <= 5 ? 'crt-urgent' : ''}">
 						<canvas
 							bind:this={crtCanvas}
 							width={CW}
@@ -890,7 +1280,9 @@
 											: '💀 GAME OVER'
 										: activeCab === 'snake'
 											? "🐍 HYPER SNAKE '98"
-											: '🧱 NEON BREAKER'}
+											: activeCab === 'breaker'
+												? '🧱 NEON BREAKER'
+												: "🪙 COIN RUSH '98"}
 								</div>
 								<div class="crt-sub">{statusBanner}</div>
 								<button
@@ -912,10 +1304,34 @@
 							<button type="button" class="dp-btn" onclick={() => queueSnakeDir('D')}>▼</button>
 							<button type="button" class="dp-btn" onclick={() => queueSnakeDir('R')}>▶</button>
 						</div>
+					{:else}
+						<div class="dpad-row">
+							<button
+								type="button"
+								class="dp-btn wide"
+								onpointerdown={() => (breakerKeysLeft = true)}
+								onpointerup={() => (breakerKeysLeft = false)}
+								onpointerleave={() => (breakerKeysLeft = false)}
+								onpointercancel={() => (breakerKeysLeft = false)}
+								aria-label="Move Left"
+							>
+								◀
+							</button>
+							<button
+								type="button"
+								class="dp-btn wide"
+								onpointerdown={() => (breakerKeysRight = true)}
+								onpointerup={() => (breakerKeysRight = false)}
+								onpointerleave={() => (breakerKeysRight = false)}
+								onpointercancel={() => (breakerKeysRight = false)}
+								aria-label="Move Right"
+							>
+								▶
+							</button>
+						</div>
 					{/if}
 				</div>
 
-				<!-- RIGHT: BOUNTY & LEADERBOARD -->
 				<aside class="lb-panel">
 					<div class="bounty-card">
 						{#if dailyChamp}
@@ -1088,6 +1504,7 @@
 	}
 
 	.cab-btn.active { background: #1e1b4b; color: #00ffff; }
+	.cab-btn.coin-tab.active { background: #78350f; color: #fde047; }
 	.m-btn.active { background: #064e3b; color: #6ee7b7; }
 	.m-btn.token.active { background: #78350f; color: #fde047; }
 	.m-btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -1114,14 +1531,25 @@
 	.crt-hud {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 8px;
 		flex-wrap: wrap;
 		font-family: monospace;
-		font-size: 10.5px;
+		font-size: 10px;
 		color: #cbd5e1;
 	}
 
 	.crt-hud strong { color: #00ff88; }
+	.od-tag {
+		font-style: normal;
+		background: #be123c;
+		color: #fde047;
+		padding: 0 4px;
+		font-size: 8.5px;
+		font-weight: 900;
+	}
+	.crush-hud strong,
+	.urgent-time strong { color: #ff2e63; }
+
 	.combo-pill {
 		margin-left: auto;
 		background: #ca8a04;
@@ -1137,6 +1565,11 @@
 		background: #05070e;
 		border: 2px solid #00e5ff;
 		overflow: hidden;
+	}
+
+	.crt-frame.crt-urgent {
+		border-color: #ff2e63;
+		box-shadow: 0 0 14px rgba(255, 46, 99, 0.7);
 	}
 
 	.crt-canvas {
@@ -1208,16 +1641,20 @@
 	}
 
 	.dp-btn {
-		width: 38px;
-		height: 28px;
+		width: 44px;
+		height: 34px;
 		background: #1e293b;
 		color: #00ffff;
 		border: 1px solid #00ffff;
 		font-weight: 900;
 		cursor: pointer;
+		touch-action: none;
 	}
 
-	/* RIGHT SIDEBAR */
+	.dp-btn.wide {
+		width: 72px;
+	}
+
 	.lb-panel {
 		display: flex;
 		flex-direction: column;

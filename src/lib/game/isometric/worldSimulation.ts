@@ -130,16 +130,16 @@ export class WorldSimulation {
         this.waypointGoal = null;
     }
 
-    public snapCamera(canvasW: number, canvasH: number) {
+    public snapCamera(canvasW: number, canvasH: number, camOffsetY = 0) {
         const pt = gridToScreen(this.x, this.y, 0, 0, 0, canvasW, canvasH);
         this.cameraX = pt.x - canvasW / 2;
-        this.cameraY = pt.y - canvasH / 2;
+        this.cameraY = pt.y - canvasH / 2 + camOffsetY;
     }
 
-    public stepCamera(canvasW: number, canvasH: number, factor = 0.14) {
+    public stepCamera(canvasW: number, canvasH: number, factor = 0.14, camOffsetY = 0) {
         const pt = gridToScreen(this.x, this.y, 0, 0, 0, canvasW, canvasH);
         this.cameraX += (pt.x - canvasW / 2 - this.cameraX) * factor;
-        this.cameraY += (pt.y - canvasH / 2 - this.cameraY) * factor;
+        this.cameraY += (pt.y - canvasH / 2 + camOffsetY - this.cameraY) * factor;
     }
 
     public setZoneAndSpawn(zone: WorldZone, x: number, y: number, canvasW: number, canvasH: number) {

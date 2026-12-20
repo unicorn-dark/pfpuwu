@@ -79,6 +79,7 @@ export class WorldNetworkManager {
     private lastBroadcastTime = 0;
     private broadcastIntervalMs = 125; // Adaptive: 8Hz when N<=15, 5Hz when N>15, 0Hz idle + 15s keepalive
     private hasInitialPresenceSynced = false;
+    private gbSyncReqTimer: ReturnType<typeof setTimeout> | null = null;
     private lastSentPos: {
         x: number;
         y: number;
@@ -102,6 +103,11 @@ export class WorldNetworkManager {
     public onWebRTCSignal: (fromUserId: string, payload: any) => void = () => {};
     public onPeerJoined: (peerId: string, isNewArrival: boolean) => void = () => {};
     public onPeerLeft: (peerId: string) => void = () => {};
+    public onPeerZoneChanged: (
+        peerId: string,
+        prevZone: 'casino' | 'forest' | 'museum',
+        nextZone: 'casino' | 'forest' | 'museum'
+    ) => void = () => {};
     public onOnlineCountChanged: (count: number) => void = () => {};
     public onCasinoJackpot: (username: string, game: string, amount: number) => void = () => {};
     public onForestEventReceived: (payload: any) => void = () => {};
@@ -159,7 +165,15 @@ export class WorldNetworkManager {
         };
     }
 
+    private cancelPendingGbSyncReq() {
+        if (this.gbSyncReqTimer !== null) {
+            clearTimeout(this.gbSyncReqTimer);
+            this.gbSyncReqTimer = null;
+        }
+    }
+
     private subscribeZoneChannel(zone: 'casino' | 'forest' | 'museum') {
+        this.cancelPendingGbSyncReq();
         if (this.channel) {
             try {
                 this.channel.unsubscribe();
@@ -180,7 +194,8 @@ export class WorldNetworkManager {
                 if (String(payload.id).startsWith('user_') || /^anon\d*$/i.test(payload.username || '')) return;
                 const p = this.remotePlayers.get(payload.id);
                 if (p) {
-                    const zoneChanged = payload.zone && payload.zone !== p.zone;
+                    const prevZone = p.zone;
+                    const zoneChanged = Boolean(payload.zone && payload.zone !== p.zone);
                     const zName = (payload.zone || p.zone || zone) as 'casino' | 'forest' | 'museum';
                     const maxCoord = getZoneMapSize(zName) - 0.5;
                     const clampedX = clamp(dataSafeNum(payload.x, ZONE_SPAWNS[zName].x), 0.5, maxCoord);
@@ -191,6 +206,7 @@ export class WorldNetworkManager {
                         p.x = clampedX;
                         p.y = clampedY;
                         p.zone = zName;
+                        this.onPeerZoneChanged(p.id, prevZone, zName);
                     }
                     p.layoutVersion = LAYOUT_VERSION;
                     p.dir = payload.dir;
@@ -286,6 +302,22 @@ export class WorldNetworkManager {
                 this.onWebRTCSignal(payload.from, payload.data);
             });
 
+        if (zone === 'casino') {
+            this.channel
+                .on('broadcast', { event: 'dj_track' }, ({ payload }: any) => {
+                    if (!payload) return;
+                    this.cancelPendingGbSyncReq();
+                    this.onDJTrackChanged(payload.trackId, payload.djUser);
+                })
+                .on('broadcast', { event: 'club_fx' }, ({ payload }: any) => {
+                    if (!payload) return;
+                    if (payload.kind === 'gb_snap' || payload.kind === 'queue_sync') {
+                        this.cancelPendingGbSyncReq();
+                    }
+                    this.onClubFxReceived(payload as ClubFxEvent);
+                });
+        }
+
         this.channel.subscribe((status: string) => {
             if (status === 'SUBSCRIBED') {
                 if (zone === 'casino') {
@@ -294,6 +326,19 @@ export class WorldNetworkManager {
                         event: 'graffiti_request',
                         payload: { requesterId: this.localUserId }
                     });
+                    // Cancellable 150-450ms jittered request for live PO-98 / DJ deck state
+                    this.cancelPendingGbSyncReq();
+                    const delayMs = 150 + Math.floor(Math.random() * 300);
+                    this.gbSyncReqTimer = setTimeout(() => {
+                        this.gbSyncReqTimer = null;
+                        if (this.currentZoneName === 'casino' && this.channel) {
+                            this.broadcastClubFx({
+                                kind: 'gb_sync_req',
+                                requesterId: this.localUserId,
+                                ts: Date.now()
+                            });
+                        }
+                    }, delayMs);
                 }
                 this.broadcastPosition(
                     this.localPlayerState.x,
@@ -312,6 +357,7 @@ export class WorldNetworkManager {
 
     public setZone(nextZone: 'casino' | 'forest' | 'museum') {
         if (this.currentZoneName === nextZone && this.channel) return;
+        this.cancelPendingGbSyncReq();
         this.currentZoneName = nextZone;
         this.localPlayerState.zone = nextZone;
         this.lastSentPos = null;
@@ -387,7 +433,13 @@ export class WorldNetworkManager {
                                 newlyJoined.push(data.id);
                             } else {
                                 const existing = this.remotePlayers.get(data.id)!;
-                                if (data.zone) existing.zone = peerZone;
+                                const prevZone = existing.zone;
+                                if (data.zone) {
+                                    existing.zone = peerZone;
+                                    if (prevZone !== peerZone) {
+                                        this.onPeerZoneChanged(data.id, prevZone, peerZone);
+                                    }
+                                }
                                 existing.layoutVersion = peerLv;
                             }
                         }
@@ -406,14 +458,6 @@ export class WorldNetworkManager {
                 }
 
                 this.onOnlineCountChanged(this.remotePlayers.size + 1);
-            })
-            .on('broadcast', { event: 'dj_track' }, ({ payload }: any) => {
-                if (!payload) return;
-                this.onDJTrackChanged(payload.trackId, payload.djUser);
-            })
-            .on('broadcast', { event: 'club_fx' }, ({ payload }: any) => {
-                if (!payload) return;
-                this.onClubFxReceived(payload as ClubFxEvent);
             })
             .on('broadcast', { event: 'forest_event' }, ({ payload }: any) => {
                 if (!payload) return;
@@ -599,10 +643,32 @@ export class WorldNetworkManager {
         });
     }
 
+    public updateLocalAvatar(avatarUrl: string) {
+        const compact = toCompactAvatarUrl(avatarUrl);
+        this.localPlayerState.avatarUrl = compact;
+        if (this.globalChannel && typeof this.globalChannel.track === 'function') {
+            try {
+                void this.globalChannel.track(this.buildPresencePayload());
+            } catch {}
+        }
+        if (this.channel) {
+            this.broadcastPosition(
+                this.localPlayerState.x,
+                this.localPlayerState.y,
+                this.localPlayerState.dir,
+                this.localPlayerState.isWalking,
+                this.localPlayerState.isDancing,
+                this.localPlayerState.isSpeaking,
+                this.localPlayerState.danceMove || 'disco',
+                true,
+                this.currentZoneName
+            );
+        }
+    }
+
     public broadcastDJTrack(trackId: number, djUser: string) {
-        const ch = this.getGlobalChannel();
-        if (!ch) return;
-        ch.send({
+        if (this.currentZoneName !== 'casino' || !this.channel) return;
+        this.channel.send({
             type: 'broadcast',
             event: 'dj_track',
             payload: { trackId, djUser }
@@ -610,9 +676,8 @@ export class WorldNetworkManager {
     }
 
     public broadcastClubFx(payload: ClubFxEvent) {
-        const ch = this.getGlobalChannel();
-        if (!ch) return;
-        ch.send({
+        if (this.currentZoneName !== 'casino' || !this.channel) return;
+        this.channel.send({
             type: 'broadcast',
             event: 'club_fx',
             payload
@@ -804,6 +869,7 @@ export class WorldNetworkManager {
     }
 
     public destroy() {
+        this.cancelPendingGbSyncReq();
         if (this.channel) {
             try {
                 this.channel.unsubscribe();

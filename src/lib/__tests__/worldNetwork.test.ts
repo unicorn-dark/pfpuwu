@@ -109,7 +109,7 @@ describe('WorldNetworkManager', () => {
         mgr.destroy();
     });
 
-    it('broadcastClubFx emits club_fx payload on global channel', () => {
+    it('broadcastClubFx emits club_fx payload on Casino zone channel and no-ops outside Casino', () => {
         const { mgr, send } = createManager();
         const payload = { kind: 'pad' as const, padId: 'airhorn' as const, user: 'alice', ts: 123 };
         mgr.broadcastClubFx(payload);
@@ -118,6 +118,31 @@ describe('WorldNetworkManager', () => {
             event: 'club_fx',
             payload
         });
+
+        send.mockClear();
+        mgr.setZone('museum');
+        mgr.broadcastClubFx(payload);
+        mgr.broadcastDJTrack(2, 'alice');
+        expect(send).not.toHaveBeenCalled();
+
+        mgr.destroy();
+    });
+
+    it('updates local avatar compactly and fires presence/pos sync', () => {
+        const { mgr, send } = createManager();
+        const track = vi.fn();
+        (mgr as any).globalChannel = { track, unsubscribe: vi.fn() };
+
+        mgr.updateLocalAvatar('/unicorn.png');
+        expect((mgr as any).localPlayerState.avatarUrl).toBe('/unicorn.png');
+        expect(track).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith(
+            expect.objectContaining({
+                type: 'broadcast',
+                event: 'pos',
+                payload: expect.objectContaining({ avatarUrl: '/unicorn.png' })
+            })
+        );
         mgr.destroy();
     });
 });

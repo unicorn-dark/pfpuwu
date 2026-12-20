@@ -48,6 +48,7 @@
         ZONE_META,
         CLUB_NEON_BOUNDS,
         ARCADE_CABINETS,
+        findNearestArcadeCabinet,
         CASINO_STATIONS,
         CASINO_DICE_SEATS,
         FOREST_STATIONS,
@@ -93,6 +94,7 @@
         compactMuseumSnapshotForNetwork,
         loadLocalPersonalVault,
         getCachedPedestalArtworkCanvas,
+        clearPedestalCanvasCache,
         findPlayerActiveSpot,
         isValidArtworkItem,
         type ArtworkItem,
@@ -103,6 +105,7 @@
     import {
         drawCachedGlow,
         drawCachedBackdrop,
+        disposeBackdropCache,
         drawZoneAtmosphere
     } from "$lib/game/isometric/atmosphere";
     import {
@@ -117,24 +120,25 @@
     import { casinoAudio } from "$lib/game/audio/casinoAudio";
     import { audioHub } from "$lib/game/audio/audioHub";
     import { clubAudio } from "$lib/game/audio/clubAudioEngine";
+    import { pocketGroovebox } from "$lib/game/audio/pocketGroovebox";
+    import {
+        ClubMusicController,
+        type ClubControllerView
+    } from "$lib/game/audio/clubMusicController";
     import {
         CLUB_HYPE_EMOJIS,
         DJ_TIP_AMOUNT,
         NEON_DROP_COST,
         NEON_DROP_DURATION_MS,
         applyHypeBoost,
-        clampFilterNorm,
-        clampTempoRatio,
         decayHype,
-        dequeueNextTrack,
-        enqueueTrack,
         getClubPadDef,
         isNeonDropActive,
         isPointOnDancefloor,
-        removeQueuedTrack,
         type ClubPadId
     } from "$lib/game/activities/clubNeon";
     import ClubDeckModal from "./ClubDeckModal.svelte";
+    import PocketSynthDock from "./PocketSynthDock.svelte";
     import ArcadeCabinetsModal from "./ArcadeCabinetsModal.svelte";
     import {
         ARCADE_CHAMPION_BONUS,
@@ -190,6 +194,8 @@
         mergeArcadeLeaderboardMaps,
         createEmptyCabinetBoards,
         loadCabinetBoards,
+        mergeCabinetBoards,
+        patchCabinetBoardAvatar,
         submitCabinetScore,
         type ArcadeCabinetBoards,
         type PlayerEconomyStats,
@@ -212,13 +218,58 @@
 
     let cachedCtx: CanvasRenderingContext2D | null = null;
     let currentCanvasDpr = 1;
+    let floorCacheDpr = 1;
+    let lastBuiltFloorCacheDpr = 0;
+    let floorResizeTimer: number | null = null;
+    let lastMobileDockFrameMs = 0;
+    let lastSyncedAvatarUrl = "";
+    let arcadeReloadTimer: number | null = null;
     let lastVoiceUpdateMs = 0;
     let lastGraffitiSyncReplyMs = 0;
     let dojoBoardDirty = false;
     let derbyRecordsDirty = false;
 
+    function detectTouchOrIos(): boolean {
+        if (typeof window === "undefined") return false;
+        const nav = typeof navigator !== "undefined" ? navigator : null;
+        const ua = nav?.userAgent || "";
+        const isIos =
+            /iPad|iPhone|iPod/.test(ua) ||
+            Boolean(nav && nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 1);
+        const isCoarseOnly =
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(pointer: coarse) and (hover: none)").matches;
+        return canvasWidth <= 768 || isIos || isCoarseOnly;
+    }
+
+    const musicController = new ClubMusicController({
+        clubAudio,
+        groovebox: pocketGroovebox,
+        audioHub
+    });
+    let musicView = $state<ClubControllerView>(musicController.getView());
+    const synthKeysArmed = $derived(musicView.uiMode === "synth_dock");
+
+    function autoMinimizeSynthIfOpen() {
+        if (musicView.uiMode === "synth_dock") {
+            musicController.minimizeSynth();
+        }
+    }
+
     function ensureWorldMusicStarted() {
-        if (!$userProfile || !isMusicPlaying || clubAudio.isPlaying()) return;
+        if (!isMusicPlaying) return;
+        if (clubAudio.isPlaying() || pocketGroovebox.isPlaying()) return;
+        if (musicView.zone !== "casino") {
+            audioHub.unlock();
+            clubAudio.playTrack(currentTrackId);
+            return;
+        }
+        if (musicView.roomState.sourceMode === "groovebox" && musicView.roomState.grooveboxPattern) {
+            audioHub.unlock();
+            pocketGroovebox.start(musicView.roomState.grooveboxPattern);
+            return;
+        }
+        if (!$userProfile) return;
         audioHub.unlock();
         clubAudio.playTrack(currentTrackId);
     }
@@ -435,7 +486,6 @@
     let djTempoRatio = $state(1);
     let lastClubShockwaveMs = 0;
     let clubFloatingReacts: Array<{ x: number; y: number; emoji: string; bornMs: number }> = [];
-    let clubBarAdvanceCounter = 0;
     let isMuted = $state(false);
     let hasMicPermission = $state(false);
     let statusNotice = $state("");
@@ -573,6 +623,7 @@
 
     function openCasinoSeat(game: CasinoGameId) {
         if (!requireXAuth("Sign in with 𝕏 to sit at Casino tables and wager $UWU.")) return;
+        autoMinimizeSynthIfOpen();
         if (!dealerAvatarSrc) dealerAvatarSrc = getTransparentDealerDataUrl();
         ensureCasinoSuiteLoaded();
         openCasinoTable = game;
@@ -638,6 +689,7 @@
 
     function openParkSeat(station: ParkStationId) {
         if (!requireXAuth("Sign in with 𝕏 to join Sakura Park stations & duels.")) return;
+        autoMinimizeSynthIfOpen();
         ensureParkSuiteLoaded();
         openParkStation = station;
         sim.clearWaypoints();
@@ -682,7 +734,7 @@
     let minesSafeClicks = $state(0);
     let minesMessage = $state("Uncover glowing gems and cash out anytime!");
 
-    // --- 2-CABINET ANTI-SATURATION ARCADE STATE ---
+    // --- 3-CABINET ANTI-SATURATION ARCADE STATE ---
     let activeArcadeCabinet = $state<ArcadeCabinetId>("snake");
     let arcadeBoards = $state<ArcadeCabinetBoards>(createEmptyCabinetBoards(getDailyPeriodKey()));
     const arcadeChampions = $derived({
@@ -692,6 +744,10 @@
         })(),
         breaker: (() => {
             const top = arcadeBoards.daily.breaker[0] || arcadeBoards.alltime.breaker[0];
+            return top ? { username: top.username, avatarUrl: top.avatar_url, score: top.score } : null;
+        })(),
+        coin: (() => {
+            const top = arcadeBoards.daily.coin?.[0] || arcadeBoards.alltime.coin?.[0];
             return top ? { username: top.username, avatarUrl: top.avatar_url, score: top.score } : null;
         })()
     });
@@ -859,13 +915,20 @@
 
     $effect(() => {
         if (typeof window === "undefined") return;
-        clubAudio.onBarCompleted = () => {
-            if (clubTrackQueue.length === 0) return;
-            clubBarAdvanceCounter++;
-            if (clubBarAdvanceCounter >= 16) {
-                clubBarAdvanceCounter = 0;
-                handleClubPlayNextQueued();
+        const unsub = musicController.subscribe((view) => {
+            musicView = view;
+            activeDjUser = view.roomState.djUser;
+            clubTrackQueue = view.roomState.trackQueue;
+            djFilterNorm = view.roomState.filterNorm;
+            djTempoRatio = view.roomState.tempoRatio;
+            if (view.zone === "casino" && view.roomState.sourceMode === "deck") {
+                currentTrackId = view.roomState.trackId;
             }
+            showDJModal = view.uiMode === "deck";
+            isMusicPlaying = !view.isMusicMuted;
+        });
+        clubAudio.onBarCompleted = () => {
+            musicController.handleBarCompleted();
         };
         const timer = window.setInterval(() => {
             const dropLive = isNeonDropActive(neonDropEndsAt, Date.now());
@@ -880,6 +943,7 @@
             clubHype = decayHype(clubHype, 1.0, dancers, dropLive);
         }, 1000);
         return () => {
+            unsub();
             window.clearInterval(timer);
             clubAudio.onBarCompleted = null;
         };
@@ -898,62 +962,56 @@
         }
     }
 
+    function openDjOrSynthUi(preferSynth = false) {
+        if (preferSynth) {
+            musicController.openSynthDock();
+        } else {
+            musicController.openDeck();
+        }
+        for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+    }
+
     function handleClubDropTrack(trackId: number) {
-        currentTrackId = trackId;
-        activeDjUser = myUsername || "Club Neon";
-        isMusicPlaying = true;
-        clubAudio.setMusicMute(false);
+        if (!requireXAuth("Sign in with 𝕏 to drop live tracks at Club Neon.")) return;
         audioHub.unlock();
-        clubAudio.playTrack(trackId);
-        clubBarAdvanceCounter = 0;
+        audioHub.setMusicMuted(false);
+        isMusicPlaying = true;
+        currentTrackId = trackId;
+        musicController.dropDeckTrack(trackId, true);
         clubHype = applyHypeBoost(clubHype, 6);
         spawnClubFloatEmoji("🪩");
-        networkManager?.broadcastDJTrack(trackId, activeDjUser);
     }
 
     function handleClubTogglePlay() {
-        isMusicPlaying = !isMusicPlaying;
-        clubAudio.setMusicMute(!isMusicPlaying);
-        if (isMusicPlaying) {
-            audioHub.unlock();
+        const nextPlaying = !isMusicPlaying;
+        isMusicPlaying = nextPlaying;
+        audioHub.setMusicMuted(!nextPlaying);
+        clubAudio.setMusicMute(!nextPlaying);
+        if (!nextPlaying) {
+            pocketGroovebox.stop();
+            clubAudio.stop();
+            return;
+        }
+        audioHub.unlock();
+        if (currentZone !== "casino") {
             clubAudio.playTrack(currentTrackId);
+        } else if (musicView.roomState.sourceMode === "groovebox" && musicView.roomState.grooveboxPattern) {
+            pocketGroovebox.start(musicView.roomState.grooveboxPattern);
+        } else {
+            clubAudio.playTrack(musicView.roomState.trackId || currentTrackId);
         }
     }
 
     function handleClubEnqueueTrack(trackId: number) {
-        const next = enqueueTrack(clubTrackQueue, trackId);
-        if (next === clubTrackQueue) return;
-        clubTrackQueue = next;
-        networkManager?.broadcastClubFx({
-            kind: "queue_sync",
-            queue: clubTrackQueue,
-            djUser: activeDjUser,
-            ts: Date.now()
-        });
+        musicController.enqueueDeckTrack(trackId);
     }
 
     function handleClubRemoveQueuedTrack(idx: number) {
-        clubTrackQueue = removeQueuedTrack(clubTrackQueue, idx);
-        networkManager?.broadcastClubFx({
-            kind: "queue_sync",
-            queue: clubTrackQueue,
-            djUser: activeDjUser,
-            ts: Date.now()
-        });
+        musicController.removeDeckQueuedTrack(idx);
     }
 
     function handleClubPlayNextQueued() {
-        const { nextTrackId, remaining } = dequeueNextTrack(clubTrackQueue);
-        clubTrackQueue = remaining;
-        if (nextTrackId !== null) {
-            handleClubDropTrack(nextTrackId);
-            networkManager?.broadcastClubFx({
-                kind: "queue_sync",
-                queue: clubTrackQueue,
-                djUser: activeDjUser,
-                ts: Date.now()
-            });
-        }
+        musicController.playNextQueuedTrack();
     }
 
     function handleClubTriggerPad(padId: ClubPadId) {
@@ -978,29 +1036,25 @@
     }
 
     function handleClubFilterChange(norm: number) {
-        const clamped = clampFilterNorm(norm);
-        djFilterNorm = clamped;
-        audioHub.setDjFilter(clamped);
-        networkManager?.broadcastClubFx({
-            kind: "filter",
-            filterNorm: clamped,
-            tempoRatio: djTempoRatio,
-            user: myUsername,
-            ts: Date.now()
-        });
+        musicController.setDeckFilter(norm, djTempoRatio);
     }
 
     function handleClubTempoChange(ratio: number) {
-        const clamped = clampTempoRatio(ratio);
-        djTempoRatio = clamped;
-        clubAudio.setTempoRatio(clamped);
-        networkManager?.broadcastClubFx({
-            kind: "filter",
-            filterNorm: djFilterNorm,
-            tempoRatio: clamped,
-            user: myUsername,
-            ts: Date.now()
-        });
+        musicController.setDeckFilter(djFilterNorm, ratio);
+    }
+
+    function handleSynthGoLive() {
+        if (!requireXAuth("Sign in with 𝕏 to broadcast PO-98 live to Club Neon.")) return;
+        const res = musicController.goLive();
+        if (!res.ok) {
+            if (res.reason === "wrong_zone") {
+                showToast("🪩 Head inside the Casino / Club Neon to broadcast live!", 3200);
+            }
+            return;
+        }
+        clubHype = applyHypeBoost(clubHype, 8);
+        spawnClubFloatEmoji("🎛️");
+        showToast(`🎛️ @${myUsername} is LIVE on PO-98 at Club Neon!`, 4000);
     }
 
     function handleTriggerNeonDrop() {
@@ -1221,9 +1275,13 @@
     }
 
     function stopAuthenticatedWorldSession() {
+        musicController.releaseLease();
+        musicController.setNetwork(null);
+        musicController.setIdentity("", "guest", true);
         activeSessionUserId = "";
         myId = "";
         myUsername = "";
+        lastSyncedAvatarUrl = "";
         voiceManager?.destroy();
         voiceManager = null;
         networkManager?.destroy();
@@ -1328,6 +1386,9 @@
         };
 
         networkManager = new WorldNetworkManager(myId, initialAvatar);
+        musicController.setIdentity(myId, myUsername, false);
+        musicController.setNetwork(networkManager);
+        lastSyncedAvatarUrl = avatarUrl;
         networkManager.onOnlineCountChanged = (count) => {
             onlineCount = count;
             refreshOnlineWorldPlayers();
@@ -1349,6 +1410,7 @@
             broadcastAuthoritativeGraffitiIfReady();
         };
         networkManager.onPeerLeft = (peerId) => {
+            musicController.handlePeerLeft(peerId);
             voiceManager?.removePeer(peerId);
             refreshOnlineWorldPlayers();
             openDojoPvpTables = openDojoPvpTables.filter((t) => t.hostId !== peerId);
@@ -1356,6 +1418,10 @@
                 seq: ++dojoPvpSeq,
                 event: { kind: "pvp_forfeit", matchId: "*", quitterId: peerId }
             };
+        };
+        networkManager.onPeerZoneChanged = (peerId, prevZone, nextZone) => {
+            musicController.handlePeerZoneChanged(peerId, prevZone, nextZone);
+            refreshZoneCounts();
         };
         networkManager.onChatReceived = (_senderId, senderName, text) => {
             recentChatLog = [...recentChatLog.slice(-14), { user: senderName, text, ts: Date.now() }];
@@ -1453,9 +1519,24 @@
                 showToast(`🏁 KOI DERBY: @${payload.user} cashed ${Number(payload.payout || 0).toLocaleString()} $UWU on ${payload.koiName}!`, 4500);
             } else if (payload.kind === "arcade_highscore") {
                 if (payload.gameId && payload.entry) {
-                    loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
-                        arcadeBoards = boards;
-                    });
+                    const gId = payload.gameId as ArcadeCabinetId;
+                    if (gId === "snake" || gId === "breaker" || gId === "coin") {
+                        const period = getDailyPeriodKey();
+                        const patchBoards = createEmptyCabinetBoards(period);
+                        patchBoards.daily[gId] = [payload.entry];
+                        patchBoards.alltime[gId] = [payload.entry];
+                        arcadeBoards = mergeCabinetBoards(arcadeBoards, patchBoards);
+                    }
+                    if (currentZone === "casino") {
+                        if (arcadeReloadTimer !== null) clearTimeout(arcadeReloadTimer);
+                        const delayMs = 600 + Math.floor(Math.random() * 1000);
+                        arcadeReloadTimer = window.setTimeout(() => {
+                            arcadeReloadTimer = null;
+                            loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+                                arcadeBoards = boards;
+                            });
+                        }, delayMs);
+                    }
                     if (payload.isRecord) {
                         showToast(
                             `🕹️ NEW ARCADE #1 RECORD: @${payload.entry.username} scored ${payload.entry.score} PTS on ${payload.gameLabel || payload.gameId}!`,
@@ -1533,15 +1614,13 @@
             }
         };
         networkManager.onDJTrackChanged = (trackId, djUser) => {
-            currentTrackId = trackId;
-            if (djUser) activeDjUser = djUser;
-            clubBarAdvanceCounter = 0;
-            if (isMusicPlaying) clubAudio.playTrack(trackId);
+            musicController.handleRemoteDjTrack(trackId, djUser);
             const tr = DJ_TRACKS.find((t) => t.id === trackId);
             showToast(`🪩 DJ @${djUser} dropped [${tr?.genre || "Club"}] ${tr?.title || ""}!`, 4500);
         };
         networkManager.onClubFxReceived = (ev) => {
             if (!ev) return;
+            musicController.handleRemoteClubFx(ev);
             if (ev.kind === "pad") {
                 if (ev.user !== myUsername && currentZone === "casino") {
                     clubAudio.triggerPad(ev.padId);
@@ -1552,7 +1631,6 @@
             } else if (ev.kind === "neon_drop") {
                 neonDropEndsAt = Date.now() + ev.durationMs;
                 clubHype = 100;
-                if (ev.user) activeDjUser = ev.user;
                 lastClubShockwaveMs = performance.now();
                 if (currentZone === "casino") {
                     clubAudio.triggerPad("drop");
@@ -1563,16 +1641,6 @@
             } else if (ev.kind === "hype") {
                 clubHype = applyHypeBoost(clubHype, 7);
                 if (currentZone === "casino") spawnClubFloatEmoji(ev.emoji || "🔥");
-            } else if (ev.kind === "filter") {
-                if (ev.user !== myUsername && currentZone === "casino") {
-                    djFilterNorm = clampFilterNorm(ev.filterNorm);
-                    djTempoRatio = clampTempoRatio(ev.tempoRatio);
-                    audioHub.setDjFilter(djFilterNorm);
-                    clubAudio.setTempoRatio(djTempoRatio);
-                }
-            } else if (ev.kind === "queue_sync") {
-                clubTrackQueue = Array.isArray(ev.queue) ? ev.queue.slice(0, 3) : [];
-                if (ev.djUser) activeDjUser = ev.djUser;
             }
         };
         networkManager.onGraffitiPixel = (x, y, color, brush = 1) => {
@@ -1661,9 +1729,22 @@
         if (profile && profile.id && profile.x_username) {
             if (activeSessionUserId !== profile.id) {
                 startAuthenticatedWorldSession(profile);
+            } else {
+                const compact = toCompactAvatarUrl(profile.avatar_url, profile.avatar_traits);
+                if (compact && compact !== lastSyncedAvatarUrl) {
+                    lastSyncedAvatarUrl = compact;
+                    networkManager?.updateLocalAvatar(compact);
+                    arcadeBoards = patchCabinetBoardAvatar(arcadeBoards, myUsername, compact);
+                }
             }
         } else if (activeSessionUserId !== "" || networkManager !== null) {
             stopAuthenticatedWorldSession();
+        }
+    });
+
+    $effect(() => {
+        if (synthKeysArmed) {
+            for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
         }
     });
 
@@ -1693,10 +1774,13 @@
             }
         };
 
-        // Lazy-build ONLY active zone floor cache on mount
-        activeFloorCache.build("casino");
+        // Preload isometric atlas, then build static floor cache once dimensions & DPR are known
+        updateCanvasDimensions();
+        activeFloorCache.build(sim.zone, floorCacheDpr);
+        lastBuiltFloorCacheDpr = floorCacheDpr;
         preloadIsoAssets(() => {
-            activeFloorCache.build(sim.zone);
+            activeFloorCache.build(sim.zone, floorCacheDpr);
+            lastBuiltFloorCacheDpr = floorCacheDpr;
         });
         initPersistentGraffitiCanvas();
         dealerAvatarSrc = getTransparentDealerDataUrl();
@@ -1717,7 +1801,6 @@
             refreshDailyRewardStatus();
         }, 15000);
 
-        updateCanvasDimensions();
         sim.snapCamera(canvasWidth, canvasHeight);
         refreshZoneCounts();
 
@@ -1829,11 +1912,17 @@
         for (const t of bjDealerTimers) clearTimeout(t);
         bjDealerTimers = [];
         if (graffitiSaveTimeout) clearTimeout(graffitiSaveTimeout);
+        if (floorResizeTimer) clearTimeout(floorResizeTimer);
+        if (arcadeReloadTimer) clearTimeout(arcadeReloadTimer);
         stopFireflyCatcherTimers();
         clubAudio.onBarCompleted = null;
         clubAudio.stop();
+        musicController.dispose();
+        pocketGroovebox.dispose();
         synth.stop();
         activeFloorCache.dispose();
+        disposeBackdropCache();
+        clearPedestalCanvasCache();
         clearPropFadeCache();
         diceManager.destroy();
         rouletteManager.destroy();
@@ -1848,14 +1937,26 @@
         canvasWidth = Math.max(320, Math.floor(rect.width));
         canvasHeight = Math.max(240, Math.floor(rect.height));
 
-        // Cap DPR (1.5x mobile / 2x desktop) and share with renderScene so allocation matches transform
+        // Cap DPR (1.5x touch/iOS / 2x desktop) and share with floor cache + renderScene
         const rawDpr = window.devicePixelRatio || 1;
-        currentCanvasDpr = Math.min(rawDpr, canvasWidth <= 768 ? 1.5 : 2);
+        currentCanvasDpr = Math.min(rawDpr, detectTouchOrIos() ? 1.5 : 2);
+        floorCacheDpr = currentCanvasDpr;
         canvasElement.style.width = `${canvasWidth}px`;
         canvasElement.style.height = `${canvasHeight}px`;
         canvasElement.width = Math.round(canvasWidth * currentCanvasDpr);
         canvasElement.height = Math.round(canvasHeight * currentCanvasDpr);
         cachedCtx = canvasElement.getContext("2d");
+
+        if (lastBuiltFloorCacheDpr > 0 && Math.abs(floorCacheDpr - lastBuiltFloorCacheDpr) > 0.01) {
+            if (floorResizeTimer !== null) clearTimeout(floorResizeTimer);
+            floorResizeTimer = window.setTimeout(() => {
+                floorResizeTimer = null;
+                if (activeFloorCache.zone) {
+                    activeFloorCache.build(sim.zone, floorCacheDpr);
+                    lastBuiltFloorCacheDpr = floorCacheDpr;
+                }
+            }, 200);
+        }
     }
 
     function setCameraZoom(nextZoom: number) {
@@ -1919,7 +2020,7 @@
             return;
         }
 
-        if ((e.key === "m" || e.key === "M") && openCasinoTable === null && openParkStation === null && !showMuseumModal && !showArcadeModal && !showDJModal && !showGraffitiModal) {
+        if ((e.key === "m" || e.key === "M") && openCasinoTable === null && openParkStation === null && !showMuseumModal && !showArcadeModal && !showDJModal && !synthKeysArmed && !showGraffitiModal) {
             e.preventDefault();
             showAtlasModal = !showAtlasModal;
             return;
@@ -1954,8 +2055,11 @@
             return;
         }
 
-        // Arcade modal manages its own keyboard & touch loop inside ArcadeCabinetsModal
-        if (showArcadeModal) return;
+        // Arcade / DJ Deck / PO-98 Dock manage their own keyboard loops
+        if (showArcadeModal || showDJModal || synthKeysArmed) {
+            for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+            return;
+        }
 
         // If First-Person Casino Stage Modal is open, route ESC to Stand Up and SPACE to primary table action
         if (openCasinoTable !== null) {
@@ -2020,7 +2124,7 @@
     }
 
     function handleKeyUp(e: KeyboardEvent) {
-        if (isTypingInTextInput(e)) {
+        if (isTypingInTextInput(e) || showDJModal || synthKeysArmed) {
             for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
             return;
         }
@@ -2083,6 +2187,10 @@
     }
 
     function switchWorldZone(targetZone: WorldZone, spawnX: number, spawnY: number, notice?: string) {
+        const prevZone = sim.zone;
+        // Release DJ lease BEFORE networkManager leaves Casino channel!
+        musicController.setZone(targetZone);
+
         const resolved = resolveMoveWithSliding(spawnX, spawnY, 0, 0, PLAYER_COLLISION_RADIUS, targetZone);
         sim.setZoneAndSpawn(targetZone, resolved.x, resolved.y, canvasWidth, canvasHeight);
         sim.hoveredObjectId = null;
@@ -2093,8 +2201,12 @@
 
         // Single-active-zone eviction releases previous backing canvas immediately
         clearPropFadeCache();
-        if (activeFloorCache.zone !== targetZone) {
-            activeFloorCache.build(targetZone);
+        if (prevZone === "museum" && targetZone !== "museum") {
+            clearPedestalCanvasCache();
+        }
+        if (activeFloorCache.zone !== targetZone || Math.abs(lastBuiltFloorCacheDpr - floorCacheDpr) > 0.01) {
+            activeFloorCache.build(targetZone, floorCacheDpr);
+            lastBuiltFloorCacheDpr = floorCacheDpr;
         }
 
         if (targetZone === "forest") {
@@ -2111,8 +2223,18 @@
             showDistrictRibbon("🏛️ Grand Art Museum");
             if (notice) showToast(notice, 3500);
         } else {
-            if (currentTrackId >= 9) currentTrackId = 3;
-            if (isMusicPlaying) clubAudio.playTrack(currentTrackId);
+            const roomTrack = musicView.roomState.trackId;
+            if (roomTrack >= 9 || currentTrackId >= 9) currentTrackId = roomTrack < 9 ? roomTrack : 5;
+            if (isMusicPlaying) {
+                if (musicView.roomState.sourceMode === "groovebox" && musicView.roomState.grooveboxPattern) {
+                    clubAudio.stop();
+                    audioHub.setDjFilter(0);
+                    pocketGroovebox.start(musicView.roomState.grooveboxPattern);
+                } else {
+                    pocketGroovebox.stop();
+                    clubAudio.playTrack(currentTrackId);
+                }
+            }
             showDistrictRibbon("🎲 High Roller Casino");
             if (notice) showToast(notice, 3000);
         }
@@ -2170,12 +2292,11 @@
             const nearest = findNearestStation("casino", sim.x, sim.y, false);
             if (!nearest) return;
             if (nearest.id === "dj") {
-                if (!requireXAuth("Sign in with 𝕏 to use the Club Neon DJ Turntable.")) return;
-                showDJModal = true;
+                openDjOrSynthUi(false);
                 return;
             }
             if (nearest.id === "arcade") {
-                openArcadeModal(sim.x >= CASINO_STATIONS.arcade.x ? "breaker" : "snake");
+                openArcadeModal(findNearestArcadeCabinet(sim.x, sim.y));
                 return;
             }
             if (nearest.id === "graffiti") {
@@ -2219,6 +2340,7 @@
         if (tab !== "inspect" && !requireXAuth("Sign in with 𝕏 to create or exhibit art in the Museum.")) {
             return;
         }
+        autoMinimizeSynthIfOpen();
         activeMuseumSpot = spotNumber;
         museumModalTab = tab;
         void ensureMuseumModalLoaded();
@@ -2968,10 +3090,11 @@
         minesMessage = `💰 CASHED OUT at ${mult.toFixed(2)}x! Won +${payout} $UWU (${minesSafeClicks} Gems)!`;
     }
 
-    // --- 7. 2-CABINET ANTI-SATURATION ARCADE HANDLERS ---
+    // --- 7. 3-CABINET ANTI-SATURATION ARCADE HANDLERS ---
     function openArcadeModal(defaultCab?: ArcadeCabinetId) {
         if (!requireXAuth("Sign in with 𝕏 to play Retro Arcade & climb leaderboards.")) return;
-        activeArcadeCabinet = defaultCab ?? (sim.x >= CASINO_STATIONS.arcade.x ? "breaker" : "snake");
+        autoMinimizeSynthIfOpen();
+        activeArcadeCabinet = defaultCab ?? findNearestArcadeCabinet(sim.x, sim.y);
         showArcadeModal = true;
         loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
             arcadeBoards = boards;
@@ -2995,13 +3118,20 @@
         playMode: "free" | "token";
         ghostJson: Record<string, unknown> | null;
     }) {
-        const gameLabel = result.gameId === "snake" ? "Hyper Snake '98" : "Neon Breaker Overdrive";
+        const gameLabel =
+            result.gameId === "snake"
+                ? "Hyper Snake '98"
+                : result.gameId === "breaker"
+                  ? "Neon Breaker Overdrive"
+                  : "Coin Rush '98";
+        const compactAvatar = toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits);
         const res = await submitCabinetScore({
             gameId: result.gameId,
             dailyPeriod: getDailyPeriodKey(),
             userId: myId || myUsername,
             username: myUsername,
-            avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
+            avatarUrl: compactAvatar,
+            avatarTraits: $userProfile?.avatar_traits,
             score: result.score,
             ghostJson: result.ghostJson
         });
@@ -3040,6 +3170,7 @@
                 entry: {
                     user_id: myId || myUsername,
                     username: myUsername.replace(/^@/, "").toLowerCase(),
+                    avatar_url: compactAvatar,
                     score: Math.round(result.score),
                     updated_at: new Date().toISOString()
                 },
@@ -3695,15 +3826,19 @@
 
         if (sim.zone === "casino") {
             if (obj.type === "arcade_cabinet") {
-                const isBreaker = obj.id.endsWith("2");
-                const cab = isBreaker ? ARCADE_CABINETS.breaker : ARCADE_CABINETS.snake;
+                const cabId: ArcadeCabinetId = obj.id.endsWith("3")
+                    ? "coin"
+                    : obj.id.endsWith("2")
+                      ? "breaker"
+                      : "snake";
+                const cab = ARCADE_CABINETS[cabId];
                 if (gridDistance(sim.x, sim.y, cab.x, cab.y) <= 3.6) {
-                    openArcadeModal(isBreaker ? "breaker" : "snake");
+                    openArcadeModal(cabId);
                     return;
                 }
                 sim.setWaypoints(
                     findPath(sim.x, sim.y, cab.approach.x, cab.approach.y, activeCollision, activeSize, "casino"),
-                    isBreaker ? "arcade_breaker" : "arcade_snake"
+                    `arcade_${cabId}`
                 );
                 return;
             }
@@ -3724,7 +3859,7 @@
             if (dist <= st.interactRadius + 0.8) {
                 if (st.id === "graffiti") openGraffitiModal();
                 else if (st.id === "dj") {
-                    if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
+                    openDjOrSynthUi(false);
                 } else if (isCasinoStationId(st.id)) {
                     openCasinoSeat(st.id);
                 }
@@ -3988,6 +4123,7 @@
 
     function openGraffitiModal() {
         if (!requireXAuth("Sign in with 𝕏 to paint on the Global Graffiti Wall.")) return;
+        autoMinimizeSynthIfOpen();
         showGraffitiModal = true;
         setTimeout(() => {
             if (!graffitiCanvas || !persistentGraffitiCanvas) return;
@@ -4108,9 +4244,14 @@
             isOpaqueStageOpen ||
             (typeof document !== "undefined" && document.hidden);
         if (!hidden) {
-            lastDeltaSec = deltaSec;
-            updatePhysics(deltaSec);
-            renderScene(now);
+            const throttleMobileSynth =
+                canvasWidth <= 640 && musicView.uiMode === "synth_dock";
+            if (!throttleMobileSynth || now - lastMobileDockFrameMs >= 32) {
+                if (throttleMobileSynth) lastMobileDockFrameMs = now;
+                lastDeltaSec = deltaSec;
+                updatePhysics(deltaSec);
+                renderScene(now);
+            }
         }
 
         animationFrameId = requestAnimationFrame(gameLoop);
@@ -4128,6 +4269,7 @@
             !showArcadeModal &&
             !showGraffitiModal &&
             !showDJModal &&
+            !synthKeysArmed &&
             !showGuideModal &&
             !showLeaderboardModal &&
             !showFireflyCatcherModal &&
@@ -4182,7 +4324,8 @@
                     if (target === "graffiti") openGraffitiModal();
                     else if (target === "arcade_snake") openArcadeModal("snake");
                     else if (target === "arcade_breaker") openArcadeModal("breaker");
-                    else if (target === "arcade") openArcadeModal(sim.x >= CASINO_STATIONS.arcade.x ? "breaker" : "snake");
+                    else if (target === "arcade_coin") openArcadeModal("coin");
+                    else if (target === "arcade") openArcadeModal(findNearestArcadeCabinet(sim.x, sim.y));
                     else if (target.startsWith("dice_seat_")) {
                         const sIdx = parseInt(target.replace("dice_seat_", ""), 10);
                         if (!Number.isNaN(sIdx)) {
@@ -4190,7 +4333,7 @@
                             openCasinoSeat("dice");
                         }
                     } else if (target === "dj") {
-                        if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) showDJModal = true;
+                        openDjOrSynthUi(false);
                     } else if (isCasinoStationId(target)) openCasinoSeat(target);
                     else if (target === "catch_firefly") openFireflyCatcher(activeWildFireflyId);
                     else if (target === "lantern_shrine" || target === "park_wishes") openParkSeat("wishes");
@@ -4267,7 +4410,12 @@
             return;
         }
 
-        sim.stepCamera(canvasWidth, canvasHeight, 0.14);
+        const dockShiftPx =
+            musicView.uiMode === "synth_dock"
+                ? (canvasWidth <= 640 ? 150 : canvasHeight <= 650 ? 96 : 112)
+                : 0;
+        const dockCamOffsetY = dockShiftPx / Math.max(0.75, cameraZoom);
+        sim.stepCamera(canvasWidth, canvasHeight, 0.14, dockCamOffsetY);
 
         if (networkManager) {
             networkManager.broadcastPosition(
@@ -4312,7 +4460,7 @@
                     {
                         id: myId,
                         username: myUsername,
-                        avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
+                        avatarUrl: toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits),
                         x: sim.x,
                         y: sim.y
                     },
@@ -4366,9 +4514,10 @@
         if (!ctx) return;
 
         const dpr = currentCanvasDpr || 1;
+        const effectiveScale = dpr * cameraZoom;
         const zone = sim.zone;
-        const camX = snapPx(sim.cameraX, dpr);
-        const camY = snapPx(sim.cameraY, dpr);
+        const camX = snapPx(sim.cameraX, effectiveScale);
+        const camY = snapPx(sim.cameraY, effectiveScale);
 
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -4390,15 +4539,16 @@
         const viewTop = halfH - halfH / cameraZoom - TILE_HEIGHT * 4;
         const viewBottom = halfH + halfH / cameraZoom + TILE_HEIGHT * 3;
 
-        // 2. Viewport-Clipped Single-Active-Zone StaticFloorCache Blit (nearest-neighbor crispness!)
+        // 2. Viewport-Clipped Single-Active-Zone HiDPI StaticFloorCache Blit (smooth 2x downscale!)
         if (activeFloorCache.zone !== zone || !activeFloorCache.canvas) {
-            activeFloorCache.build(zone);
+            activeFloorCache.build(zone, floorCacheDpr);
+            lastBuiltFloorCacheDpr = floorCacheDpr;
         }
         if (activeFloorCache.canvas) {
             const mapOriginScreenX = halfW - camX;
             const mapOriginScreenY = halfH - camY;
-            const drawX = snapPx(mapOriginScreenX - activeFloorCache.originX, dpr);
-            const drawY = snapPx(mapOriginScreenY - activeFloorCache.originY, dpr);
+            const drawX = snapPx(mapOriginScreenX - activeFloorCache.originX, effectiveScale);
+            const drawY = snapPx(mapOriginScreenY - activeFloorCache.originY, effectiveScale);
 
             const sx = Math.max(0, Math.floor(viewLeft - drawX));
             const sy = Math.max(0, Math.floor(viewTop - drawY));
@@ -4408,8 +4558,20 @@
             const sh = sy2 - sy;
 
             if (sw > 0 && sh > 0) {
-                ctx.imageSmoothingEnabled = false;
-                ctx.drawImage(activeFloorCache.canvas, sx, sy, sw, sh, drawX + sx, drawY + sy, sw, sh);
+                const fs = activeFloorCache.scale || 1;
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = "high";
+                ctx.drawImage(
+                    activeFloorCache.canvas,
+                    sx * fs,
+                    sy * fs,
+                    sw * fs,
+                    sh * fs,
+                    drawX + sx,
+                    drawY + sy,
+                    sw,
+                    sh
+                );
             }
         }
 
@@ -4430,8 +4592,8 @@
             }
             drawRichIsometricTile(
                 ctx,
-                snapPx(screen.x, dpr),
-                snapPx(screen.y, dpr),
+                snapPx(screen.x, effectiveScale),
+                snapPx(screen.y, effectiveScale),
                 t.type,
                 t.x,
                 t.y,
@@ -4464,7 +4626,9 @@
             ctx.stroke();
 
             ctx.fillStyle = isSolid ? "#ffb400" : "#00ffff";
-            ctx.fillRect(sc.x - 1.5, sc.y - 1.5, 3, 3);
+            ctx.beginPath();
+            ctx.ellipse(sc.x, sc.y, 4, 2, 0, 0, Math.PI * 2);
+            ctx.fill();
             ctx.restore();
         }
 
@@ -4515,8 +4679,8 @@
 
         const localSc = gridToScreen(sim.x, sim.y, 0, camX, camY, canvasWidth, canvasHeight);
         const localElev = getVisualElevationPx(zone, sim.x, sim.y, false);
-        const localScreenX = snapPx(localSc.x, dpr);
-        const localScreenY = snapPx(localSc.y + localElev, dpr);
+        const localScreenX = snapPx(localSc.x, effectiveScale);
+        const localScreenY = snapPx(localSc.y + localElev, effectiveScale);
         const localDepth = calculateDepth(sim.x, sim.y, 0, 1);
 
         const worldRenderCtx = {
@@ -4677,7 +4841,7 @@
                     {
                         id: myId || "ghost_preview",
                         username: isGhost ? "👻 Preview" : myUsername,
-                        avatarUrl: $userProfile?.avatar_url || "/unicorn.png",
+                        avatarUrl: toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits),
                         x: sim.x,
                         y: sim.y,
                         dir: sim.dir,
@@ -4967,13 +5131,28 @@
                                     class="win98-btn hub-tile-btn"
                                     onclick={() => {
                                         closeAllHudPopovers();
-                                        if (requireXAuth("Sign in with 𝕏 to DJ at Club Neon.")) {
-                                            showDJModal = true;
+                                        if (sim.zone !== "casino") {
+                                            teleportTo(12.0, 4.5, "Club Neon", "casino");
                                         }
+                                        openDjOrSynthUi(false);
                                     }}
                                 >
                                     <span>🪩</span>
                                     <strong>DJ Deck</strong>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="win98-btn hub-tile-btn"
+                                    onclick={() => {
+                                        closeAllHudPopovers();
+                                        if (sim.zone !== "casino") {
+                                            teleportTo(12.0, 4.5, "Club Neon", "casino");
+                                        }
+                                        openDjOrSynthUi(true);
+                                    }}
+                                >
+                                    <span>🎛️</span>
+                                    <strong>PO-98</strong>
                                 </button>
                                 <button
                                     type="button"
@@ -5251,7 +5430,7 @@
                         animDice={rollingAnimDice}
                         {myId}
                         {myUsername}
-                        myAvatarUrl={$userProfile?.avatar_url || "/unicorn.png"}
+                        myAvatarUrl={toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits)}
                         {amIReady}
                         {selectedWager}
                         spaceTrigger={casinoSpaceTrigger}
@@ -5339,7 +5518,8 @@
             </ParkStageModalComp>
         {/if}
 
-        <!-- Mobile Touch Virtual Joystick -->
+        <!-- Mobile Touch Virtual Joystick (hidden while PO-98 dock is expanded) -->
+        {#if musicView.uiMode !== "synth_dock"}
         <div
             class="touch-joystick-zone"
             ontouchstart={handleJoystickStart}
@@ -5386,6 +5566,7 @@
             <span class="ptt-icon">🎙️</span>
             <span class="ptt-label">{isSpeaking ? "LIVE MIC" : "HOLD TALK"}</span>
         </button>
+        {/if}
     </div>
 
     <!-- Compact Bottom Social Dock (34px, with 1-click Dance button!) -->
@@ -5766,7 +5947,7 @@
         </div>
     {/if}
 
-    <!-- Modal 2: 🕹️ 2-CABINET ANTI-SATURATION CRT ARCADE -->
+    <!-- Modal 2: 🕹️ 3-CABINET ANTI-SATURATION CRT ARCADE -->
     {#if showArcadeModal}
         <ArcadeCabinetsModal
             {chips}
@@ -5851,7 +6032,10 @@
             filterNorm={djFilterNorm}
             tempoRatio={djTempoRatio}
             isDancing={isDancingState}
-            onClose={() => (showDJModal = false)}
+            musicSource={musicView.sourceMode}
+            isGuest={!$userProfile}
+            onOpenSynth={() => musicController.openSynthDock()}
+            onClose={() => musicController.closeUi()}
             onTogglePlay={handleClubTogglePlay}
             onDropTrack={handleClubDropTrack}
             onEnqueueTrack={handleClubEnqueueTrack}
@@ -5871,6 +6055,34 @@
                     setDanceByIndex(currentDanceIndex);
                 }
             }}
+        />
+    {/if}
+
+    <!-- Bottom-Docked PO-98 Pocket Synth / Drum Machine (Live Dancefloor Visible!) -->
+    {#if musicView.uiMode === "synth_dock" || musicView.uiMode === "synth_mini"}
+        <PocketSynthDock
+            mode={musicView.uiMode === "synth_mini" ? "mini" : "dock"}
+            pattern={musicView.cueMode === "live" && musicView.roomState.grooveboxPattern
+                ? musicView.roomState.grooveboxPattern
+                : musicView.localCuePattern}
+            isPlaying={musicView.localPreviewPlaying || (musicView.roomState.sourceMode === "groovebox" && musicView.isPlaying)}
+            cueMode={musicView.cueMode}
+            activePunchFx={musicView.activePunchFx}
+            {activeDjUser}
+            isGuest={!$userProfile}
+            canGoLive={musicView.canGoLive}
+            getPlayheadState={() => musicController.getPlayheadState()}
+            onPatternChange={(next, kind) => musicController.updatePattern(next, kind)}
+            onTogglePlay={() => musicController.toggleSynthPlay()}
+            onPunchFx={(fx) => musicController.setPunchFx(fx)}
+            onGoLive={handleSynthGoLive}
+            onStopLive={() => musicController.stopLive()}
+            onPreviewTrack={(tr, deg) => pocketGroovebox.previewTrack(tr, deg)}
+            onMinimize={() => musicController.minimizeSynth()}
+            onExpand={() => musicController.expandSynth()}
+            onOpenDeck={() => musicController.openDeck()}
+            onClose={() => musicController.closeUi()}
+            onNotify={(msg) => showToast(msg, 2800)}
         />
     {/if}
 

@@ -29,6 +29,10 @@
             // Suppress synthetic mouseover triggered immediately after mobile taps
             if (Date.now() - lastTouchTs < 700) return;
             const rawTarget = e.target as HTMLElement | null;
+            if (rawTarget?.closest?.('[data-sfx="none"]')) {
+                if (lastHoveredElement) lastHoveredElement = null;
+                return;
+            }
             if (!rawTarget || rawTarget.tagName === "INPUT" && (rawTarget as HTMLInputElement).type === "range") {
                 return;
             }
@@ -44,7 +48,7 @@
 
         const handleMouseDown = (e: MouseEvent) => {
             const rawTarget = e.target as HTMLElement | null;
-            if (!rawTarget) return;
+            if (!rawTarget || rawTarget.closest?.('[data-sfx="none"]')) return;
 
             if (rawTarget.tagName === "INPUT" && (rawTarget as HTMLInputElement).type === "range") {
                 playDetent();
@@ -85,6 +89,7 @@
 
         const handleInput = (e: Event) => {
             const rawTarget = e.target as HTMLElement | null;
+            if (rawTarget?.closest?.('[data-sfx="none"]')) return;
             if (rawTarget?.tagName === "INPUT" && (rawTarget as HTMLInputElement).type === "range") {
                 playDetent();
             }
@@ -92,7 +97,7 @@
 
         const handleChange = (e: Event) => {
             const rawTarget = e.target as HTMLElement | null;
-            if (!rawTarget) return;
+            if (!rawTarget || rawTarget.closest?.('[data-sfx="none"]')) return;
             if (rawTarget.tagName === "INPUT" && (rawTarget as HTMLInputElement).type === "checkbox") {
                 playPop((rawTarget as HTMLInputElement).checked ? "up" : "down");
             } else if (rawTarget.tagName === "SELECT") {
@@ -101,7 +106,9 @@
         };
 
         const handleDoubleClick = (e: MouseEvent) => {
-            const target = (e.target as HTMLElement | null)?.closest(interactiveSelectors);
+            const rawTarget = e.target as HTMLElement | null;
+            if (rawTarget?.closest?.('[data-sfx="none"]')) return;
+            const target = rawTarget?.closest(interactiveSelectors);
             if (target?.closest('.shortcut')) {
                 playAppOpen();
             }

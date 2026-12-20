@@ -40,6 +40,9 @@
 		onSendHype: () => void;
 		onTipDj: () => void;
 		onToggleDance: () => void;
+		onOpenSynth?: () => void;
+		musicSource?: 'deck' | 'groovebox';
+		isGuest?: boolean;
 	}
 
 	let {
@@ -67,7 +70,10 @@
 		onTriggerNeonDrop,
 		onSendHype,
 		onTipDj,
-		onToggleDance
+		onToggleDance,
+		onOpenSynth,
+		musicSource = 'deck',
+		isGuest = false
 	}: Props = $props();
 
 	const GENRES: Array<MusicGenre | 'All'> = [
@@ -90,8 +96,16 @@
 	let clockNowMs = $state(Date.now());
 	let fftCanvas = $state<HTMLCanvasElement | null>(null);
 
+	// Strictly monotonic 24-bar bin table for fftSize=256 (128 frequency bins)
+	const FFT_BAR_BINS = [
+		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 19, 22, 26, 30, 35, 41, 47, 53, 59, 65
+	] as const;
+
 	let fftRaf: number | null = null;
 	let clockInterval: number | null = null;
+	let cachedNormalGrad: CanvasGradient | null = null;
+	let cachedGradHeight = 0;
+	let backdropPressStarted = false;
 	const peakHold = new Float32Array(24);
 	const cleanTimers = new Set<number>();
 
@@ -163,12 +177,23 @@
 			onClose();
 			return;
 		}
-		if (e.repeat) return;
+		if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
 		const pad = CLUB_SOUND_PADS.find((p) => p.key === e.key);
 		if (pad) {
 			e.preventDefault();
 			pressPad(pad.id);
 		}
+	}
+
+	function handleOverlayPointerDown(e: PointerEvent) {
+		backdropPressStarted = e.target === e.currentTarget;
+	}
+
+	function handleOverlayClick(e: MouseEvent) {
+		if (backdropPressStarted && e.target === e.currentTarget) {
+			onClose();
+		}
+		backdropPressStarted = false;
 	}
 
 	function startFftLoop() {
@@ -179,6 +204,16 @@
 					const w = fftCanvas.width;
 					const h = fftCanvas.height;
 					ctx.clearRect(0, 0, w, h);
+
+					// Cache normal vertical gradient once per height (zero per-frame allocations)
+					if (!cachedNormalGrad || cachedGradHeight !== h) {
+						const g = ctx.createLinearGradient(0, h, 0, 0);
+						g.addColorStop(0, '#00ff88');
+						g.addColorStop(0.55, '#00e5ff');
+						g.addColorStop(1, '#ff00aa');
+						cachedNormalGrad = g;
+						cachedGradHeight = h;
+					}
 
 					// Subtle CRT grid
 					ctx.fillStyle = '#070511';
@@ -193,7 +228,7 @@
 					}
 
 					const bins = audioHub.getMusicBins();
-					const barCount = 24;
+					const barCount = FFT_BAR_BINS.length;
 					const gap = 2;
 					const barW = Math.floor((w - gap * (barCount - 1) - 8) / barCount);
 					const startX = Math.floor((w - (barW * barCount + gap * (barCount - 1))) / 2);
@@ -201,7 +236,7 @@
 					const nowTs = performance.now();
 
 					for (let i = 0; i < barCount; i++) {
-						const binIdx = Math.min(bins.length - 1, Math.floor((i / barCount) * Math.min(20, bins.length)));
+						const binIdx = Math.min(bins.length - 1, FFT_BAR_BINS[i]);
 						const raw = isMusicPlaying ? bins[binIdx] / 255 : 0;
 						const val =
 							raw > 0.01
@@ -217,17 +252,12 @@
 						const x = startX + i * (barW + gap);
 						const y = h - 3 - barH;
 
-						const grad = ctx.createLinearGradient(0, h, 0, 0);
 						if (dropLive) {
 							const hue = (nowTs * 0.25 + i * 16) % 360;
-							grad.addColorStop(0, `hsl(${hue}, 95%, 52%)`);
-							grad.addColorStop(1, '#fef08a');
+							ctx.fillStyle = `hsl(${hue}, 95%, 56%)`;
 						} else {
-							grad.addColorStop(0, '#00ff88');
-							grad.addColorStop(0.55, '#00e5ff');
-							grad.addColorStop(1, '#ff00aa');
+							ctx.fillStyle = cachedNormalGrad;
 						}
-						ctx.fillStyle = grad;
 						ctx.fillRect(x, y, barW, barH);
 
 						// Peak-hold cap
@@ -261,13 +291,26 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="club-overlay" onclick={onClose}>
+<div class="club-overlay" onpointerdown={handleOverlayPointerDown} onclick={handleOverlayClick}>
 	<div class="club-window win98-window {neonDropLive ? 'neon-drop-live' : ''}" onclick={(e) => e.stopPropagation()}>
 		<!-- TITLE BAR -->
 		<div class="club-titlebar">
 			<div class="title-left">
-				<span class="title-main">🪩 CLUB NEON — LIVE DJ DECK</span>
-				<span class="on-air-pill">🎧 ON AIR: @{activeDjUser || 'Auto-DJ'}</span>
+				<span class="title-main">🪩 CLUB NEON</span>
+				{#if onOpenSynth}
+					<div class="deck-mode-switch" data-sfx="none">
+						<button type="button" class="dm-tab active">🪩 DJ Deck</button>
+						<button type="button" class="dm-tab" onclick={onOpenSynth}>🎛️ Pocket Synth</button>
+					</div>
+				{/if}
+				{#if musicSource === 'groovebox'}
+					<span class="on-air-pill po-live-pill">PO-98 ON AIR</span>
+				{:else}
+					<span class="on-air-pill">🎧 ON AIR: @{activeDjUser || 'Auto-DJ'}</span>
+				{/if}
+				{#if isGuest}
+					<span class="guest-pill">GUEST</span>
+				{/if}
 			</div>
 			<div class="title-right">
 				<div class="hype-meter-pill" title="Room Hype Meter">
@@ -286,6 +329,7 @@
 				<button
 					type="button"
 					class="vinyl-platter {isMusicPlaying ? 'spinning' : ''} {scratchJolt ? 'scratching' : ''}"
+					data-sfx="none"
 					title="Click to Vinyl Scratch!"
 					onclick={pressVinylScratch}
 				>
@@ -341,7 +385,7 @@
 
 			<!-- MIXER SLIDERS + 6-PAD SOUNDBOARD -->
 			<div class="fx-grid">
-				<div class="mixer-box">
+				<div class="mixer-box" data-sfx="none">
 					<div class="slider-row">
 						<span class="sl-label">FILTER</span>
 						<input
@@ -376,7 +420,7 @@
 					</div>
 				</div>
 
-				<div class="pads-grid" aria-label="Soundboard Pads (Keys 1 to 6)">
+				<div class="pads-grid" data-sfx="none" aria-label="Soundboard Pads (Keys 1 to 6)">
 					{#each CLUB_SOUND_PADS as pad (pad.id)}
 						<button
 							type="button"
@@ -571,6 +615,45 @@
 		padding: 1px 6px;
 		border: 1px solid rgba(0, 255, 136, 0.45);
 		white-space: nowrap;
+	}
+
+	.po-live-pill {
+		color: #fbbf24;
+		border-color: rgba(251, 191, 36, 0.65);
+	}
+
+	.guest-pill {
+		font-size: 9px;
+		font-weight: 900;
+		color: #cbd5e1;
+		background: rgba(15, 23, 42, 0.7);
+		border: 1px solid #64748b;
+		padding: 1px 5px;
+		white-space: nowrap;
+	}
+
+	.deck-mode-switch {
+		display: inline-flex;
+		border: 1px solid rgba(255, 255, 255, 0.45);
+		background: rgba(0, 0, 0, 0.45);
+		flex-shrink: 0;
+	}
+
+	.dm-tab {
+		border: 0;
+		background: transparent;
+		color: #cbd5e1;
+		font-family: inherit;
+		font-size: 9.5px;
+		font-weight: 800;
+		padding: 2px 6px;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+
+	.dm-tab.active {
+		background: #0e7490;
+		color: #ffffff;
 	}
 
 	.hype-meter-pill {

@@ -918,10 +918,12 @@ export async function submitArcadeHighScore(
 }
 
 // ============================================================================
-// NORMALIZED 2-CABINET ARCADE SCORES (`public.arcade_scores` + `upsert_arcade_score`)
+// NORMALIZED 3-CABINET ARCADE SCORES (`public.arcade_scores` + RPC + 6-query fallback)
 // ============================================================================
 
-export type ArcadeCabinetGameId = 'snake' | 'breaker';
+export type ArcadeCabinetGameId = 'snake' | 'breaker' | 'coin';
+
+export const ARCADE_CABINET_GAME_IDS: ArcadeCabinetGameId[] = ['snake', 'breaker', 'coin'];
 
 export interface ArcadeCabinetScoreEntry {
     user_id: string;
@@ -938,14 +940,24 @@ export interface ArcadeCabinetBoards {
     alltime: Record<ArcadeCabinetGameId, ArcadeCabinetScoreEntry[]>;
 }
 
-const LOCAL_CABINET_BOARDS_KEY = 'pfpuwu_arcade_cabinet_boards_v2';
+const LOCAL_CABINET_BOARDS_KEY = 'pfpuwu_arcade_cabinet_boards_v3';
 
 export function createEmptyCabinetBoards(dailyPeriod: string): ArcadeCabinetBoards {
     return {
         dailyPeriod,
-        daily: { snake: [], breaker: [] },
-        alltime: { snake: [], breaker: [] }
+        daily: { snake: [], breaker: [], coin: [] },
+        alltime: { snake: [], breaker: [], coin: [] }
     };
+}
+
+export function isDefaultAvatarUrl(url: unknown): boolean {
+    return (
+        !url ||
+        typeof url !== 'string' ||
+        url === '/unicorn.png' ||
+        url.startsWith('data:image/') ||
+        url.includes('twimg.com')
+    );
 }
 
 function extractSafeAvatarFromGhost(ghost: unknown): string {
@@ -958,25 +970,71 @@ function extractSafeAvatarFromGhost(ghost: unknown): string {
     return '/unicorn.png';
 }
 
-function normalizeCabinetList(list: ArcadeCabinetScoreEntry[]): ArcadeCabinetScoreEntry[] {
+export function resolveCabinetAvatarUrl(
+    primary?: unknown,
+    ghost?: unknown,
+    profileAvatarUrl?: unknown,
+    profileAvatarTraits?: unknown
+): string {
+    if (profileAvatarUrl !== undefined || profileAvatarTraits !== undefined) {
+        const traits =
+            profileAvatarTraits && typeof profileAvatarTraits === 'object'
+                ? (profileAvatarTraits as Record<string, number>)
+                : null;
+        const hydrated = toCompactAvatarUrl(
+            typeof profileAvatarUrl === 'string' ? profileAvatarUrl : undefined,
+            traits
+        );
+        if (!isDefaultAvatarUrl(hydrated)) {
+            return hydrated;
+        }
+    }
+    if (!isDefaultAvatarUrl(primary) && String(primary).length <= 200) {
+        return String(primary);
+    }
+    const fromGhost = extractSafeAvatarFromGhost(ghost);
+    if (!isDefaultAvatarUrl(fromGhost)) {
+        return fromGhost;
+    }
+    return '/unicorn.png';
+}
+
+export function normalizeCabinetList(list: ArcadeCabinetScoreEntry[]): ArcadeCabinetScoreEntry[] {
     const byUser = new Map<string, ArcadeCabinetScoreEntry>();
     for (const item of list || []) {
         if (!item || !item.username || !Number.isFinite(item.score) || item.score <= 0) continue;
         const cleanUser = String(item.username).replace(/^@/, '').toLowerCase();
         if (!cleanUser || /^anon\d*$/i.test(cleanUser)) continue;
+        const resolvedAvatar = resolveCabinetAvatarUrl(item.avatar_url, item.ghost_json);
         const prev = byUser.get(cleanUser);
         if (!prev || item.score > prev.score) {
+            const bestAvatar =
+                !isDefaultAvatarUrl(resolvedAvatar)
+                    ? resolvedAvatar
+                    : prev && !isDefaultAvatarUrl(prev.avatar_url)
+                      ? prev.avatar_url
+                      : '/unicorn.png';
             byUser.set(cleanUser, {
                 user_id: String(item.user_id || cleanUser),
                 username: cleanUser,
-                avatar_url:
-                    item.avatar_url && !item.avatar_url.startsWith('data:image/')
-                        ? item.avatar_url
-                        : extractSafeAvatarFromGhost(item.ghost_json),
+                avatar_url: bestAvatar,
                 score: Math.round(item.score),
                 ghost_json: item.ghost_json ?? prev?.ghost_json ?? null,
                 updated_at: item.updated_at || new Date().toISOString()
             });
+        } else if (item.score === prev.score) {
+            const upgradedAvatar =
+                isDefaultAvatarUrl(prev.avatar_url) && !isDefaultAvatarUrl(resolvedAvatar)
+                    ? resolvedAvatar
+                    : prev.avatar_url;
+            const upgradedGhost = prev.ghost_json ?? item.ghost_json ?? null;
+            if (upgradedAvatar !== prev.avatar_url || upgradedGhost !== prev.ghost_json) {
+                byUser.set(cleanUser, {
+                    ...prev,
+                    avatar_url: upgradedAvatar,
+                    ghost_json: upgradedGhost
+                });
+            }
         }
     }
     return Array.from(byUser.values())
@@ -984,18 +1042,86 @@ function normalizeCabinetList(list: ArcadeCabinetScoreEntry[]): ArcadeCabinetSco
         .slice(0, 10);
 }
 
-function mergeCabinetBoards(a: ArcadeCabinetBoards, b: ArcadeCabinetBoards): ArcadeCabinetBoards {
+export function mergeCabinetBoards(a: ArcadeCabinetBoards, b: ArcadeCabinetBoards): ArcadeCabinetBoards {
     return {
         dailyPeriod: a.dailyPeriod,
         daily: {
-            snake: normalizeCabinetList([...a.daily.snake, ...b.daily.snake]),
-            breaker: normalizeCabinetList([...a.daily.breaker, ...b.daily.breaker])
+            snake: normalizeCabinetList([...(a.daily?.snake || []), ...(b.daily?.snake || [])]),
+            breaker: normalizeCabinetList([...(a.daily?.breaker || []), ...(b.daily?.breaker || [])]),
+            coin: normalizeCabinetList([...(a.daily?.coin || []), ...(b.daily?.coin || [])])
         },
         alltime: {
-            snake: normalizeCabinetList([...a.alltime.snake, ...b.alltime.snake]),
-            breaker: normalizeCabinetList([...a.alltime.breaker, ...b.alltime.breaker])
+            snake: normalizeCabinetList([...(a.alltime?.snake || []), ...(b.alltime?.snake || [])]),
+            breaker: normalizeCabinetList([...(a.alltime?.breaker || []), ...(b.alltime?.breaker || [])]),
+            coin: normalizeCabinetList([...(a.alltime?.coin || []), ...(b.alltime?.coin || [])])
         }
     };
+}
+
+export function patchCabinetBoardAvatar(
+    boards: ArcadeCabinetBoards,
+    username: string,
+    newAvatarUrl: string
+): ArcadeCabinetBoards {
+    const cleanUser = String(username || '').replace(/^@/, '').toLowerCase();
+    if (!cleanUser || isDefaultAvatarUrl(newAvatarUrl)) return boards;
+    const patchList = (list: ArcadeCabinetScoreEntry[]) =>
+        (list || []).map((entry) =>
+            entry.username === cleanUser ? { ...entry, avatar_url: newAvatarUrl } : entry
+        );
+    return {
+        dailyPeriod: boards.dailyPeriod,
+        daily: {
+            snake: patchList(boards.daily?.snake || []),
+            breaker: patchList(boards.daily?.breaker || []),
+            coin: patchList(boards.daily?.coin || [])
+        },
+        alltime: {
+            snake: patchList(boards.alltime?.snake || []),
+            breaker: patchList(boards.alltime?.breaker || []),
+            coin: patchList(boards.alltime?.coin || [])
+        }
+    };
+}
+
+function parseCabinetGameId(raw: unknown): ArcadeCabinetGameId | null {
+    if (raw === 'snake' || raw === 'breaker' || raw === 'coin') return raw;
+    return null;
+}
+
+function saveLocalCabinetBoards(boards: ArcadeCabinetBoards): void {
+    if (typeof window === 'undefined') return;
+    try {
+        localStorage.setItem(LOCAL_CABINET_BOARDS_KEY, JSON.stringify(boards));
+    } catch {}
+}
+
+function normalizeRemoteBoards(remote: ArcadeCabinetBoards): ArcadeCabinetBoards {
+    return {
+        dailyPeriod: remote.dailyPeriod,
+        daily: {
+            snake: normalizeCabinetList(remote.daily.snake),
+            breaker: normalizeCabinetList(remote.daily.breaker),
+            coin: normalizeCabinetList(remote.daily.coin)
+        },
+        alltime: {
+            snake: normalizeCabinetList(remote.alltime.snake),
+            breaker: normalizeCabinetList(remote.alltime.breaker),
+            coin: normalizeCabinetList(remote.alltime.coin)
+        }
+    };
+}
+
+function isMissingRpcError(error: { code?: string; message?: string } | null | undefined): boolean {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '').toLowerCase();
+    return (
+        code === '42883' ||
+        code === 'PGRST202' ||
+        msg.includes('get_arcade_leaderboards') ||
+        msg.includes('could not find the function')
+    );
 }
 
 export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabinetBoards> {
@@ -1004,38 +1130,54 @@ export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabi
         try {
             const raw = localStorage.getItem(LOCAL_CABINET_BOARDS_KEY);
             if (raw) {
-                const parsed = JSON.parse(raw) as ArcadeCabinetBoards;
+                const parsed = JSON.parse(raw) as Partial<ArcadeCabinetBoards>;
                 if (parsed && parsed.dailyPeriod === dailyPeriod) {
-                    local = mergeCabinetBoards(local, parsed);
+                    local = mergeCabinetBoards(local, {
+                        dailyPeriod,
+                        daily: {
+                            snake: parsed.daily?.snake || [],
+                            breaker: parsed.daily?.breaker || [],
+                            coin: parsed.daily?.coin || []
+                        },
+                        alltime: {
+                            snake: parsed.alltime?.snake || [],
+                            breaker: parsed.alltime?.breaker || [],
+                            coin: parsed.alltime?.coin || []
+                        }
+                    });
                 } else if (parsed?.alltime) {
                     local.alltime = {
                         snake: normalizeCabinetList(parsed.alltime.snake || []),
-                        breaker: normalizeCabinetList(parsed.alltime.breaker || [])
+                        breaker: normalizeCabinetList(parsed.alltime.breaker || []),
+                        coin: normalizeCabinetList(parsed.alltime.coin || [])
                     };
                 }
             }
         } catch {}
     }
 
+    // 1. Primary path: single round-trip LATERAL RPC with live UUID-joined profile avatars
     try {
-        const { data, error } = await supabase
-            .from('arcade_scores')
-            .select('user_id, x_username, game_id, period, score, ghost_json, updated_at')
-            .in('game_id', ['snake', 'breaker'])
-            .in('period', [dailyPeriod, 'alltime'])
-            .order('score', { ascending: false })
-            .limit(80);
+        const { data: rpcData, error: rpcError } = await supabase.rpc('get_arcade_leaderboards', {
+            p_daily_period: dailyPeriod,
+            p_game_ids: ARCADE_CABINET_GAME_IDS,
+            p_limit: 10
+        });
 
-        if (!error && Array.isArray(data)) {
+        if (!rpcError && Array.isArray(rpcData)) {
             const remote = createEmptyCabinetBoards(dailyPeriod);
-            for (const row of data) {
-                const gid =
-                    row.game_id === 'breaker' ? 'breaker' : row.game_id === 'snake' ? 'snake' : null;
+            for (const row of rpcData as Array<Record<string, unknown>>) {
+                const gid = parseCabinetGameId(row.game_id);
                 if (!gid) continue;
                 const entry: ArcadeCabinetScoreEntry = {
-                    user_id: String(row.user_id || row.x_username),
+                    user_id: String(row.user_id || row.x_username || ''),
                     username: String(row.x_username || '').replace(/^@/, '').toLowerCase(),
-                    avatar_url: extractSafeAvatarFromGhost(row.ghost_json),
+                    avatar_url: resolveCabinetAvatarUrl(
+                        undefined,
+                        row.ghost_json,
+                        row.profile_avatar_url,
+                        row.profile_avatar_traits
+                    ),
                     score: Math.round(Number(row.score || 0)),
                     ghost_json: (row.ghost_json as Record<string, unknown> | null) ?? null,
                     updated_at: String(row.updated_at || new Date().toISOString())
@@ -1043,16 +1185,64 @@ export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabi
                 if (row.period === dailyPeriod) remote.daily[gid].push(entry);
                 else if (row.period === 'alltime') remote.alltime[gid].push(entry);
             }
-            const merged = mergeCabinetBoards(remote, local);
-            if (typeof window !== 'undefined') {
-                try {
-                    localStorage.setItem(LOCAL_CABINET_BOARDS_KEY, JSON.stringify(merged));
-                } catch {}
+            const normalized = normalizeRemoteBoards(remote);
+            saveLocalCabinetBoards(normalized);
+            return normalized;
+        }
+
+        // 2. Fallback path when RPC is not yet deployed: 6 parallel scoped PostgREST queries
+        if (isMissingRpcError(rpcError)) {
+            const periods: Array<{ key: 'daily' | 'alltime'; value: string }> = [
+                { key: 'daily', value: dailyPeriod },
+                { key: 'alltime', value: 'alltime' }
+            ];
+            const queries = ARCADE_CABINET_GAME_IDS.flatMap((gid) =>
+                periods.map((per) =>
+                    supabase
+                        .from('arcade_scores')
+                        .select(
+                            'user_id, x_username, game_id, period, score, ghost_json, updated_at, profiles(avatar_url, avatar_traits)'
+                        )
+                        .eq('game_id', gid)
+                        .eq('period', per.value)
+                        .order('score', { ascending: false })
+                        .limit(10)
+                        .then((res) => ({ gid, periodKey: per.key, res }))
+                )
+            );
+            const results = await Promise.all(queries);
+            if (results.every((r) => !r.res.error && Array.isArray(r.res.data))) {
+                const remote = createEmptyCabinetBoards(dailyPeriod);
+                for (const item of results) {
+                    for (const row of item.res.data as Array<Record<string, unknown>>) {
+                        const rawProf = row.profiles;
+                        const prof = (
+                            Array.isArray(rawProf) ? rawProf[0] : rawProf
+                        ) as Record<string, unknown> | null | undefined;
+                        const entry: ArcadeCabinetScoreEntry = {
+                            user_id: String(row.user_id || row.x_username || ''),
+                            username: String(row.x_username || '').replace(/^@/, '').toLowerCase(),
+                            avatar_url: resolveCabinetAvatarUrl(
+                                undefined,
+                                row.ghost_json,
+                                prof?.avatar_url,
+                                prof?.avatar_traits
+                            ),
+                            score: Math.round(Number(row.score || 0)),
+                            ghost_json: (row.ghost_json as Record<string, unknown> | null) ?? null,
+                            updated_at: String(row.updated_at || new Date().toISOString())
+                        };
+                        remote[item.periodKey][item.gid].push(entry);
+                    }
+                }
+                const normalized = normalizeRemoteBoards(remote);
+                saveLocalCabinetBoards(normalized);
+                return normalized;
             }
-            return merged;
         }
     } catch {}
 
+    // Offline / DB error fallback only
     return local;
 }
 
@@ -1062,6 +1252,7 @@ export async function submitCabinetScore(params: {
     userId: string;
     username: string;
     avatarUrl: string;
+    avatarTraits?: unknown;
     score: number;
     ghostJson?: Record<string, unknown> | null;
 }): Promise<{
@@ -1074,9 +1265,11 @@ export async function submitCabinetScore(params: {
     const cleanUser = params.username.replace(/^@/, '').toLowerCase();
     const roundedScore = Math.max(0, Math.round(params.score));
     const current = await loadCabinetBoards(params.dailyPeriod);
-    const prevDailyList = current.daily[params.gameId];
+    const prevDailyList = current.daily[params.gameId] || [];
     const prevDailyChampScore = prevDailyList[0]?.score || 0;
-    const prevAlltimeMine = current.alltime[params.gameId].find((e) => e.username === cleanUser);
+    const prevAlltimeMine = (current.alltime[params.gameId] || []).find(
+        (e) => e.username === cleanUser
+    );
     const isNewPersonalBest = roundedScore > (prevAlltimeMine?.score || 0);
     const isNewDailyRecord = roundedScore > prevDailyChampScore;
     const beatDailyChampion = prevDailyChampScore > 0 && roundedScore > prevDailyChampScore;
@@ -1091,21 +1284,31 @@ export async function submitCabinetScore(params: {
         };
     }
 
-    const compactAvatar = toCompactAvatarUrl(params.avatarUrl);
-    const safeGhost: Record<string, unknown> = params.ghostJson
-        ? { ...params.ghostJson }
-        : {
-              v: 1,
-              u: cleanUser.slice(0, 24),
-              ...(compactAvatar && !compactAvatar.startsWith('data:image/') && compactAvatar.length <= 140
-                  ? { a: compactAvatar }
-                  : {})
-          };
+    const traits =
+        params.avatarTraits && typeof params.avatarTraits === 'object'
+            ? (params.avatarTraits as Record<string, number>)
+            : null;
+    const compactAvatar = toCompactAvatarUrl(params.avatarUrl, traits);
+    const hasSafeCompact = !isDefaultAvatarUrl(compactAvatar) && compactAvatar.length <= 140;
+
+    let safeGhost: Record<string, unknown>;
+    if (params.ghostJson) {
+        safeGhost = { ...params.ghostJson };
+        if (isDefaultAvatarUrl(safeGhost.a) && hasSafeCompact) {
+            safeGhost.a = compactAvatar;
+        }
+    } else {
+        safeGhost = {
+            v: 1,
+            u: cleanUser.slice(0, 24),
+            ...(hasSafeCompact ? { a: compactAvatar } : {})
+        };
+    }
 
     const newEntry: ArcadeCabinetScoreEntry = {
         user_id: params.userId,
         username: cleanUser,
-        avatar_url: compactAvatar,
+        avatar_url: resolveCabinetAvatarUrl(compactAvatar, safeGhost),
         score: roundedScore,
         ghost_json: safeGhost,
         updated_at: new Date().toISOString()
@@ -1115,23 +1318,21 @@ export async function submitCabinetScore(params: {
         dailyPeriod: params.dailyPeriod,
         daily: {
             snake: params.gameId === 'snake' ? [newEntry] : [],
-            breaker: params.gameId === 'breaker' ? [newEntry] : []
+            breaker: params.gameId === 'breaker' ? [newEntry] : [],
+            coin: params.gameId === 'coin' ? [newEntry] : []
         },
         alltime: {
             snake: params.gameId === 'snake' ? [newEntry] : [],
-            breaker: params.gameId === 'breaker' ? [newEntry] : []
+            breaker: params.gameId === 'breaker' ? [newEntry] : [],
+            coin: params.gameId === 'coin' ? [newEntry] : []
         }
     });
 
-    if (typeof window !== 'undefined') {
-        try {
-            localStorage.setItem(LOCAL_CABINET_BOARDS_KEY, JSON.stringify(localMerged));
-        } catch {}
-    }
+    saveLocalCabinetBoards(localMerged);
 
     if (isAuthenticatedWorldUser(params.userId, cleanUser)) {
         try {
-            await Promise.all([
+            const [r1, r2] = await Promise.all([
                 supabase.rpc('upsert_arcade_score', {
                     p_game_id: params.gameId,
                     p_period: params.dailyPeriod,
@@ -1145,14 +1346,21 @@ export async function submitCabinetScore(params: {
                     p_ghost_json: safeGhost
                 })
             ]);
-            const fresh = await loadCabinetBoards(params.dailyPeriod);
-            return {
-                boards: mergeCabinetBoards(fresh, localMerged),
-                isNewPersonalBest,
-                isNewDailyRecord,
-                beatDailyChampion,
-                previousDailyChampScore: prevDailyChampScore
-            };
+            const rpcOk =
+                !r1.error &&
+                !r2.error &&
+                (r1.data as { ok?: boolean } | null)?.ok !== false &&
+                (r2.data as { ok?: boolean } | null)?.ok !== false;
+            if (rpcOk) {
+                const fresh = await loadCabinetBoards(params.dailyPeriod);
+                return {
+                    boards: fresh,
+                    isNewPersonalBest,
+                    isNewDailyRecord,
+                    beatDailyChampion,
+                    previousDailyChampScore: prevDailyChampScore
+                };
+            }
         } catch {}
     }
 

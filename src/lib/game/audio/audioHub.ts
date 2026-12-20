@@ -11,10 +11,12 @@ export class AudioHub {
     private ctx: AudioContext | null = null;
     private masterGain: GainNode | null = null;
     private compressor: DynamicsCompressorNode | null = null;
-    private musicGain: GainNode | null = null;
-    private djFilter: BiquadFilterNode | null = null;
+    private musicMuteGain: GainNode | null = null;
+    private musicDuckGain: GainNode | null = null;
+    private djLpf: BiquadFilterNode | null = null;
+    private djHpf: BiquadFilterNode | null = null;
     private musicAnalyser: AnalyserNode | null = null;
-    private fftBins = new Uint8Array(32);
+    private fftBins = new Uint8Array(128);
     private voiceDuckGain: GainNode | null = null;
     private sfxGain: GainNode | null = null;
     private uiGain: GainNode | null = null;
@@ -25,6 +27,9 @@ export class AudioHub {
     private _djFilterNorm = 0;
     private _isVoiceDucking = false;
     private unlockBound = false;
+    private visibilityBound = false;
+    private gestureHandler: (() => void) | null = null;
+    private kickImpulseProvider: (() => number) | null = null;
 
     public get isMusicMuted(): boolean {
         return this._musicMuted;
@@ -36,7 +41,7 @@ export class AudioHub {
 
     public get musicBus(): AudioNode | null {
         this.ensureGraph();
-        return this.musicGain;
+        return this.musicMuteGain;
     }
 
     public get sfxBus(): AudioNode | null {
@@ -53,23 +58,51 @@ export class AudioHub {
         return this.ensureGraph();
     }
 
+    public setKickImpulseProvider(provider: (() => number) | null): void {
+        this.kickImpulseProvider = provider;
+    }
+
+    private isCtxRunning(ctx: AudioContext | null): boolean {
+        return Boolean(ctx && (ctx.state as string) === 'running');
+    }
+
     private bindGestureUnlock() {
         if (this.unlockBound || typeof window === 'undefined') return;
         this.unlockBound = true;
-        const onGesture = () => {
-            this.unlock();
-            if (this.ctx && this.ctx.state === 'running') {
-                window.removeEventListener('pointerdown', onGesture, true);
-                window.removeEventListener('keydown', onGesture, true);
+        if (!this.gestureHandler) {
+            this.gestureHandler = () => {
+                this.unlock();
+                if (this.isCtxRunning(this.ctx)) {
+                    this.unbindGestureUnlock();
+                }
+            };
+        }
+        window.addEventListener('pointerdown', this.gestureHandler, { capture: true, passive: true });
+        window.addEventListener('keydown', this.gestureHandler, { capture: true, passive: true });
+    }
+
+    private unbindGestureUnlock() {
+        if (!this.unlockBound || typeof window === 'undefined' || !this.gestureHandler) return;
+        this.unlockBound = false;
+        window.removeEventListener('pointerdown', this.gestureHandler, true);
+        window.removeEventListener('keydown', this.gestureHandler, true);
+    }
+
+    private bindVisibilityRecovery() {
+        if (this.visibilityBound || typeof document === 'undefined') return;
+        this.visibilityBound = true;
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && this.ctx && !this.isCtxRunning(this.ctx) && (this.ctx.state as string) !== 'closed') {
+                this.bindGestureUnlock();
+                this.ctx.resume().catch(() => {});
             }
-        };
-        window.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
-        window.addEventListener('keydown', onGesture, { capture: true, passive: true });
+        });
     }
 
     private ensureGraph(): AudioContext | null {
         if (typeof window === 'undefined') return null;
         this.bindGestureUnlock();
+        this.bindVisibilityRecovery();
 
         if (!this.ctx) {
             const Ctx =
@@ -78,6 +111,11 @@ export class AudioHub {
             if (!Ctx) return null;
 
             this.ctx = new Ctx();
+            this.ctx.onstatechange = () => {
+                if (this.ctx && !this.isCtxRunning(this.ctx) && (this.ctx.state as string) !== 'closed') {
+                    this.bindGestureUnlock();
+                }
+            };
 
             this.masterGain = this.ctx.createGain();
             this.masterGain.gain.value = this._masterVolume;
@@ -92,21 +130,31 @@ export class AudioHub {
             this.voiceDuckGain = this.ctx.createGain();
             this.voiceDuckGain.gain.value = this._isVoiceDucking ? 0.25 : 1.0;
 
-            this.musicGain = this.ctx.createGain();
-            this.musicGain.gain.value = this._musicMuted ? 0 : 1;
+            this.musicMuteGain = this.ctx.createGain();
+            this.musicMuteGain.gain.value = this._musicMuted ? 0 : 1;
+
+            this.musicDuckGain = this.ctx.createGain();
+            this.musicDuckGain.gain.value = 1;
 
             if (typeof this.ctx.createBiquadFilter === 'function') {
-                this.djFilter = this.ctx.createBiquadFilter();
-                this.djFilter.type = 'allpass';
-                this.djFilter.frequency.value = 1000;
-                this.djFilter.Q.value = 0.7;
+                this.djLpf = this.ctx.createBiquadFilter();
+                this.djLpf.type = 'lowpass';
+                this.djLpf.frequency.value = 20000;
+                this.djLpf.Q.value = 0.707;
+
+                this.djHpf = this.ctx.createBiquadFilter();
+                this.djHpf.type = 'highpass';
+                this.djHpf.frequency.value = 20;
+                this.djHpf.Q.value = 0.707;
             }
 
             if (typeof this.ctx.createAnalyser === 'function') {
                 this.musicAnalyser = this.ctx.createAnalyser();
-                this.musicAnalyser.fftSize = 64;
-                this.musicAnalyser.smoothingTimeConstant = 0.78;
-                this.fftBins = new Uint8Array(this.musicAnalyser.frequencyBinCount);
+                this.musicAnalyser.fftSize = 256;
+                this.musicAnalyser.smoothingTimeConstant = 0.68;
+                if (this.fftBins.length !== this.musicAnalyser.frequencyBinCount) {
+                    this.fftBins = new Uint8Array(this.musicAnalyser.frequencyBinCount);
+                }
             }
 
             this.sfxGain = this.ctx.createGain();
@@ -115,14 +163,19 @@ export class AudioHub {
             this.uiGain = this.ctx.createGain();
             this.uiGain.gain.value = 1;
 
-            // Signal graph:
-            // musicGain -> djFilter -> musicAnalyser -> voiceDuckGain -> compressor -> masterGain -> destination
-            // sfxGain   -> compressor
-            // uiGain    -> compressor
-            let musicTail: AudioNode = this.musicGain;
-            if (this.djFilter) {
-                musicTail.connect(this.djFilter);
-                musicTail = this.djFilter;
+            // Signal graph (click-free dual-biquad cascade; never mutates .type):
+            // musicMuteGain -> musicDuckGain -> djLpf -> djHpf -> musicAnalyser -> voiceDuckGain -> compressor -> masterGain -> destination
+            // sfxGain -> compressor
+            // uiGain  -> compressor
+            this.musicMuteGain.connect(this.musicDuckGain);
+            let musicTail: AudioNode = this.musicDuckGain;
+            if (this.djLpf) {
+                musicTail.connect(this.djLpf);
+                musicTail = this.djLpf;
+            }
+            if (this.djHpf) {
+                musicTail.connect(this.djHpf);
+                musicTail = this.djHpf;
             }
             if (this.musicAnalyser) {
                 musicTail.connect(this.musicAnalyser);
@@ -145,7 +198,7 @@ export class AudioHub {
 
     public unlock(): void {
         const ctx = this.ensureGraph();
-        if (ctx && ctx.state === 'suspended') {
+        if (ctx && (ctx.state as string) !== 'running' && (ctx.state as string) !== 'closed') {
             ctx.resume().catch(() => {});
         }
     }
@@ -159,8 +212,10 @@ export class AudioHub {
 
     public setMusicMuted(muted: boolean): void {
         this._musicMuted = muted;
-        if (this.musicGain && this.ctx) {
-            this.musicGain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.025);
+        if (this.musicMuteGain && this.ctx) {
+            const now = this.ctx.currentTime;
+            this.musicMuteGain.gain.cancelScheduledValues(now);
+            this.musicMuteGain.gain.setTargetAtTime(muted ? 0 : 1, now, 0.025);
         }
     }
 
@@ -182,25 +237,29 @@ export class AudioHub {
     }
 
     private applyDjFilterNode(norm: number): void {
-        if (!this.djFilter || !this.ctx) return;
+        if (!this.ctx || !this.djLpf || !this.djHpf) return;
         const now = this.ctx.currentTime;
         if (Math.abs(norm) < 0.04) {
-            this.djFilter.type = 'allpass';
-            this.djFilter.Q.setTargetAtTime(0.7, now, 0.02);
+            this.djLpf.frequency.setTargetAtTime(20000, now, 0.02);
+            this.djLpf.Q.setTargetAtTime(0.707, now, 0.02);
+            this.djHpf.frequency.setTargetAtTime(20, now, 0.02);
+            this.djHpf.Q.setTargetAtTime(0.707, now, 0.02);
             return;
         }
         if (norm < 0) {
             const t = Math.abs(norm); // 0..1
             const freq = 14000 * Math.pow(220 / 14000, t);
-            this.djFilter.type = 'lowpass';
-            this.djFilter.Q.setTargetAtTime(2.6, now, 0.02);
-            this.djFilter.frequency.setTargetAtTime(freq, now, 0.025);
+            this.djLpf.Q.setTargetAtTime(2.6, now, 0.02);
+            this.djLpf.frequency.setTargetAtTime(freq, now, 0.025);
+            this.djHpf.frequency.setTargetAtTime(20, now, 0.02);
+            this.djHpf.Q.setTargetAtTime(0.707, now, 0.02);
         } else {
             const t = norm; // 0..1
             const freq = 70 * Math.pow(3800 / 70, t);
-            this.djFilter.type = 'highpass';
-            this.djFilter.Q.setTargetAtTime(2.4, now, 0.02);
-            this.djFilter.frequency.setTargetAtTime(freq, now, 0.025);
+            this.djHpf.Q.setTargetAtTime(2.4, now, 0.02);
+            this.djHpf.frequency.setTargetAtTime(freq, now, 0.025);
+            this.djLpf.frequency.setTargetAtTime(20000, now, 0.02);
+            this.djLpf.Q.setTargetAtTime(0.707, now, 0.02);
         }
     }
 
@@ -218,7 +277,7 @@ export class AudioHub {
         if (
             !this.musicAnalyser ||
             !this.ctx ||
-            this.ctx.state !== 'running' ||
+            !this.isCtxRunning(this.ctx) ||
             this._musicMuted
         ) {
             this.fftBins.fill(0);
@@ -229,23 +288,31 @@ export class AudioHub {
     }
 
     public getBeatEnergy(): number {
-        const bins = this.getMusicBins();
-        if (bins.length === 0) return 0;
-        const count = Math.min(5, bins.length);
-        let sum = 0;
-        for (let i = 0; i < count; i++) {
-            sum += bins[i];
+        if (!this.ctx || !this.isCtxRunning(this.ctx) || this._musicMuted) {
+            return 0;
         }
-        return sum / (count * 255);
+        const bins = this.getMusicBins();
+        let fftEnergy = 0;
+        if (bins.length > 0) {
+            const count = Math.min(3, bins.length);
+            let sum = 0;
+            for (let i = 0; i < count; i++) {
+                sum += bins[i];
+            }
+            fftEnergy = sum / (count * 255);
+        }
+        const rawKick = this.kickImpulseProvider ? this.kickImpulseProvider() : 0;
+        const kick = Number.isFinite(rawKick) ? Math.max(0, Math.min(1, rawKick)) : 0;
+        return Math.min(1, Math.max(fftEnergy, kick * 0.85));
     }
 
     public pulseMusicDuck(durationMs = 120, floor = 0.2): void {
-        if (!this.musicGain || !this.ctx || this._musicMuted) return;
+        if (!this.musicDuckGain || !this.ctx || this._musicMuted) return;
         const now = this.ctx.currentTime;
         const safeFloor = Math.max(0.05, Math.min(1, floor));
-        this.musicGain.gain.cancelScheduledValues(now);
-        this.musicGain.gain.setTargetAtTime(safeFloor, now, 0.01);
-        this.musicGain.gain.setTargetAtTime(1, now + durationMs / 1000, 0.06);
+        this.musicDuckGain.gain.cancelScheduledValues(now);
+        this.musicDuckGain.gain.setTargetAtTime(safeFloor, now, 0.01);
+        this.musicDuckGain.gain.setTargetAtTime(1, now + durationMs / 1000, 0.06);
     }
 }
 

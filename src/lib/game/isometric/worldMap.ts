@@ -337,7 +337,7 @@ export const WORLD_OBJECTS: WorldObject[] = [
     { id: 'vip-sofa-1', type: 'sofa', x: 1.5, y: 4.5, width: 0.84, height: 0.84, solidTiles: [{ x: 1, y: 4 }] },
     { id: 'vip-sofa-2', type: 'sofa', x: 1.5, y: 7.5, width: 0.84, height: 0.84, solidTiles: [{ x: 1, y: 7 }] },
 
-    // --- NE RETRO ARCADE (flush N wall, Δx = 3.0 so Champion Holograms never collide!) ---
+    // --- NE RETRO ARCADE (3-cabinet flush N-wall row, Δx = 2.7, compact 42px holos!) ---
     {
         id: 'arcade-cabinet-1',
         type: 'arcade_cabinet',
@@ -345,13 +345,25 @@ export const WORLD_OBJECTS: WorldObject[] = [
         y: ARCADE_CABINETS.snake.y,
         width: 0.8,
         height: 0.8,
-        solidTiles: [{ x: 19, y: 1 }]
+        solidTiles: [{ x: 17, y: 1 }]
     },
     {
         id: 'arcade-cabinet-2',
         type: 'arcade_cabinet',
         x: ARCADE_CABINETS.breaker.x,
         y: ARCADE_CABINETS.breaker.y,
+        width: 0.8,
+        height: 0.8,
+        solidTiles: [
+            { x: 19, y: 1 },
+            { x: 20, y: 1 }
+        ]
+    },
+    {
+        id: 'arcade-cabinet-3',
+        type: 'arcade_cabinet',
+        x: ARCADE_CABINETS.coin.x,
+        y: ARCADE_CABINETS.coin.y,
         width: 0.8,
         height: 0.8,
         solidTiles: [{ x: 22, y: 1 }]
@@ -705,6 +717,7 @@ const CASINO_COLLIDERS: ColliderPrimitive[] = [
     makeWallFlushRRect('vip-sofa-2', 1.5, 7.5, 0.84, 0.84, 0.14, CASINO_SIZE),
     makeWallFlushRRect('arcade-cabinet-1', ARCADE_CABINETS.snake.x, ARCADE_CABINETS.snake.y, 0.8, 0.8, 0.14, CASINO_SIZE),
     makeWallFlushRRect('arcade-cabinet-2', ARCADE_CABINETS.breaker.x, ARCADE_CABINETS.breaker.y, 0.8, 0.8, 0.14, CASINO_SIZE),
+    makeWallFlushRRect('arcade-cabinet-3', ARCADE_CABINETS.coin.x, ARCADE_CABINETS.coin.y, 0.8, 0.8, 0.14, CASINO_SIZE),
     makeWallFlushRRect('graffiti-billboard', 1.5, 18.5, 0.72, 1.9, 0.14, CASINO_SIZE),
     makeWallFlushRRect('dice-duel-table', 5.5, 8.5, 0.84, 0.84, 0.16, CASINO_SIZE),
     makeWallFlushRRect('meme-roulette-wheel', 18.5, 8.5, 0.84, 0.84, 0.16, CASINO_SIZE),
@@ -1086,12 +1099,12 @@ export function drawRichIsometricTile(
     const isWater = type === TileType.WATER;
     const cy = isWater ? sy + 6 : sy;
 
-    // -0.5px expansion seals seams against baked static floor diamonds
+    // Exact 2:1 isometric expansion seals AA seams against baked static floor diamonds
     ctx.beginPath();
-    ctx.moveTo(sx, cy - TILE_HEIGHT / 2 - 0.5);
-    ctx.lineTo(sx + TILE_WIDTH / 2 + 0.5, cy);
-    ctx.lineTo(sx, cy + TILE_HEIGHT / 2 + 0.5);
-    ctx.lineTo(sx - TILE_WIDTH / 2 - 0.5, cy);
+    ctx.moveTo(sx, cy - TILE_HEIGHT / 2 - 0.175);
+    ctx.lineTo(sx + TILE_WIDTH / 2 + 0.35, cy);
+    ctx.lineTo(sx, cy + TILE_HEIGHT / 2 + 0.175);
+    ctx.lineTo(sx - TILE_WIDTH / 2 - 0.35, cy);
     ctx.closePath();
 
     const sp = CLUB_NEON_BOUNDS.spotlight;
@@ -1160,8 +1173,9 @@ export function drawRichIsometricTile(
             ctx.fill();
             ctx.strokeStyle = 'rgba(225, 252, 255, 0.55)';
             ctx.lineWidth = 1.2;
+            const ripR = 7 + wave * 2.5;
             ctx.beginPath();
-            ctx.arc(sx, cy, 6 + wave * 2.5, 0, Math.PI);
+            ctx.ellipse(sx, cy, ripR, ripR * 0.5, 0, 0, Math.PI);
             ctx.stroke();
 
             const lily = FOREST_LILYPADS.find((l) => l.x === gx && l.y === gy);
@@ -1190,7 +1204,7 @@ export function drawRichIsometricTile(
             const seatLabel = seatDef ? `P${seatDef.seatIndex + 1}` : 'P';
             ctx.fillStyle = '#00ffff';
             ctx.beginPath();
-            ctx.ellipse(sx, cy, 11, 6.5, 0, 0, Math.PI * 2);
+            ctx.ellipse(sx, cy, 12, 6, 0, 0, Math.PI * 2);
             ctx.fill();
             ctx.strokeStyle = '#002233';
             ctx.lineWidth = 1;
@@ -1225,11 +1239,14 @@ export function drawRichIsometricTile(
             ctx.strokeStyle = `rgba(0, 255, 136, ${0.9 * pulse})`;
             ctx.lineWidth = 2;
             ctx.stroke();
-            ctx.font = 'bold 9px monospace';
+            ctx.save();
+            ctx.transform(1, 0.5, -1, 0.5, sx, cy);
+            ctx.font = 'bold 8px monospace';
             ctx.fillStyle = '#a7ffeb';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(gx === 0 ? '← CASINO' : 'PARK →', sx, cy);
+            ctx.fillText(gx === 0 ? '← CASINO' : 'PARK →', 0, 0);
+            ctx.restore();
             break;
         }
         case TileType.MUSEUM_PORTAL: {
@@ -1239,11 +1256,14 @@ export function drawRichIsometricTile(
             ctx.strokeStyle = `rgba(255, 215, 0, ${0.92 * pulse})`;
             ctx.lineWidth = 2;
             ctx.stroke();
-            ctx.font = 'bold 9px monospace';
+            ctx.save();
+            ctx.transform(1, 0.5, -1, 0.5, sx, cy);
+            ctx.font = 'bold 8px monospace';
             ctx.fillStyle = '#ffe57f';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(gx === 0 ? '← MUSEUM' : 'CASINO →', sx, cy);
+            ctx.fillText(gx === 0 ? '← MUSEUM' : 'CASINO →', 0, 0);
+            ctx.restore();
             break;
         }
         default:
@@ -1260,12 +1280,13 @@ export class StaticFloorCache {
     public originY = 0;
     public width = 0;
     public height = 0;
+    public scale = 1;
 
-    public build(zone: WorldZone = 'casino') {
+    public build(zone: WorldZone = 'casino', cacheDpr = 1) {
         this.dispose();
         const tiles = zone === 'forest' ? FOREST_TILES : zone === 'museum' ? MUSEUM_TILES : WORLD_TILES;
         const colliders = getZoneCollisionWorld(zone).colliders;
-        const baked = bakeStaticZoneFloor(zone, tiles, colliders);
+        const baked = bakeStaticZoneFloor(zone, tiles, colliders, cacheDpr);
         if (!baked) return;
         this.canvas = baked.canvas;
         this.zone = zone;
@@ -1273,6 +1294,7 @@ export class StaticFloorCache {
         this.originY = baked.originY;
         this.width = baked.width;
         this.height = baked.height;
+        this.scale = baked.scale;
     }
 
     public dispose() {
@@ -1284,5 +1306,6 @@ export class StaticFloorCache {
         this.zone = null;
         this.width = 0;
         this.height = 0;
+        this.scale = 1;
     }
 }

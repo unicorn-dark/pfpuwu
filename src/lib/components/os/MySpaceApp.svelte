@@ -4,6 +4,7 @@
     import { supabase } from "$lib/supabaseClient";
     import { userProfile, requireXLogin } from "$lib/stores/auth";
     import { openWindow } from "$lib/stores/os";
+    import { audioHub } from "$lib/game/audio/audioHub";
 
     let { targetUsername = null }: { targetUsername?: string | null } = $props();
 
@@ -296,7 +297,6 @@ With transparent avatars, 24h graffiti walls, and custom writings, we are bringi
 
     // Audio & Status
     let isPlayingMusic = $state(false);
-    let audioCtx: AudioContext | null = null;
     let musicInterval: ReturnType<typeof setInterval> | null = null;
     let statusToast = $state("");
     let toastTimer: ReturnType<typeof setTimeout>;
@@ -732,23 +732,33 @@ With transparent avatars, 24h graffiti walls, and custom writings, we are bringi
             notify("Select a track in the Music menu first!");
             return;
         }
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (!audioCtx) audioCtx = new AudioContextClass();
-        if (audioCtx.state === "suspended") audioCtx.resume();
+        const ctx = audioHub.getContext();
+        if (!ctx) return;
+        audioHub.unlock();
 
         isPlayingMusic = true;
         let idx = 0;
         musicInterval = setInterval(() => {
-            if (!audioCtx || !isPlayingMusic) return;
-            const osc = audioCtx.createOscillator();
-            const gain = audioCtx.createGain();
+            const sharedCtx = audioHub.getContext();
+            if (!sharedCtx || !isPlayingMusic) return;
+            const out = audioHub.uiBus || sharedCtx.destination;
+            const t = sharedCtx.currentTime;
+            const osc = sharedCtx.createOscillator();
+            const gain = sharedCtx.createGain();
             osc.type = "square";
-            osc.frequency.setValueAtTime(track.notes[idx % track.notes.length], audioCtx.currentTime);
-            gain.gain.setValueAtTime(0.04, audioCtx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.22);
-            osc.connect(gain).connect(audioCtx.destination);
-            osc.start();
-            osc.stop(audioCtx.currentTime + 0.24);
+            osc.frequency.setValueAtTime(track.notes[idx % track.notes.length], t);
+            gain.gain.setValueAtTime(0.0008, t);
+            gain.gain.linearRampToValueAtTime(0.04, t + 0.004);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+            osc.connect(gain).connect(out);
+            osc.onended = () => {
+                try {
+                    osc.disconnect();
+                    gain.disconnect();
+                } catch {}
+            };
+            osc.start(t);
+            osc.stop(t + 0.24);
             idx++;
         }, 260);
     }

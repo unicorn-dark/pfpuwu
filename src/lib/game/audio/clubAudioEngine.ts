@@ -86,6 +86,21 @@ export class ClubAudioEngine {
 
     public setTempoRatio(ratio: number): void {
         this.tempoRatio = clampTempoRatio(ratio);
+        if (this.mediaEl && this.usingCuratedAudio) {
+            try {
+                this.mediaEl.playbackRate = this.tempoRatio;
+            } catch {}
+        }
+    }
+
+    private autoDisconnect(src: AudioScheduledSourceNode, nodes: AudioNode[]): void {
+        src.onended = () => {
+            for (const n of nodes) {
+                try {
+                    n.disconnect();
+                } catch {}
+            }
+        };
     }
 
     public setMusicMute(muted: boolean): void {
@@ -177,12 +192,12 @@ export class ClubAudioEngine {
     private schedulePendingSteps(): void {
         if (!this.playing || this.musicMuted) return;
         const ctx = this.ctx;
-        if (!ctx || ctx.state !== 'running') return;
+        if (!ctx || (ctx.state as string) !== 'running') return;
         const out = audioHub.musicBus;
         if (!out) return;
 
         // Avoid scheduling a storm after background tab freeze
-        if (this.nextStepTime < ctx.currentTime - 0.2) {
+        if (this.nextStepTime < ctx.currentTime - 0.15) {
             this.nextStepTime = ctx.currentTime + 0.03;
         }
 
@@ -233,6 +248,7 @@ export class ClubAudioEngine {
                     gain.gain.exponentialRampToValueAtTime(0.0006, t + 0.72);
                     osc.connect(gain);
                     gain.connect(out);
+                    this.autoDisconnect(osc, [osc, gain]);
                     osc.start(t);
                     osc.stop(t + 0.76);
                 }
@@ -268,6 +284,7 @@ export class ClubAudioEngine {
                 const dur = track.genre === 'House' ? 0.16 : track.genre === 'Lo-Fi' ? 0.56 : 0.42;
                 const vol = track.genre === 'Lo-Fi' ? 0.024 : 0.017;
 
+                let remaining = chord.length;
                 for (const freq of chord) {
                     const osc = ctx.createOscillator();
                     const g = ctx.createGain();
@@ -278,6 +295,13 @@ export class ClubAudioEngine {
                     g.gain.exponentialRampToValueAtTime(0.0006, t + dur);
                     osc.connect(g);
                     g.connect(filter);
+                    osc.onended = () => {
+                        try { osc.disconnect(); g.disconnect(); } catch {}
+                        remaining--;
+                        if (remaining === 0) {
+                            try { filter.disconnect(); } catch {}
+                        }
+                    };
                     osc.start(t);
                     osc.stop(t + dur + 0.03);
                 }
@@ -313,14 +337,25 @@ export class ClubAudioEngine {
                           ? 0.11
                           : 0.18;
 
+                let remaining = track.detuneCents ? 2 : 1;
+                const onLeadEnded = (o: OscillatorNode, gn: GainNode) => {
+                    try { o.disconnect(); gn.disconnect(); } catch {}
+                    remaining--;
+                    if (remaining === 0) {
+                        try { filter.disconnect(); } catch {}
+                    }
+                };
+
                 const osc = ctx.createOscillator();
                 const g = ctx.createGain();
                 osc.type = track.wave;
                 osc.frequency.setValueAtTime(noteFreq, t);
-                g.gain.setValueAtTime(vol, t);
+                g.gain.setValueAtTime(0.0008, t);
+                g.gain.linearRampToValueAtTime(vol, t + 0.002);
                 g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
                 osc.connect(g);
                 g.connect(filter);
+                osc.onended = () => onLeadEnded(osc, g);
                 osc.start(t);
                 osc.stop(t + dur + 0.02);
 
@@ -330,10 +365,12 @@ export class ClubAudioEngine {
                     osc2.type = track.wave;
                     osc2.frequency.setValueAtTime(noteFreq, t);
                     osc2.detune.setValueAtTime(track.detuneCents, t);
-                    g2.gain.setValueAtTime(vol * 0.65, t);
+                    g2.gain.setValueAtTime(0.0008, t);
+                    g2.gain.linearRampToValueAtTime(vol * 0.65, t + 0.002);
                     g2.gain.exponentialRampToValueAtTime(0.0008, t + dur);
                     osc2.connect(g2);
                     g2.connect(filter);
+                    osc2.onended = () => onLeadEnded(osc2, g2);
                     osc2.start(t);
                     osc2.stop(t + dur + 0.02);
                 }
@@ -358,11 +395,13 @@ export class ClubAudioEngine {
                 bf.type = 'lowpass';
                 bf.frequency.setValueAtTime(track.genre === 'DnB' ? 380 : 720, t);
                 const dur = track.genre === 'DnB' ? 0.3 : 0.2;
-                bg.gain.setValueAtTime(0.068, t);
+                bg.gain.setValueAtTime(0.0008, t);
+                bg.gain.linearRampToValueAtTime(0.068, t + 0.002);
                 bg.gain.exponentialRampToValueAtTime(0.0008, t + dur);
                 bass.connect(bf);
                 bf.connect(bg);
                 bg.connect(out);
+                this.autoDisconnect(bass, [bass, bf, bg]);
                 bass.start(t);
                 bass.stop(t + dur + 0.02);
             }
@@ -421,6 +460,7 @@ export class ClubAudioEngine {
         g.gain.exponentialRampToValueAtTime(0.0006, t + dur);
         osc.connect(g);
         g.connect(out);
+        this.autoDisconnect(osc, [osc, g]);
         osc.start(t);
         osc.stop(t + dur + 0.03);
     }
@@ -439,10 +479,12 @@ export class ClubAudioEngine {
         osc.type = 'sine';
         osc.frequency.setValueAtTime(startFreq, t);
         osc.frequency.exponentialRampToValueAtTime(endFreq, t + dur * 0.72);
-        g.gain.setValueAtTime(vol, t);
+        g.gain.setValueAtTime(0.0008, t);
+        g.gain.linearRampToValueAtTime(vol, t + 0.002);
         g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
         osc.connect(g);
         g.connect(out);
+        this.autoDisconnect(osc, [osc, g]);
         osc.start(t);
         osc.stop(t + dur + 0.02);
 
@@ -452,10 +494,12 @@ export class ClubAudioEngine {
         click.type = 'triangle';
         click.frequency.setValueAtTime(1100, t);
         click.frequency.exponentialRampToValueAtTime(180, t + 0.014);
-        cg.gain.setValueAtTime(vol * 0.25, t);
+        cg.gain.setValueAtTime(0.0008, t);
+        cg.gain.linearRampToValueAtTime(vol * 0.25, t + 0.0015);
         cg.gain.exponentialRampToValueAtTime(0.0008, t + 0.016);
         click.connect(cg);
         cg.connect(out);
+        this.autoDisconnect(click, [click, cg]);
         click.start(t);
         click.stop(t + 0.02);
     }
@@ -479,11 +523,13 @@ export class ClubAudioEngine {
         filter.frequency.setValueAtTime(freq, t);
         filter.Q.setValueAtTime(q, t);
         const g = ctx.createGain();
-        g.gain.setValueAtTime(vol, t);
+        g.gain.setValueAtTime(0.0008, t);
+        g.gain.linearRampToValueAtTime(vol, t + 0.002);
         g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
         src.connect(filter);
         filter.connect(g);
         g.connect(out);
+        this.autoDisconnect(src, [src, filter, g]);
         src.start(t);
         src.stop(t + dur + 0.02);
     }
@@ -501,10 +547,12 @@ export class ClubAudioEngine {
         body.type = 'triangle';
         body.frequency.setValueAtTime(215, t);
         body.frequency.exponentialRampToValueAtTime(98, t + 0.07);
-        bg.gain.setValueAtTime(vol * 0.55, t);
+        bg.gain.setValueAtTime(0.0008, t);
+        bg.gain.linearRampToValueAtTime(vol * 0.55, t + 0.002);
         bg.gain.exponentialRampToValueAtTime(0.0008, t + 0.08);
         body.connect(bg);
         bg.connect(out);
+        this.autoDisconnect(body, [body, bg]);
         body.start(t);
         body.stop(t + 0.09);
     }
@@ -540,6 +588,7 @@ export class ClubAudioEngine {
                 f.frequency.setValueAtTime(3400, t + off);
                 f.frequency.exponentialRampToValueAtTime(1400, t + off + dur);
                 f.connect(out);
+                let remaining = chord.length;
                 for (const freq of chord) {
                     const osc = ctx.createOscillator();
                     const g = ctx.createGain();
@@ -550,6 +599,13 @@ export class ClubAudioEngine {
                     g.gain.exponentialRampToValueAtTime(0.001, t + off + dur);
                     osc.connect(g);
                     g.connect(f);
+                    osc.onended = () => {
+                        try { osc.disconnect(); g.disconnect(); } catch {}
+                        remaining--;
+                        if (remaining === 0) {
+                            try { f.disconnect(); } catch {}
+                        }
+                    };
                     osc.start(t + off);
                     osc.stop(t + off + dur + 0.02);
                 }
@@ -563,10 +619,12 @@ export class ClubAudioEngine {
             sub.type = 'sine';
             sub.frequency.setValueAtTime(145, t);
             sub.frequency.exponentialRampToValueAtTime(26, t + 0.65);
-            g.gain.setValueAtTime(0.32, t);
+            g.gain.setValueAtTime(0.001, t);
+            g.gain.linearRampToValueAtTime(0.32, t + 0.003);
             g.gain.exponentialRampToValueAtTime(0.001, t + 0.72);
             sub.connect(g);
             g.connect(out);
+            this.autoDisconnect(sub, [sub, g]);
             sub.start(t);
             sub.stop(t + 0.76);
             this.playNoiseBurst(ctx, out, t, 0.45, 'lowpass', 900, 1.5, 0.18);
@@ -581,10 +639,12 @@ export class ClubAudioEngine {
                 osc.type = 'sawtooth';
                 osc.frequency.setValueAtTime(2600, t + off);
                 osc.frequency.exponentialRampToValueAtTime(180, t + off + 0.085);
-                g.gain.setValueAtTime(0.11, t + off);
+                g.gain.setValueAtTime(0.001, t + off);
+                g.gain.linearRampToValueAtTime(0.11, t + off + 0.002);
                 g.gain.exponentialRampToValueAtTime(0.001, t + off + 0.09);
                 osc.connect(g);
                 g.connect(out);
+                this.autoDisconnect(osc, [osc, g]);
                 osc.start(t + off);
                 osc.stop(t + off + 0.1);
             });
@@ -598,10 +658,12 @@ export class ClubAudioEngine {
             osc.frequency.setValueAtTime(220, t);
             osc.frequency.exponentialRampToValueAtTime(1650, t + 0.16);
             osc.frequency.exponentialRampToValueAtTime(140, t + 0.42);
-            g.gain.setValueAtTime(0.12, t);
+            g.gain.setValueAtTime(0.001, t);
+            g.gain.linearRampToValueAtTime(0.12, t + 0.003);
             g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
             osc.connect(g);
             g.connect(out);
+            this.autoDisconnect(osc, [osc, g]);
             osc.start(t);
             osc.stop(t + 0.48);
             this.playNoiseBurst(ctx, out, t, 0.36, 'bandpass', 2200, 2.2, 0.14);
@@ -622,6 +684,7 @@ export class ClubAudioEngine {
                 g.gain.exponentialRampToValueAtTime(0.001, t + 0.52);
                 osc.connect(g);
                 g.connect(out);
+                this.autoDisconnect(osc, [osc, g]);
                 osc.start(t);
                 osc.stop(t + 0.55);
             });
@@ -650,10 +713,12 @@ export class ClubAudioEngine {
         osc.frequency.setValueAtTime(480, t);
         osc.frequency.exponentialRampToValueAtTime(1400, t + 0.045);
         osc.frequency.exponentialRampToValueAtTime(220, t + 0.11);
-        g.gain.setValueAtTime(0.11, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.11, t + 0.002);
         g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
         osc.connect(g);
         g.connect(out);
+        this.autoDisconnect(osc, [osc, g]);
         osc.start(t);
         osc.stop(t + 0.14);
 

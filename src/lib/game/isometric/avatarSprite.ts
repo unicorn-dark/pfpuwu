@@ -41,7 +41,7 @@ export interface PlayerAvatarState {
     zone?: 'casino' | 'forest' | 'museum';
 }
 
-const MAX_AVATAR_CACHE = 64;
+const MAX_AVATAR_CACHE = 48;
 const avatarDrawableCache = new Map<string, HTMLCanvasElement | HTMLImageElement>();
 const loadingUrls = new Set<string>();
 let cachedDealerDataUrl = '';
@@ -51,7 +51,14 @@ function setBoundedCache<T>(map: Map<string, T>, key: string, value: T, max = MA
         map.delete(key);
     } else if (map.size >= max) {
         const oldest = map.keys().next().value;
-        if (oldest !== undefined) map.delete(oldest);
+        if (oldest !== undefined) {
+            const oldVal = map.get(oldest);
+            map.delete(oldest);
+            if (typeof HTMLCanvasElement !== 'undefined' && oldVal instanceof HTMLCanvasElement) {
+                oldVal.width = 0;
+                oldVal.height = 0;
+            }
+        }
     }
     map.set(key, value);
 }
@@ -111,7 +118,8 @@ async function buildTransparentCompositeCanvas(layerUrls: string[], cacheKey: st
             const ctx = c.getContext('2d');
             if (ctx) {
                 ctx.clearRect(0, 0, 128, 128);
-                ctx.imageSmoothingEnabled = false;
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
                 for (const img of valid) {
                     ctx.drawImage(img, 0, 0, 128, 128);
                 }
@@ -123,6 +131,9 @@ async function buildTransparentCompositeCanvas(layerUrls: string[], cacheKey: st
             }
         }
     } catch {}
+    finally {
+        loadingUrls.delete(cacheKey);
+    }
 }
 
 /**
@@ -130,14 +141,19 @@ async function buildTransparentCompositeCanvas(layerUrls: string[], cacheKey: st
  * from a loaded avatar image so no avatar can ever appear with a background or ring!
  */
 function stripBackgroundAndRingToCanvas(img: HTMLImageElement): HTMLCanvasElement {
-    const w = img.naturalWidth || 128;
-    const h = img.naturalHeight || 128;
+    const rawW = img.naturalWidth || 128;
+    const rawH = img.naturalHeight || 128;
+    const scale = Math.min(1, 128 / Math.max(rawW, rawH));
+    const w = Math.max(1, Math.round(rawW * scale));
+    const h = Math.max(1, Math.round(rawH * scale));
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
     const ctx = c.getContext('2d');
     if (!ctx) return c;
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, w, h);
     try {
         const imgData = ctx.getImageData(0, 0, w, h);
@@ -225,7 +241,8 @@ async function buildCompositeDataUrl(layerUrls: string[], cacheKey: string): Pro
                 const ctx = c.getContext('2d');
                 if (ctx) {
                     ctx.clearRect(0, 0, 128, 128);
-                    ctx.imageSmoothingEnabled = false;
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
                     for (const img of valid) {
                         ctx.drawImage(img, 0, 0, 128, 128);
                     }
@@ -337,8 +354,12 @@ export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImage
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+            loadingUrls.delete(url);
             const cleanCanvas = stripBackgroundAndRingToCanvas(img);
             setBoundedCache(avatarDrawableCache, url, cleanCanvas);
+        };
+        img.onerror = () => {
+            loadingUrls.delete(url);
         };
         img.src = url;
     }
@@ -459,9 +480,10 @@ export function renderPlayerAvatar(
     ctx.rotate(tiltAngle);
     ctx.scale(scaleX, scaleY);
 
-    const AVATAR_SIZE = 60;
+    const AVATAR_SIZE = 64;
     if (drawable) {
-        ctx.imageSmoothingEnabled = false;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(drawable, -AVATAR_SIZE / 2, -AVATAR_SIZE + 5, AVATAR_SIZE, AVATAR_SIZE);
     } else {
         ctx.fillStyle = '#ffffff';

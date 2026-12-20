@@ -44,10 +44,10 @@ async function main() {
         await sharp(srcPath)
             .resize(TARGET_SIZE, TARGET_SIZE, {
                 fit: 'contain',
-                kernel: sharp.kernel.nearest,
+                kernel: sharp.kernel.mitchell,
                 background: { r: 0, g: 0, b: 0, alpha: 0 }
             })
-            .webp({ lossless: false, quality: 88, nearLossless: true })
+            .webp({ lossless: false, quality: 92, alphaQuality: 100, nearLossless: false })
             .toFile(dstPath);
 
         outBytes += fs.statSync(dstPath).size;

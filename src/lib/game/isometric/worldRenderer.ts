@@ -67,6 +67,7 @@ export interface WorldRenderContext {
     arcadeChampions?: {
         snake?: ArcadeChampionBadge | null;
         breaker?: ArcadeChampionBadge | null;
+        coin?: ArcadeChampionBadge | null;
     };
     museumSpots: Record<number, ArtworkItem | undefined>;
     isValidArtworkItem: (art: any) => boolean;
@@ -157,7 +158,12 @@ function getAtlasKeyForObject(obj: WorldObject, zone: WorldZone): string | null 
         case 'museum_column': return 'museum_column';
         case 'camp_tent': return 'tent_open';
         case 'canoe_prop': return 'canoe';
-        case 'arcade_cabinet': return obj.id.endsWith('1') ? 'arcade_cabinet_1' : 'arcade_cabinet_2';
+        case 'arcade_cabinet':
+            return obj.id.endsWith('3')
+                ? 'arcade_cabinet_3'
+                : obj.id.endsWith('2')
+                  ? 'arcade_cabinet_2'
+                  : 'arcade_cabinet_1';
         case 'mines_table': return 'mines_table';
         case 'museum_pedestal': return 'museum_pedestal';
         default: return null;
@@ -176,16 +182,16 @@ export function getPropVisualRect(
     hasArtwork = false
 ): ScreenRect {
     if (obj.type === 'graffiti_wall') {
-        return { left: sx - 48, right: sx + 48, top: sy - 82, bottom: sy + 6 };
+        return { left: sx - 54, right: sx + 54, top: sy - 102, bottom: sy + 4 };
     }
     if (obj.type === 'koi_dock') {
         return { left: sx - 36, right: sx + 36, top: sy - 38, bottom: sy + 20 };
     }
     if (obj.type === 'museum_pedestal') {
         const f = getAtlasFrame('museum_pedestal');
-        const drawW = f?.drawW ?? 63;
+        const drawW = f?.drawW ?? 64;
         const gOff = f?.groundOffsetY ?? 14;
-        const drawH = f?.drawH ?? 59;
+        const drawH = f?.drawH ?? 60;
         return {
             left: sx - Math.max(drawW / 2, hasArtwork ? 30 : 0),
             right: sx + Math.max(drawW / 2, hasArtwork ? 30 : 0),
@@ -202,14 +208,11 @@ export function getPropVisualRect(
     const key = getAtlasKeyForObject(obj, zone);
     const f = key ? getAtlasFrame(key) : undefined;
     if (f) {
-        const drawW = obj.type === 'camp_tent' ? 68 : f.drawW;
-        const drawH = obj.type === 'camp_tent' ? Math.round((f.h / f.w) * 68) : f.drawH;
-        const gOff = obj.type === 'camp_tent' ? 12 : f.groundOffsetY;
         return {
-            left: sx - drawW / 2,
-            right: sx + drawW / 2,
-            top: sy + gOff - drawH,
-            bottom: sy + gOff
+            left: sx - f.drawW / 2,
+            right: sx + f.drawW / 2,
+            top: sy + f.groundOffsetY - f.drawH,
+            bottom: sy + f.groundOffsetY
         };
     }
     return { left: sx - 32, right: sx + 32, top: sy - 56, bottom: sy + 16 };
@@ -232,7 +235,7 @@ function getPropOcclusionAlpha(
     if (objDepth > rctx.localDepth && rctx.localScreenX !== undefined && rctx.localScreenY !== undefined) {
         const pL = rctx.localScreenX - 20;
         const pR = rctx.localScreenX + 20;
-        const pT = rctx.localScreenY - 56;
+        const pT = rctx.localScreenY - 60;
         const pB = rctx.localScreenY + 4;
         if (rect.right > pL && rect.left < pR && rect.bottom - 6 > pT && rect.top < pB) {
             target = 0.36;
@@ -493,34 +496,36 @@ export function drawWorldObject(
         }
 
         case 'graffiti_wall': {
-            // Mounted flush on West cutaway wall (parallel to x=0, skew -0.5)
+            // Mounted flush on West cutaway wall (parallel to x=0, skew -0.5, exact 2× integer 48x32 -> 96x64!)
             ctx.save();
-            ctx.transform(1, -0.5, 0, 1, 0, -38);
-            // Sleek neon wall-mount brackets (no legs poking below the floor!)
+            ctx.transform(1, -0.5, 0, 1, 0, -56);
+            // Sleek neon wall-mount brackets flush above wall base (-20 > -16 bottom rim)
             ctx.fillStyle = '#1c222b';
-            ctx.fillRect(-40, -33, 6, 4);
-            ctx.fillRect(34, -33, 6, 4);
-            ctx.fillRect(-40, 29, 6, 4);
-            ctx.fillRect(34, 29, 6, 4);
+            ctx.fillRect(-44, -40, 6, 4);
+            ctx.fillRect(38, -40, 6, 4);
+            ctx.fillRect(-44, 36, 6, 4);
+            ctx.fillRect(38, 36, 6, 4);
             ctx.fillStyle = '#181c26';
-            ctx.fillRect(-46, -28, 92, 56);
+            ctx.fillRect(-52, -36, 104, 72);
             ctx.fillStyle = '#090418';
-            ctx.fillRect(-44, -26, 88, 52);
+            ctx.fillRect(-50, -34, 100, 68);
             ctx.strokeStyle = '#ff00aa';
             ctx.lineWidth = 2.5;
-            ctx.strokeRect(-44, -26, 88, 52);
+            ctx.strokeRect(-50, -34, 100, 68);
             if (rctx.persistentGraffitiCanvas) {
+                ctx.save();
                 ctx.imageSmoothingEnabled = false;
-                ctx.drawImage(rctx.persistentGraffitiCanvas, -42, -24, 84, 48);
+                ctx.drawImage(rctx.persistentGraffitiCanvas, -48, -32, 96, 64);
+                ctx.restore();
             }
             ctx.fillStyle = '#00ffff';
-            ctx.fillRect(-42, -29, 84, 2);
+            ctx.fillRect(-48, -37, 96, 2);
             ctx.restore();
 
             ctx.font = 'bold 9px monospace';
             ctx.fillStyle = '#00ffff';
             ctx.textAlign = 'center';
-            ctx.fillText('🎨 GRAFFITI [E]', 0, -76);
+            ctx.fillText('🎨 GRAFFITI [E]', 0, -98);
             break;
         }
 
@@ -572,9 +577,10 @@ export function drawWorldObject(
                 drawIsoPrism(ctx, 44, 20, 26, '#18182c', '#101020', '#0a0a16', '#00ffff');
             }
 
-            // Live equalizer bars driven by real AudioHub FFT bins when playing
+            // Live equalizer bars driven by real AudioHub FFT bins (kick centered on bin 0!)
+            const eqBinMap = [0, 1, 2, 4, 8, 16, 32];
             for (let b = -6; b <= 6; b++) {
-                const idx = Math.min((bins?.length ?? 1) - 1, Math.abs(b) + 1);
+                const idx = Math.min((bins?.length ?? 1) - 1, eqBinMap[Math.abs(b)] ?? 0);
                 const binVal = bins && bins.length > 0 ? bins[idx] / 255 : 0;
                 const bh =
                     binVal > 0.02
@@ -689,8 +695,8 @@ export function drawWorldObject(
 
         case 'campfire_pit': {
             drawCachedGlow(ctx, 'warmOrange', 0, 0, 68, 34, 0.54);
-            drawIsoObjectSprite(ctx, 'campfire_stones', 0, 0, 46, 9);
-            drawIsoObjectSprite(ctx, 'campfire_logs', 0, -2, 30, 7);
+            drawIsoObjectSprite(ctx, 'campfire_stones', 0, 0);
+            drawIsoObjectSprite(ctx, 'campfire_logs', 0, -2);
             const flicker = Math.sin(timeMs / 90) * 4;
             ctx.fillStyle = 'rgba(255, 85, 0, 0.9)';
             ctx.beginPath();
@@ -714,7 +720,7 @@ export function drawWorldObject(
             const cx = FOREST_STATIONS.campfire.x;
             const cy = FOREST_STATIONS.campfire.y;
             const isNE = (obj.x < cx && obj.y < cy) || (obj.x > cx && obj.y > cy);
-            if (!drawIsoObjectSprite(ctx, isNE ? 'log_seat_nw' : 'log_seat_ne', 0, 0, 44, 8)) {
+            if (!drawIsoObjectSprite(ctx, isNE ? 'log_seat_nw' : 'log_seat_ne', 0, 0)) {
                 drawIsoPrism(ctx, 20, 9, 10, '#754724', '#593418', '#3d220e', '#a66c38');
             }
             break;
@@ -749,7 +755,7 @@ export function drawWorldObject(
 
         case 'koi_dock': {
             // Layer-0 deck planks only; vertical lantern post draws in Layer-1 via drawKoiDockLanternPost()
-            if (!drawIsoObjectSprite(ctx, 'bridge_wood', 0, 4, 72, 16)) {
+            if (!drawIsoObjectSprite(ctx, 'bridge_wood', 0, 4)) {
                 drawIsoPrism(ctx, 28, 14, 10, '#8c5828', '#69401a', '#4d2d10', '#b87a40');
             }
             break;
@@ -833,88 +839,120 @@ export function drawWorldObject(
 
         case 'bush': {
             const key = Math.floor(obj.x + obj.y) % 2 === 0 ? 'bush_detailed' : 'bush_large';
-            drawIsoObjectSprite(ctx, key, 0, 0, 32, 6);
+            drawIsoObjectSprite(ctx, key, 0, 0);
             break;
         }
 
         case 'rock': {
             const key = Math.floor(obj.x * 2 + obj.y) % 2 === 0 ? 'rock_large' : 'stone_moss';
-            drawIsoObjectSprite(ctx, key, 0, 0, 38, 6);
+            drawIsoObjectSprite(ctx, key, 0, 0);
             break;
         }
 
         case 'camp_tent':
             drawIsoShadow(ctx, 'shadow_lg', 0, 5);
-            drawIsoObjectSprite(ctx, 'tent_open', 0, 0, 68, 12);
+            drawIsoObjectSprite(ctx, 'tent_open', 0, 0);
             break;
 
         case 'canoe_prop': {
             const bob = Math.sin(timeMs / 360) * 1.5;
-            drawIsoObjectSprite(ctx, 'canoe', 0, bob, 50, 8);
+            drawIsoObjectSprite(ctx, 'canoe', 0, bob);
             break;
         }
 
         case 'arcade_cabinet': {
             drawIsoShadow(ctx, 'shadow_md', 0, 4);
-            const isCab1 = obj.id.endsWith('1');
-            const key = isCab1 ? 'arcade_cabinet_1' : 'arcade_cabinet_2';
-            if (!drawIsoObjectSprite(ctx, key, 0, 0)) {
-                drawIsoPrism(ctx, 20, 10, 44, '#240b4c', '#160732', '#0d0420', '#00ffff');
+            const cabId = obj.id.endsWith('3') ? 'coin' : obj.id.endsWith('2') ? 'breaker' : 'snake';
+            const cabMeta =
+                cabId === 'coin'
+                    ? {
+                          key: 'arcade_cabinet_3',
+                          glow: 'gold' as const,
+                          icon: '🪙',
+                          accent: '#ffd700',
+                          beam: 'rgba(255, 215, 0, 0.16)',
+                          scan: 'rgba(255, 215, 0, 0.18)',
+                          label: '🪙 COIN RUSH [E]',
+                          phase: 3.4
+                      }
+                    : cabId === 'breaker'
+                      ? {
+                            key: 'arcade_cabinet_2',
+                            glow: 'emerald' as const,
+                            icon: '🧱',
+                            accent: '#00ff88',
+                            beam: 'rgba(0, 255, 136, 0.14)',
+                            scan: 'rgba(0, 255, 136, 0.18)',
+                            label: '🧱 NEON BREAKER [E]',
+                            phase: 1.7
+                        }
+                      : {
+                            key: 'arcade_cabinet_1',
+                            glow: 'cyan' as const,
+                            icon: '🐍',
+                            accent: '#00ffff',
+                            beam: 'rgba(0, 255, 255, 0.14)',
+                            scan: 'rgba(0, 255, 255, 0.18)',
+                            label: '🐍 HYPER SNAKE [E]',
+                            phase: 0
+                        };
+            if (!drawIsoObjectSprite(ctx, cabMeta.key, 0, 0)) {
+                drawIsoPrism(ctx, 20, 10, 44, '#240b4c', '#160732', '#0d0420', cabMeta.accent);
             }
-            const glowY = getAtlasFrame(key)?.glowAnchorY ?? -50;
-            const labelY = getAtlasFrame(key)?.labelAnchorY ?? -78;
+            const glowY = getAtlasFrame(cabMeta.key)?.glowAnchorY ?? -50;
+            const labelY = getAtlasFrame(cabMeta.key)?.labelAnchorY ?? -78;
             const pulse = Math.floor(timeMs / 240) % 2 === 0;
-            drawCachedGlow(ctx, isCab1 ? 'cyan' : 'emerald', 0, glowY, 16, 12, pulse ? 0.52 : 0.3);
+            drawCachedGlow(ctx, cabMeta.glow, 0, glowY, 16, 12, pulse ? 0.52 : 0.3);
             ctx.font = '9px sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText(isCab1 ? '🐍' : '🧱', 0, -40);
+            ctx.fillText(cabMeta.icon, 0, -40);
             ctx.font = 'bold 8px monospace';
-            ctx.fillStyle = isCab1 ? '#00ffff' : '#00ff88';
-            ctx.fillText(isCab1 ? '🐍 HYPER SNAKE [E]' : '🧱 NEON BREAKER [E]', 0, labelY);
+            ctx.fillStyle = cabMeta.accent;
+            ctx.fillText(cabMeta.label, 0, labelY);
 
-            // #1 Arcade Champion Hologram projection above cabinet marquee!
-            const champ = isCab1
-                ? rctx.arcadeChampions?.snake
-                : rctx.arcadeChampions?.breaker;
+            // Compact 42px #1 Arcade Champion Hologram (0px overlap across [17.1, 19.8, 22.5] row!)
+            const champ = rctx.arcadeChampions?.[cabId];
             if (champ && champ.username) {
-                const bob = Math.sin(timeMs / 360 + (isCab1 ? 0 : 1.7)) * 3;
-                const holoY = labelY - 22 + bob;
+                const bob = Math.sin(timeMs / 360 + cabMeta.phase) * 2;
+                const holoY = labelY - 19 + bob;
                 ctx.save();
-                ctx.fillStyle = isCab1 ? 'rgba(0, 255, 255, 0.14)' : 'rgba(0, 255, 136, 0.14)';
+                ctx.fillStyle = cabMeta.beam;
                 ctx.beginPath();
-                ctx.moveTo(-8, labelY - 6);
-                ctx.lineTo(8, labelY - 6);
-                ctx.lineTo(15, holoY + 10);
-                ctx.lineTo(-15, holoY + 10);
+                ctx.moveTo(-7, labelY - 5);
+                ctx.lineTo(7, labelY - 5);
+                ctx.lineTo(13, holoY + 9);
+                ctx.lineTo(-13, holoY + 9);
                 ctx.closePath();
                 ctx.fill();
 
                 ctx.beginPath();
-                ctx.arc(0, holoY, 11, 0, Math.PI * 2);
+                ctx.arc(0, holoY, 10, 0, Math.PI * 2);
                 ctx.save();
                 ctx.clip();
                 const ava = rctx.getCachedAvatarImage(champ.avatarUrl || '/unicorn.png');
                 if (ava) {
-                    ctx.drawImage(ava, -11, holoY - 11, 22, 22);
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
+                    ctx.drawImage(ava, -10, holoY - 10, 20, 20);
                 } else {
                     ctx.fillStyle = '#1e293b';
-                    ctx.fillRect(-11, holoY - 11, 22, 22);
+                    ctx.fillRect(-10, holoY - 10, 20, 20);
                 }
-                ctx.fillStyle = isCab1 ? 'rgba(0, 255, 255, 0.18)' : 'rgba(0, 255, 136, 0.18)';
-                for (let sy = holoY - 10; sy <= holoY + 10; sy += 3) {
-                    ctx.fillRect(-11, sy, 22, 1);
+                ctx.fillStyle = cabMeta.scan;
+                for (let sy = holoY - 9; sy <= holoY + 9; sy += 3) {
+                    ctx.fillRect(-10, sy, 20, 1);
                 }
                 ctx.restore();
 
                 ctx.strokeStyle = '#fde047';
-                ctx.lineWidth = 1.6;
+                ctx.lineWidth = 1.5;
                 ctx.beginPath();
-                ctx.arc(0, holoY, 11, 0, Math.PI * 2);
+                ctx.arc(0, holoY, 10, 0, Math.PI * 2);
                 ctx.stroke();
 
                 ctx.font = 'bold 7.5px monospace';
                 ctx.fillStyle = '#fde047';
-                ctx.fillText(`👑 @${champ.username} · ${champ.score}`, 0, holoY - 15);
+                ctx.fillText(`👑 @${champ.username} · ${champ.score}`, 0, holoY - 13);
                 ctx.restore();
             }
             break;

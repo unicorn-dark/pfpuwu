@@ -42,6 +42,7 @@ export interface StationDef {
     y: number;
     interactX?: number;
     interactY?: number;
+    interactPoints?: GridPoint[];
     hitTiles: TileCoord[];
     interactRadius: number;
     teleport: GridPoint;
@@ -137,9 +138,28 @@ export const CLUB_NEON_BOUNDS = {
 } as const;
 
 export const ARCADE_CABINETS = {
-    snake: { x: 19.0, y: 1.5, approach: { x: 19.0, y: 3.1 } },
-    breaker: { x: 22.0, y: 1.5, approach: { x: 22.0, y: 3.1 } }
+    snake: { x: 17.1, y: 1.5, approach: { x: 17.1, y: 3.1 } },
+    breaker: { x: 19.8, y: 1.5, approach: { x: 19.8, y: 3.1 } },
+    coin: { x: 22.5, y: 1.5, approach: { x: 22.5, y: 3.1 } }
 } as const;
+
+export function findNearestArcadeCabinet(px: number, py: number): 'snake' | 'breaker' | 'coin' {
+    const entries: Array<['snake' | 'breaker' | 'coin', { x: number; y: number }]> = [
+        ['snake', ARCADE_CABINETS.snake],
+        ['breaker', ARCADE_CABINETS.breaker],
+        ['coin', ARCADE_CABINETS.coin]
+    ];
+    let best: 'snake' | 'breaker' | 'coin' = 'snake';
+    let bestDist = Infinity;
+    for (const [id, pt] of entries) {
+        const d = gridDistance(px, py, pt.x, pt.y);
+        if (d < bestDist) {
+            bestDist = d;
+            best = id;
+        }
+    }
+    return best;
+}
 
 /**
  * Shared visual-only elevation (in CSS px, negative = raised up) used identically by
@@ -382,14 +402,21 @@ export const CASINO_STATIONS: Record<
     arcade: {
         id: 'arcade',
         zone: 'casino',
-        x: 20.5,
+        x: 19.8,
         y: 1.5,
+        interactPoints: [
+            ARCADE_CABINETS.snake,
+            ARCADE_CABINETS.breaker,
+            ARCADE_CABINETS.coin
+        ],
         hitTiles: [
+            { x: 17, y: 1 },
             { x: 19, y: 1 },
+            { x: 20, y: 1 },
             { x: 22, y: 1 }
         ],
-        interactRadius: 3.4,
-        teleport: { x: 20.5, y: 3.3 },
+        interactRadius: 2.6,
+        teleport: { x: 19.8, y: 3.1 },
         promptLabel: '🕹️ Open Retro Arcade',
         hoverLabel: '🕹️ Retro Arcade',
         mapLabel: 'Arcade',
@@ -569,7 +596,6 @@ export const MUSEUM_PEDESTAL_LOCATIONS: MuseumPedestalLocation[] = [
 export const WALL_FASCIA_SIGNS: Record<WorldZone, WallFasciaSignDef[]> = {
     casino: [
         { wall: 'north', tileCoord: 10.0, text: 'CLUB NEON', accent: '#00ffff', bg: '#0e0a21', signYOffset: 86 },
-        { wall: 'north', tileCoord: 15.2, text: 'ARCADE', accent: '#00ff88', bg: '#0a1f1b', signYOffset: 86 },
         { wall: 'west', tileCoord: 5.5, text: 'UWU ROYALE', accent: '#ffd700', bg: '#1d122e', signYOffset: 86 },
         { wall: 'west', tileCoord: 14.5, text: '← MUSEUM', accent: '#e0b0ff', bg: '#1e1033', signYOffset: 86 }
     ],
@@ -588,7 +614,7 @@ export const FLOOR_LIGHT_POOLS: Record<WorldZone, FloorLightPoolDef[]> = {
         { x: 12.0, y: 5.5, rx: 240, ry: 120, color: 'rgba(0, 229, 255, 0.16)' },
         { x: 12.0, y: 20.2, rx: 135, ry: 68, color: 'rgba(64, 212, 255, 0.15)' },
         { x: 16.0, y: 16.5, rx: 115, ry: 58, color: 'rgba(255, 215, 0, 0.14)' },
-        { x: 20.5, y: 2.5, rx: 115, ry: 58, color: 'rgba(255, 0, 170, 0.14)' }
+        { x: 19.8, y: 2.8, rx: 145, ry: 72, color: 'rgba(255, 0, 170, 0.14)' }
     ],
     forest: [
         { x: 10.0, y: 10.0, rx: 145, ry: 72, color: 'rgba(255, 145, 0, 0.20)' },
@@ -618,6 +644,15 @@ export function getStationInteractionCoord(st: StationDef): GridPoint {
 }
 
 export function getDistanceToStation(st: StationDef, px: number, py: number): number {
+    if (st.interactPoints && st.interactPoints.length > 0) {
+        let minDist = Infinity;
+        for (let i = 0; i < st.interactPoints.length; i++) {
+            const pt = st.interactPoints[i];
+            const d = gridDistance(px, py, pt.x, pt.y);
+            if (d < minDist) minDist = d;
+        }
+        return minDist;
+    }
     const ic = getStationInteractionCoord(st);
     return gridDistance(px, py, ic.x, ic.y);
 }

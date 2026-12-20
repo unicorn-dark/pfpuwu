@@ -1222,6 +1222,14 @@ function drawPedestal2DFrameAndImage(
     ctx.restore();
 }
 
+export function clearPedestalCanvasCache(): void {
+    for (const entry of pedestalCanvasCache.values()) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+    }
+    pedestalCanvasCache.clear();
+}
+
 export function getCachedPedestalArtworkCanvas(artwork: ArtworkItem): HTMLCanvasElement | null {
     if (typeof document === 'undefined' || !isValidArtworkItem(artwork)) return null;
     const cacheKey = `${artwork.id}_${artwork.frameStyle}`;

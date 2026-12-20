@@ -5,6 +5,7 @@
  */
 
 import { CLUB_NEON_BOUNDS } from '../isometric/stationRegistry';
+import type { GrooveboxPunchFxId, GrooveboxWireSnapshot } from './grooveboxModel';
 
 export const NEON_DROP_COST = 250;
 export const NEON_DROP_DURATION_MS = 15_000;
@@ -42,7 +43,19 @@ export type ClubFxEvent =
     | { kind: 'neon_drop'; user: string; trackId: number; durationMs: number; ts: number }
     | { kind: 'hype'; user: string; emoji: string; ts: number }
     | { kind: 'filter'; filterNorm: number; tempoRatio: number; user: string; ts: number }
-    | { kind: 'queue_sync'; queue: number[]; djUser: string; ts: number };
+    | { kind: 'queue_sync'; queue: number[]; djUser: string; ts: number }
+    | {
+          kind: 'gb_snap';
+          djId: string;
+          djUser: string;
+          ep: number;
+          beat: number;
+          snap: GrooveboxWireSnapshot;
+          ts: number;
+      }
+    | { kind: 'gb_fx'; djId: string; fx: GrooveboxPunchFxId | null; ts: number }
+    | { kind: 'gb_sync_req'; requesterId: string; ts: number }
+    | { kind: 'dj_lease_release'; djId: string; ep: number; ts: number };
 
 export function getClubPadDef(padId: ClubPadId): ClubPadDef {
     return CLUB_SOUND_PADS.find((p) => p.id === padId) || CLUB_SOUND_PADS[0];

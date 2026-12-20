@@ -1,11 +1,12 @@
 // src/lib/game/activities/arcadeEngine.ts
 /**
- * Pure, zero-dependency engine for the 2-Cabinet Anti-Saturation Arcade:
+ * Pure, zero-dependency engine for the 3-Cabinet Anti-Saturation Arcade:
  * 1. Hyper Snake '98 (Daily Seed, <600B RLE PFP Ghost, Fever Multiplier & Shield)
- * 2. Neon Breaker Overdrive (Daily Seed Waves, Boss Core, Powerups & Combos)
+ * 2. Neon Breaker Overdrive (B5b: 5-Stage Gauntlet -> 1-Life Sudden-Death Overdrive)
+ * 3. Coin Rush '98 (C1: Faithful 25s Daily-Seeded Falling Catcher)
  */
 
-export type ArcadeCabinetId = 'snake' | 'breaker';
+export type ArcadeCabinetId = 'snake' | 'breaker' | 'coin';
 export type GhostDir = 'U' | 'D' | 'L' | 'R';
 
 export const ARCADE_TOKEN_COST = 100;
@@ -15,9 +16,54 @@ export const ARCADE_CHAMPION_BONUS = 150;
 export const SNAKE_GRID_W = 20;
 export const SNAKE_GRID_H = 14;
 export const SNAKE_DAILY_TARGET = 500;
-export const BREAKER_DAILY_TARGET = 750;
+export const BREAKER_DAILY_TARGET = 2000;
 export const SNAKE_FEVER_WINDOW_MS = 3_800;
 export const MAX_GHOST_JSON_BYTES = 580;
+
+export const BREAKER_START_LIVES = 3;
+export const BREAKER_GAUNTLET_STAGES = 5;
+export const BREAKER_PADDLE_START_W = 76;
+export const BREAKER_PADDLE_MIN_W = 38;
+export const BREAKER_BREACH_Y = 282;
+export const BREAKER_CRUSH_RETRACT_PX = 48;
+
+export const COIN_DAILY_TARGET = 650;
+export const COIN_RUSH_DURATION_SEC = 25;
+export const COIN_RUSH_STAGE_W = 440;
+export const COIN_RUSH_STAGE_H = 308;
+export const COIN_RUSH_BASKET_W = 64;
+export const COIN_RUSH_BASKET_SPEED = 480;
+export const COIN_RUSH_SPAWN_RATE_PER_SEC = 12.5;
+export const COIN_RUSH_VY_MIN = 295;
+export const COIN_RUSH_VY_MAX = 495;
+
+export interface BreakerStageConfig {
+    stage: number;
+    isOverdrive: boolean;
+    launchSpeed: number;
+    maxRallySpeed: number;
+    rallyStep: number;
+    paddleWidth: number;
+    widePaddleWidth: number;
+    wideAllowed: boolean;
+    keyboardPaddleSpeed: number;
+    initialOffsetY: number;
+    crushIntervalSec: number | null;
+    crushDropPx: number;
+    capsuleDropScale: number;
+}
+
+export type CoinRushItemKind = 'coin' | 'gem' | 'unicorn' | 'bomb' | 'skull';
+
+export interface CoinRushSpawnDef {
+    kind: CoinRushItemKind;
+    emoji: string;
+    pts: number;
+    isHazard: boolean;
+    x: number;
+    y: number;
+    vy: number;
+}
 
 export interface SnakeGhostPayload {
     v: 1;
@@ -240,11 +286,183 @@ export function computeGhostSnakeAtTick(
     return segs;
 }
 
+export function getBreakerStageConfig(stage: number): BreakerStageConfig {
+    const s = Math.max(1, Math.floor(stage));
+    const isOverdrive = s > BREAKER_GAUNTLET_STAGES;
+    const keyboardPaddleSpeed = Math.min(680, 390 + (s - 1) * 38);
+
+    if (!isOverdrive) {
+        const launchSpeed = 260 + (s - 1) * 35;
+        const maxRallySpeed = 330 + (s - 1) * 45;
+        const paddleWidth = Math.max(48, BREAKER_PADDLE_START_W - (s - 1) * 7);
+        const widePaddleWidth = Math.min(104, Math.round(paddleWidth * 1.4));
+        const initialOffsetY = 34 + (s - 1) * 10;
+        const crushIntervalSec = s < 3 ? null : s === 3 ? 18 : s === 4 ? 14 : 11;
+        const crushDropPx = s < 3 ? 0 : 10;
+        const capsuleDropScale = Math.max(0.6, 1 - (s - 1) * 0.1);
+        return {
+            stage: s,
+            isOverdrive: false,
+            launchSpeed,
+            maxRallySpeed,
+            rallyStep: 6,
+            paddleWidth,
+            widePaddleWidth,
+            wideAllowed: true,
+            keyboardPaddleSpeed,
+            initialOffsetY,
+            crushIntervalSec,
+            crushDropPx,
+            capsuleDropScale
+        };
+    }
+
+    const od = s - BREAKER_GAUNTLET_STAGES;
+    const launchSpeed = 400 + od * 45;
+    const maxRallySpeed = 510 + od * 55;
+    const paddleWidth = Math.max(BREAKER_PADDLE_MIN_W, 48 - (od === 1 ? 7 : 10));
+    const initialOffsetY = Math.min(124, 74 + od * 22);
+    const crushIntervalSec = Math.max(4.5, 10 - od * 1.5);
+    return {
+        stage: s,
+        isOverdrive: true,
+        launchSpeed,
+        maxRallySpeed,
+        rallyStep: 8,
+        paddleWidth,
+        widePaddleWidth: paddleWidth,
+        wideAllowed: false,
+        keyboardPaddleSpeed,
+        initialOffsetY,
+        crushIntervalSec,
+        crushDropPx: 16,
+        capsuleDropScale: 0.5
+    };
+}
+
+export function computeBreakerBallSpeed(stage: number, rallyHits: number): number {
+    const cfg = getBreakerStageConfig(stage);
+    return Math.min(cfg.maxRallySpeed, cfg.launchSpeed + Math.max(0, Math.floor(rallyHits)) * cfg.rallyStep);
+}
+
+export function computeBreakerPaddleWidth(stage: number, wideActive = false): number {
+    const cfg = getBreakerStageConfig(stage);
+    return wideActive && cfg.wideAllowed ? cfg.widePaddleWidth : cfg.paddleWidth;
+}
+
+export function computeBreakerGauntletClearBonus(remainingLives: number): number {
+    return 1000 + Math.max(0, Math.floor(remainingLives)) * 250;
+}
+
+export function normalizeBreakerBallVelocity(
+    vx: number,
+    vy: number,
+    targetSpeed: number
+): { vx: number; vy: number } {
+    const spd = Math.max(1, targetSpeed);
+    let nx = Number.isFinite(vx) ? vx : 0;
+    let ny = Number.isFinite(vy) ? vy : -1;
+    const len = Math.hypot(nx, ny);
+    if (len < 1e-6) {
+        nx = 0.35;
+        ny = -Math.sqrt(1 - 0.35 * 0.35);
+    } else {
+        nx /= len;
+        ny /= len;
+    }
+
+    const sx = nx < 0 ? -1 : 1;
+    const sy = ny < 0 ? -1 : 1;
+    const minVy = 0.32;
+    const minVx = 0.14;
+
+    if (Math.abs(ny) < minVy) {
+        ny = sy * minVy;
+        nx = sx * Math.sqrt(Math.max(0, 1 - minVy * minVy));
+    }
+    if (Math.abs(nx) < minVx) {
+        nx = sx * minVx;
+        ny = sy * Math.sqrt(Math.max(0, 1 - minVx * minVx));
+    }
+
+    const finalLen = Math.hypot(nx, ny) || 1;
+    return {
+        vx: (nx / finalLen) * spd,
+        vy: (ny / finalLen) * spd
+    };
+}
+
+export function applyBreakerWallCrush(
+    bricks: BreakerBrickDef[],
+    dropPx: number,
+    balls: Array<{ x: number; y: number; vx: number; vy: number; r?: number }>,
+    breachY = BREAKER_BREACH_Y,
+    ceilingY = 8
+): { breached: boolean; maxBottom: number } {
+    const safeDrop = Math.max(0, dropPx);
+    let maxBottom = 0;
+
+    for (let i = 0; i < bricks.length; i++) {
+        const b = bricks[i];
+        if (b.hp <= 0) continue;
+        b.y += safeDrop;
+        if (b.y + b.h > maxBottom) maxBottom = b.y + b.h;
+    }
+
+    // 2-pass AABB anti-trap ball push-out
+    for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < balls.length; i++) {
+            const ball = balls[i];
+            const r = ball.r ?? 5;
+            for (let j = 0; j < bricks.length; j++) {
+                const b = bricks[j];
+                if (b.hp <= 0) continue;
+                const overlapX = ball.x + r > b.x && ball.x - r < b.x + b.w;
+                const overlapY = ball.y + r > b.y && ball.y - r < b.y + b.h;
+                if (!overlapX || !overlapY) continue;
+
+                const midY = b.y + b.h / 2;
+                const canEjectUp = b.y - 2 * r - 2 >= ceilingY;
+                if (ball.y < midY && canEjectUp) {
+                    ball.y = b.y - r - 0.5;
+                } else {
+                    ball.y = b.y + b.h + r + 0.5;
+                    ball.vy = Math.abs(ball.vy);
+                }
+            }
+        }
+    }
+
+    return { breached: maxBottom >= breachY, maxBottom };
+}
+
+export function retractBreakerBricks(
+    bricks: BreakerBrickDef[],
+    retractPx = BREAKER_CRUSH_RETRACT_PX,
+    minTopY = 34
+): void {
+    let currentMinY = Infinity;
+    for (let i = 0; i < bricks.length; i++) {
+        const b = bricks[i];
+        if (b.hp <= 0) continue;
+        if (b.y < currentMinY) currentMinY = b.y;
+    }
+    if (!Number.isFinite(currentMinY)) return;
+    const actualRetract = Math.max(0, Math.min(Math.max(0, retractPx), currentMinY - minTopY));
+    if (actualRetract <= 0) return;
+    for (let i = 0; i < bricks.length; i++) {
+        const b = bricks[i];
+        if (b.hp <= 0) continue;
+        b.y -= actualRetract;
+    }
+}
+
 /**
  * Generates deterministic Neon Breaker Overdrive brick waves (logical canvas 440x308).
  */
 export function generateBreakerWave(stage: number, seedStr: string): BreakerBrickDef[] {
     const safeStage = Math.max(1, Math.floor(stage));
+    const cfg = getBreakerStageConfig(safeStage);
     const rng = createMulberry32(hashSeed(`breaker:${seedStr}:s${safeStage}`));
     const cols = 8;
     const rows = 5;
@@ -252,8 +470,9 @@ export function generateBreakerWave(stage: number, seedStr: string): BreakerBric
     const bh = 15;
     const gap = 4;
     const offsetX = 14;
-    const offsetY = 34;
+    const offsetY = cfg.initialOffsetY;
     const palette = ['#ff007f', '#a855f7', '#00e5ff', '#00ff88', '#38bdf8'];
+    const bossHp = Math.min(7, 4 + Math.floor((safeStage - 3) / 2));
 
     const bricks: BreakerBrickDef[] = [];
     let id = 1;
@@ -271,11 +490,28 @@ export function generateBreakerWave(stage: number, seedStr: string): BreakerBric
                     y,
                     w: bw,
                     h: bh,
-                    hp: 4,
-                    maxHp: 4,
+                    hp: bossHp,
+                    maxHp: bossHp,
                     pts: 140,
                     color: '#fde047',
                     kind: 'boss'
+                });
+                continue;
+            }
+
+            if (safeStage >= 4 && r === 0) {
+                const armHp = safeStage >= 6 ? 3 : 2;
+                bricks.push({
+                    id: id++,
+                    x,
+                    y,
+                    w: bw,
+                    h: bh,
+                    hp: armHp,
+                    maxHp: armHp,
+                    pts: safeStage >= 6 ? 70 : 50,
+                    color: safeStage >= 6 ? '#f43f5e' : '#ff2e63',
+                    kind: 'armored'
                 });
                 continue;
             }
@@ -345,6 +581,33 @@ export function generateBreakerWave(stage: number, seedStr: string): BreakerBric
     }
 
     return bricks;
+}
+
+export function rollCoinRushItem(
+    rng: () => number,
+    stageW = COIN_RUSH_STAGE_W
+): CoinRushSpawnDef {
+    const r = rng();
+    const x = 22 + rng() * Math.max(1, stageW - 44);
+    const vy = COIN_RUSH_VY_MIN + rng() * (COIN_RUSH_VY_MAX - COIN_RUSH_VY_MIN);
+
+    if (r < 0.3) {
+        return { kind: 'bomb', emoji: '💣', pts: -65, isHazard: true, x, y: -16, vy };
+    }
+    if (r < 0.42) {
+        return { kind: 'skull', emoji: '💀', pts: -95, isHazard: true, x, y: -16, vy };
+    }
+    if (r < 0.68) {
+        return { kind: 'coin', emoji: '🪙', pts: 25, isHazard: false, x, y: -16, vy };
+    }
+    if (r < 0.9) {
+        return { kind: 'gem', emoji: '💎', pts: 50, isHazard: false, x, y: -16, vy };
+    }
+    return { kind: 'unicorn', emoji: '🦄', pts: 85, isHazard: false, x, y: -16, vy };
+}
+
+export function applyCoinRushCatch(currentScore: number, pts: number): number {
+    return Math.max(0, Math.round(currentScore + pts));
 }
 
 export function computeBreakerComboPoints(basePts: number, comboCount: number): number {

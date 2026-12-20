@@ -4,18 +4,27 @@ import path from 'node:path';
 import { gridToScreen, calculateDepth } from '$lib/game/isometric/isoMath';
 import { findPath, getZoneNavCache } from '$lib/game/isometric/pathfinding';
 import {
-    CLUB_NEON_BOUNDS,
+    ARCADE_CABINETS,
     CASINO_DICE_SEATS,
     CASINO_ROULETTE_MATS,
+    CASINO_STATIONS,
+    CLUB_NEON_BOUNDS,
     MUSEUM_PEDESTAL_LOCATIONS,
     WALL_FASCIA_SIGNS,
     ZONE_SIZES,
     ZONE_SPAWNS,
     ZONE_WALL_HEIGHTS,
+    findNearestArcadeCabinet,
+    getDistanceToStation,
     getPortalTransition,
     getVisualElevationPx,
     type WorldZone
 } from '$lib/game/isometric/stationRegistry';
+import {
+    computeStaticFloorDimensions,
+    getWallFootAoQuad,
+    isoTilePoint
+} from '$lib/game/isometric/terrainBaker';
 import {
     COLLISION_MAP,
     FOREST_COLLISION_MAP,
@@ -33,12 +42,30 @@ import {
 import { isPointOnDancefloor } from '$lib/game/activities/clubNeon';
 import { DiceDuelManager } from '$lib/game/activities/diceDuel';
 
-const atlasRaw = JSON.parse(
+const atlasManifest = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'static/assets/iso/atlas.json'), 'utf8')
-).frames as Record<
-    string,
-    { w: number; h: number; drawW: number; drawH: number; groundOffsetY: number; glowAnchorY?: number; labelAnchorY?: number }
->;
+) as {
+    version: number;
+    pixelRatio?: number;
+    pad?: number;
+    width: number;
+    height: number;
+    frames: Record<
+        string,
+        {
+            x: number;
+            y: number;
+            w: number;
+            h: number;
+            drawW: number;
+            drawH: number;
+            groundOffsetY: number;
+            glowAnchorY?: number;
+            labelAnchorY?: number;
+        }
+    >;
+};
+const atlasRaw = atlasManifest.frames;
 
 const TYPE_TO_ATLAS: Record<string, string> = {
     dice_table: 'dice_table',
@@ -171,14 +198,11 @@ describe('world spatial, physics, visual-sign, depth & wire invariants', () => {
                     const ly = atlasRaw.dj_booth.labelAnchorY ?? -74;
                     return ['dj-label', s.x - 78, s.x + 78, s.y - 4 + ly - 8, s.y - 4 + ly];
                 })(),
-                (() => {
-                    const s = gridToScreen(19.0, 1.5, 0, 0, 0, 0, 0);
-                    return ['arcade-1-holo', s.x - 58, s.x + 58, s.y - 115 - 8, s.y - 78];
-                })(),
-                (() => {
-                    const s = gridToScreen(22.0, 1.5, 0, 0, 0, 0, 0);
-                    return ['arcade-2-holo', s.x - 58, s.x + 58, s.y - 115 - 8, s.y - 78];
-                })()
+                ...(['snake', 'breaker', 'coin'] as const).map((id): [string, number, number, number, number] => {
+                    const cab = ARCADE_CABINETS[id];
+                    const s = gridToScreen(cab.x, cab.y, 0, 0, 0, 0, 0);
+                    return [`arcade-${id}-holo`, s.x - 58, s.x + 58, s.y - 120, s.y - 78];
+                })
             ];
             for (const [id, x1, x2, y1, y2] of checkBoxes) {
                 const ox1 = Math.max(x1, cx - halfW);
@@ -303,6 +327,103 @@ describe('world spatial, physics, visual-sign, depth & wire invariants', () => {
                 const effectiveTop = key === 'museum_pedestal' ? 86 : f.drawH;
                 expect(Math.abs(f.labelAnchorY), `${key}.labelAnchorY out of bounds`).toBeLessThanOrEqual(effectiveTop + 24);
             }
+        }
+    });
+
+    it('keeps 3-cabinet North-wall Arcade row overlap-free, outside dancefloor, and cleanly interactive', () => {
+        const cabs = (['snake', 'breaker', 'coin'] as const).map((id) => ({
+            id,
+            ...ARCADE_CABINETS[id],
+            s: gridToScreen(ARCADE_CABINETS[id].x, ARCADE_CABINETS[id].y, 0, 0, 0, 0, 0),
+            app: gridToScreen(ARCADE_CABINETS[id].approach.x, ARCADE_CABINETS[id].approach.y, 0, 0, 0, 0, 0)
+        }));
+        const spR = gridToScreen(14.5, 1.5, 0, 0, 0, 0, 0);
+        const spRBox = { x1: spR.x - 20, x2: spR.x + 20, y1: spR.y + 10 - 78, y2: spR.y + 10 };
+
+        for (const c of cabs) {
+            expect(isPointOnDancefloor(c.approach.x, c.approach.y), `${c.id} approach inside dancefloor`).toBe(false);
+            expect(findNearestArcadeCabinet(c.approach.x, c.approach.y)).toBe(c.id);
+            expect(
+                getDistanceToStation(CASINO_STATIONS.arcade, c.approach.x, c.approach.y),
+                `${c.id} approach outside [E] prompt radius`
+            ).toBeLessThanOrEqual(CASINO_STATIONS.arcade.interactRadius);
+
+            // Compact 42px holo band [-120..-78] clear of club-speaker-r
+            const holo = { x1: c.s.x - 58, x2: c.s.x + 58, y1: c.s.y - 120, y2: c.s.y - 78 };
+            const ovX = Math.max(0, Math.min(holo.x2, spRBox.x2) - Math.max(holo.x1, spRBox.x1));
+            const ovY = Math.max(0, Math.min(holo.y2, spRBox.y2) - Math.max(holo.y1, spRBox.y1));
+            expect(ovX * ovY, `${c.id} holo overlaps club-speaker-r`).toBe(0);
+        }
+
+        // Pairwise zero overlap on sprites & holograms at max ±2px bob
+        for (let i = 0; i < cabs.length; i++) {
+            for (let j = i + 1; j < cabs.length; j++) {
+                const a = cabs[i];
+                const b = cabs[j];
+                const aSp = { x1: a.s.x - 24, x2: a.s.x + 24, y1: a.s.y - 70, y2: a.s.y + 12 };
+                const bSp = { x1: b.s.x - 24, x2: b.s.x + 24, y1: b.s.y - 70, y2: b.s.y + 12 };
+                const spOv =
+                    Math.max(0, Math.min(aSp.x2, bSp.x2) - Math.max(aSp.x1, bSp.x1)) *
+                    Math.max(0, Math.min(aSp.y2, bSp.y2) - Math.max(aSp.y1, bSp.y1));
+                expect(spOv, `${a.id} sprite overlaps ${b.id}`).toBe(0);
+
+                const aH = { x1: a.s.x - 58, x2: a.s.x + 58, y1: a.s.y - 120, y2: a.s.y - 78 };
+                const bH = { x1: b.s.x - 58, x2: b.s.x + 58, y1: b.s.y - 120, y2: b.s.y - 78 };
+                const hOv =
+                    Math.max(0, Math.min(aH.x2, bH.x2) - Math.max(aH.x1, bH.x1)) *
+                    Math.max(0, Math.min(aH.y2, bH.y2) - Math.max(aH.y1, bH.y1));
+                expect(hOv, `${a.id} holo overlaps ${b.id}`).toBe(0);
+            }
+        }
+    });
+
+    it('enforces Atlas v2 exact 2x Retina packing, even CSS dims, >=4px gutters, and arcade_cabinet_3', () => {
+        expect(atlasManifest.version).toBe(2);
+        expect(atlasManifest.pixelRatio).toBe(2);
+        expect(atlasManifest.width).toBe(1024);
+        expect(atlasManifest.height).toBeLessThanOrEqual(1024);
+        expect(atlasManifest.pad).toBeGreaterThanOrEqual(4);
+        expect(atlasRaw.arcade_cabinet_3).toBeTruthy();
+
+        const entries = Object.entries(atlasRaw);
+        expect(entries.length).toBe(51);
+        for (const [k, f] of entries) {
+            expect(f.w, `${k}.w !== drawW*2`).toBe(f.drawW * 2);
+            expect(f.h, `${k}.h !== drawH*2`).toBe(f.drawH * 2);
+            expect(f.drawW % 2, `${k}.drawW not even`).toBe(0);
+            expect(f.drawH % 2, `${k}.drawH not even`).toBe(0);
+        }
+
+        const pad = atlasManifest.pad ?? 4;
+        for (let i = 0; i < entries.length; i++) {
+            for (let j = i + 1; j < entries.length; j++) {
+                const [ka, a] = entries[i];
+                const [kb, b] = entries[j];
+                const sepX = a.x + a.w + pad <= b.x || b.x + b.w + pad <= a.x;
+                const sepY = a.y + a.h + pad <= b.y || b.y + b.h + pad <= a.y;
+                expect(sepX || sepY, `atlas gutter violation between ${ka} and ${kb}`).toBe(true);
+            }
+        }
+    });
+
+    it('projects F1 isometric floor points, Wall-Foot AO edges, and caps HiDPI StaticFloorCache <= 4096px', () => {
+        expect(isoTilePoint(0, 0, 0, 0)).toEqual({ x: 0, y: -16 });
+        expect(isoTilePoint(0, 0, 1, 0)).toEqual({ x: 32, y: 0 });
+        expect(isoTilePoint(0, 0, 0, 1)).toEqual({ x: -32, y: 0 });
+        expect(isoTilePoint(0, 0, 1, 1)).toEqual({ x: 0, y: 16 });
+
+        const nAo = getWallFootAoQuad('north', 100, 100, 0);
+        expect(nAo[0]).toEqual({ x: 100, y: 84 });
+        expect(nAo[1]).toEqual({ x: 132, y: 100 });
+
+        const wAo = getWallFootAoQuad('west', 100, 100, 0);
+        expect(wAo[0]).toEqual({ x: 68, y: 100 });
+        expect(wAo[1]).toEqual({ x: 100, y: 84 });
+
+        for (const zone of ['casino', 'forest', 'museum'] as WorldZone[]) {
+            const dims = computeStaticFloorDimensions(zone, 2);
+            expect(dims.pixelWidth).toBeLessThanOrEqual(4096);
+            expect(dims.pixelHeight).toBeLessThanOrEqual(4096);
         }
     });
 });

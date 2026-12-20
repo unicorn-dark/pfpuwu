@@ -171,6 +171,15 @@ function buildZoneBackdrop(zone: WorldZone, width: number, height: number): HTML
     return c;
 }
 
+export function disposeBackdropCache(): void {
+    if (backdropCanvas) {
+        backdropCanvas.width = 0;
+        backdropCanvas.height = 0;
+        backdropCanvas = null;
+    }
+    backdropKey = '';
+}
+
 export function drawCachedBackdrop(
     ctx: CanvasRenderingContext2D,
     zone: WorldZone,
@@ -183,7 +192,10 @@ export function drawCachedBackdrop(
         backdropKey = key;
     }
     if (backdropCanvas) {
-        ctx.drawImage(backdropCanvas, 0, 0);
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(backdropCanvas, 0, 0, width, height);
+        ctx.restore();
     }
 }
 
