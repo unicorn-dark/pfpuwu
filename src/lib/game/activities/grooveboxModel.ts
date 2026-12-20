@@ -803,31 +803,396 @@ function isValidB64Url(s: unknown, expectedLen: number): s is string {
     return true;
 }
 
+function isStrictFiniteNumber(v: unknown): v is number {
+    return typeof v === 'number' && Number.isFinite(v);
+}
+
+function normZero(n: number): number {
+    return Object.is(n, -0) ? 0 : n;
+}
+
+/** Strips C0/C1 control chars, bidi overrides, zero-width chars, quotes, and backslashes. */
+export function stripUnsafeNameChars(raw: string): string {
+    return raw
+        .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF"\\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/** Codepoint-safe UTF-8 byte slicer (never splits surrogate pairs or multibyte emoji). */
+export function sliceUtf8Bytes(str: string, maxBytes: number): string {
+    if (maxBytes <= 0 || !str) return '';
+    const enc = new TextEncoder();
+    let out = '';
+    let used = 0;
+    for (const cp of str) {
+        const len = enc.encode(cp).length;
+        if (used + len > maxBytes) break;
+        out += cp;
+        used += len;
+    }
+    return out;
+}
+
+export interface GrooveboxSnap2Input {
+    bankIndex: number; // 0..7
+    name: string;
+    bpm: number; // 60..200
+    kit: GrooveboxKitId;
+    scaleId: GrooveboxScaleId;
+    muteMask: number; // 7-bit mask (solo already baked in)
+    bar: number; // monotonic bar counter
+    step: number; // target step 0..15
+    octaveOffset: number; // -1..1
+    knobs: readonly [number, number, number, number, number, number, number, number]; // 8 global knobs 0..100
+    drums: Record<GrooveboxDrumTrackId, readonly DrumStepVal[]>; // 16 steps each
+    bass: readonly MelodicStep[]; // 16 steps
+    lead: readonly MelodicStep[]; // 16 steps
+    chord: readonly MelodicStep[]; // 16 steps
+    trackVol: readonly [number, number, number, number, number, number, number]; // 0..100 (quantized 0..15 on wire)
+    trackPan: readonly [number, number, number, number, number, number, number]; // -100..100 (quantized 0..15 on wire)
+    dubSend: readonly [number, number, number, number, number, number, number]; // 0..100 (quantized 0..3 on wire)
+    revSend: readonly [number, number, number, number, number, number, number]; // 0..100 (quantized 0..3 on wire)
+}
+
+/** Compact v2 single-active-pattern live wire snapshot (<= 345B worst-case JSON). */
+export interface GrooveboxWireSnap2 {
+    v: 2;
+    i: number; // bank index 0..7
+    n: string; // sanitized UTF-8 name <= 24B
+    t: number; // bpm 60..200
+    k: number; // kit 0..4
+    a: number; // scale 0..4
+    m: number; // 7-bit mute mask (solo baked in)
+    r: number; // monotonic bar counter
+    st: number; // target step 0..15
+    o: number; // octaveOffset 0..2 (shifted +1 from -1..1)
+    p: string; // 95 b64url chars: kn(10) + d(22) + b(16) + l(16) + c(16) + vp(10) + sr(5)
+}
+
+const SNAP2_BPM_MIN = 60;
+const SNAP2_BPM_MAX = 200;
+const SNAP2_PACK_LEN = 95;
+
+function packBitsToB64Url(bits: number[], outLen: number): string {
+    let out = '';
+    const totalChars = outLen;
+    for (let c = 0; c < totalChars; c++) {
+        let v = 0;
+        const base = c * 6;
+        for (let b = 0; b < 6; b++) {
+            v = (v << 1) | (bits[base + b] ? 1 : 0);
+        }
+        out += B64URL[v];
+    }
+    return out;
+}
+
+function unpackBitsFromB64Url(str: string): number[] | null {
+    const bits: number[] = [];
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code >= 128) return null;
+        const v = B64URL_REV[code];
+        if (v < 0) return null;
+        for (let b = 5; b >= 0; b--) {
+            bits.push((v >> b) & 1);
+        }
+    }
+    return bits;
+}
+
+function pushBits(bits: number[], val: number, width: number): void {
+    for (let b = width - 1; b >= 0; b--) {
+        bits.push((val >> b) & 1);
+    }
+}
+
+function readBits(bits: number[], offset: number, width: number): number {
+    let v = 0;
+    for (let i = 0; i < width; i++) {
+        v = (v << 1) | (bits[offset + i] ? 1 : 0);
+    }
+    return v;
+}
+
+function encodeMelodic16ToB64(steps: readonly MelodicStep[]): string {
+    let out = '';
+    for (let i = 0; i < GROOVEBOX_STEPS_PER_BANK; i++) {
+        const s = steps[i];
+        if (!s || !s.on) {
+            out += B64URL[0];
+        } else {
+            const deg = clampInt(s.degree, 0, MAX_DEGREE);
+            const code = 1 + deg + (s.accent ? 15 : 0) + (s.slide ? 30 : 0);
+            out += B64URL[code & 63];
+        }
+    }
+    return out;
+}
+
+function decodeMelodic16FromB64(str: string): MelodicStep[] | null {
+    if (str.length !== GROOVEBOX_STEPS_PER_BANK) return null;
+    const out: MelodicStep[] = [];
+    for (let i = 0; i < GROOVEBOX_STEPS_PER_BANK; i++) {
+        const code = str.charCodeAt(i);
+        if (code >= 128) return null;
+        const v = B64URL_REV[code];
+        if (v < 0) return null;
+        if (v === 0 || v > 60) {
+            out.push(restStep());
+        } else {
+            const n = v - 1;
+            const slide = n >= 30;
+            const rem1 = slide ? n - 30 : n;
+            const accent = rem1 >= 15;
+            const degree = accent ? rem1 - 15 : rem1;
+            out.push({
+                on: true,
+                degree: clampInt(degree, 0, MAX_DEGREE),
+                accent,
+                slide
+            });
+        }
+    }
+    return out;
+}
+
+export function encodeGrooveboxSnap2(input: GrooveboxSnap2Input): GrooveboxWireSnap2 {
+    const knBits: number[] = [];
+    for (let i = 0; i < 8; i++) {
+        pushBits(knBits, clampInt(input.knobs[i] ?? 0, 0, 100), 7);
+    }
+    const knStr = packBitsToB64Url(knBits, 10);
+
+    const dBits: number[] = [];
+    for (const tr of GROOVEBOX_DRUM_TRACKS) {
+        const row = input.drums[tr];
+        for (let i = 0; i < GROOVEBOX_STEPS_PER_BANK; i++) {
+            pushBits(dBits, Math.min(2, Math.max(0, (row[i] ?? 0) | 0)), 2);
+        }
+    }
+    const dStr = packBitsToB64Url(dBits, 22);
+
+    const bStr = encodeMelodic16ToB64(input.bass);
+    const lStr = encodeMelodic16ToB64(input.lead);
+    const cStr = encodeMelodic16ToB64(input.chord);
+
+    const vpBits: number[] = [];
+    for (let i = 0; i < 7; i++) {
+        const v4 = clampInt(Math.round(((input.trackVol[i] ?? 80) / 100) * 15), 0, 15);
+        const p4 = clampInt(Math.round((((input.trackPan[i] ?? 0) + 100) / 200) * 15), 0, 15);
+        pushBits(vpBits, v4, 4);
+        pushBits(vpBits, p4, 4);
+    }
+    const vpStr = packBitsToB64Url(vpBits, 10);
+
+    const srBits: number[] = [];
+    for (let i = 0; i < 7; i++) {
+        const dub2 = clampInt(Math.round(((input.dubSend[i] ?? 0) / 100) * 3), 0, 3);
+        const rev2 = clampInt(Math.round(((input.revSend[i] ?? 0) / 100) * 3), 0, 3);
+        pushBits(srBits, dub2, 2);
+        pushBits(srBits, rev2, 2);
+    }
+    const srStr = packBitsToB64Url(srBits, 5);
+
+    const cleanName = sliceUtf8Bytes(stripUnsafeNameChars(input.name || 'Pattern'), 24) || 'Pattern';
+
+    return {
+        v: 2,
+        i: clampInt(input.bankIndex, 0, 7),
+        n: cleanName,
+        t: clampInt(input.bpm, SNAP2_BPM_MIN, SNAP2_BPM_MAX),
+        k: getKitIndex(input.kit),
+        a: clampInt(input.scaleId, 0, GROOVEBOX_SCALES.length - 1),
+        m: normZero((input.muteMask | 0) & 0x7f),
+        r: clampInt(input.bar, 0, 999999),
+        st: clampInt(input.step, 0, 15),
+        o: clampInt(input.octaveOffset, -1, 1) + 1,
+        p: knStr + dStr + bStr + lStr + cStr + vpStr + srStr
+    };
+}
+
+export function sanitizeGrooveboxSnap2(raw: unknown): GrooveboxWireSnap2 | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (obj.v !== 2) return null;
+    if (!isValidB64Url(obj.p, SNAP2_PACK_LEN)) return null;
+    if (
+        !isStrictFiniteNumber(obj.i) ||
+        !isStrictFiniteNumber(obj.t) ||
+        !isStrictFiniteNumber(obj.k) ||
+        !isStrictFiniteNumber(obj.a) ||
+        !isStrictFiniteNumber(obj.m) ||
+        !isStrictFiniteNumber(obj.r) ||
+        !isStrictFiniteNumber(obj.st) ||
+        !isStrictFiniteNumber(obj.o)
+    ) {
+        return null;
+    }
+    const rawName = typeof obj.n === 'string' ? obj.n : 'Pattern';
+    const cleanName = sliceUtf8Bytes(stripUnsafeNameChars(rawName), 24) || 'Pattern';
+    return {
+        v: 2,
+        i: normZero(clampInt(obj.i, 0, 7)),
+        n: cleanName,
+        t: normZero(clampInt(obj.t, SNAP2_BPM_MIN, SNAP2_BPM_MAX)),
+        k: normZero(clampInt(obj.k, 0, GROOVEBOX_KITS.length - 1)),
+        a: normZero(clampInt(obj.a, 0, GROOVEBOX_SCALES.length - 1)),
+        m: normZero(clampInt(obj.m, 0, 0x7f)),
+        r: normZero(clampInt(obj.r, 0, 999999)),
+        st: normZero(clampInt(obj.st, 0, 15)),
+        o: normZero(clampInt(obj.o, 0, 2)),
+        p: obj.p
+    };
+}
+
+export function decodeGrooveboxSnap2(raw: unknown): GrooveboxSnap2Input | null {
+    const clean = sanitizeGrooveboxSnap2(raw);
+    if (!clean) return null;
+
+    const knBits = unpackBitsFromB64Url(clean.p.slice(0, 10));
+    const dBits = unpackBitsFromB64Url(clean.p.slice(10, 32));
+    const bass = decodeMelodic16FromB64(clean.p.slice(32, 48));
+    const lead = decodeMelodic16FromB64(clean.p.slice(48, 64));
+    const chord = decodeMelodic16FromB64(clean.p.slice(64, 80));
+    const vpBits = unpackBitsFromB64Url(clean.p.slice(80, 90));
+    const srBits = unpackBitsFromB64Url(clean.p.slice(90, 95));
+    if (!knBits || !dBits || !bass || !lead || !chord || !vpBits || !srBits) return null;
+
+    const knobs: number[] = [];
+    for (let i = 0; i < 8; i++) {
+        knobs.push(Math.min(100, readBits(knBits, i * 7, 7)));
+    }
+
+    const drums: Record<GrooveboxDrumTrackId, DrumStepVal[]> = {
+        bd: [],
+        sd: [],
+        hh: [],
+        cp: []
+    };
+    let cur = 0;
+    for (const tr of GROOVEBOX_DRUM_TRACKS) {
+        for (let i = 0; i < GROOVEBOX_STEPS_PER_BANK; i++) {
+            drums[tr].push(Math.min(2, readBits(dBits, cur, 2)) as DrumStepVal);
+            cur += 2;
+        }
+    }
+
+    const trackVol: number[] = [];
+    const trackPan: number[] = [];
+    for (let i = 0; i < 7; i++) {
+        trackVol.push(Math.round((readBits(vpBits, i * 8, 4) / 15) * 100));
+        trackPan.push(Math.round((readBits(vpBits, i * 8 + 4, 4) / 15) * 200 - 100));
+    }
+
+    const dubSend: number[] = [];
+    const revSend: number[] = [];
+    for (let i = 0; i < 7; i++) {
+        dubSend.push(Math.round((readBits(srBits, i * 4, 2) / 3) * 100));
+        revSend.push(Math.round((readBits(srBits, i * 4 + 2, 2) / 3) * 100));
+    }
+
+    return {
+        bankIndex: clean.i,
+        name: clean.n,
+        bpm: clean.t,
+        kit: getKitByIndex(clean.k),
+        scaleId: clean.a as GrooveboxScaleId,
+        muteMask: clean.m,
+        bar: clean.r,
+        step: clean.st,
+        octaveOffset: clean.o - 1,
+        knobs: knobs as unknown as GrooveboxSnap2Input['knobs'],
+        drums,
+        bass,
+        lead,
+        chord,
+        trackVol: trackVol as unknown as GrooveboxSnap2Input['trackVol'],
+        trackPan: trackPan as unknown as GrooveboxSnap2Input['trackPan'],
+        dubSend: dubSend as unknown as GrooveboxSnap2Input['dubSend'],
+        revSend: revSend as unknown as GrooveboxSnap2Input['revSend']
+    };
+}
+
+export function v1PatternToSnap2(
+    pat: GrooveboxPattern,
+    bank: 0 | 1,
+    bar = 0,
+    step = 0
+): GrooveboxWireSnap2 {
+    const start = bank * GROOVEBOX_STEPS_PER_BANK;
+    const end = start + GROOVEBOX_STEPS_PER_BANK;
+    const emptyChord = Array.from({ length: GROOVEBOX_STEPS_PER_BANK }, () => restStep());
+    return encodeGrooveboxSnap2({
+        bankIndex: bank,
+        name: pat.name || 'Pattern',
+        bpm: pat.bpm,
+        kit: pat.kit,
+        scaleId: pat.scaleId,
+        muteMask: pat.muteMask & 0x3f,
+        bar,
+        step,
+        octaveOffset: 0,
+        knobs: [pat.knobs.cutoff, pat.knobs.reso, pat.knobs.decay, pat.knobs.swing, 25, 18, 50, 35],
+        drums: {
+            bd: pat.drums.bd.slice(start, end),
+            sd: pat.drums.sd.slice(start, end),
+            hh: pat.drums.hh.slice(start, end),
+            cp: pat.drums.cp.slice(start, end)
+        },
+        bass: pat.bass.slice(start, end),
+        lead: pat.lead.slice(start, end),
+        chord: emptyChord,
+        trackVol: [90, 82, 72, 78, 86, 76, 60],
+        trackPan: [0, 0, 12, -12, 0, 18, -18],
+        dubSend: [0, 10, 18, 28, 12, 34, 24],
+        revSend: [0, 14, 10, 22, 6, 30, 42]
+    });
+}
+
 export function sanitizeGrooveboxSnapshot(raw: unknown): GrooveboxWireSnapshot | null {
-    if (!raw || typeof raw !== 'object') return null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const obj = raw as Record<string, unknown>;
     if (obj.v !== 1) return null;
     if (!isValidB64Url(obj.d, DRUM_WIRE_LEN)) return null;
     if (!isValidB64Url(obj.b, MEL_WIRE_LEN)) return null;
     if (!isValidB64Url(obj.l, MEL_WIRE_LEN)) return null;
     if (!Array.isArray(obj.kn) || obj.kn.length !== 4) return null;
+    if (
+        !isStrictFiniteNumber(obj.bpm) ||
+        !isStrictFiniteNumber(obj.k) ||
+        !isStrictFiniteNumber(obj.sc) ||
+        !isStrictFiniteNumber(obj.ch) ||
+        !isStrictFiniteNumber(obj.m)
+    ) {
+        return null;
+    }
+    const knRaw = obj.kn as unknown[];
+    if (
+        !isStrictFiniteNumber(knRaw[0]) ||
+        !isStrictFiniteNumber(knRaw[1]) ||
+        !isStrictFiniteNumber(knRaw[2]) ||
+        !isStrictFiniteNumber(knRaw[3])
+    ) {
+        return null;
+    }
 
     const p = typeof obj.p === 'string' ? obj.p.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'custom' : 'custom';
-    const knRaw = obj.kn as unknown[];
 
     return {
         v: 1,
         p,
-        bpm: clampInt(Number(obj.bpm), GROOVEBOX_MIN_BPM, GROOVEBOX_MAX_BPM),
-        k: clampInt(Number(obj.k), 0, GROOVEBOX_KITS.length - 1),
-        sc: clampInt(Number(obj.sc), 0, GROOVEBOX_SCALES.length - 1),
-        ch: clampInt(Number(obj.ch), 0, GROOVEBOX_CHAIN_MODES.length - 1),
-        m: clampInt(Number(obj.m), 0, 0x3f),
+        bpm: normZero(clampInt(obj.bpm, GROOVEBOX_MIN_BPM, GROOVEBOX_MAX_BPM)),
+        k: normZero(clampInt(obj.k, 0, GROOVEBOX_KITS.length - 1)),
+        sc: normZero(clampInt(obj.sc, 0, GROOVEBOX_SCALES.length - 1)),
+        ch: normZero(clampInt(obj.ch, 0, GROOVEBOX_CHAIN_MODES.length - 1)),
+        m: normZero(clampInt(obj.m, 0, 0x3f)),
         kn: [
-            clampInt(Number(knRaw[0]), 0, 100),
-            clampInt(Number(knRaw[1]), 0, 100),
-            clampInt(Number(knRaw[2]), 0, 100),
-            clampInt(Number(knRaw[3]), 0, 100)
+            normZero(clampInt(knRaw[0], 0, 100)),
+            normZero(clampInt(knRaw[1], 0, 100)),
+            normZero(clampInt(knRaw[2], 0, 100)),
+            normZero(clampInt(knRaw[3], 0, 100))
         ],
         d: obj.d,
         b: obj.b,

@@ -125,6 +125,8 @@
         ClubMusicController,
         type ClubControllerView
     } from "$lib/game/audio/clubMusicController";
+    import { SynthStudioController } from "$lib/game/audio/synthStudioController";
+    import { upgradeV1ToV2 } from "$lib/game/activities/grooveboxProjectV2";
     import {
         CLUB_HYPE_EMOJIS,
         DJ_TIP_AMOUNT,
@@ -247,31 +249,85 @@
         groovebox: pocketGroovebox,
         audioHub
     });
+    const studioController = new SynthStudioController();
+    musicController.setLiveSnap2Provider((bar, step) => studioController.getCurrentSnap2(bar, step));
+    studioController.setSyncCallback((v1, snap2, kind) => {
+        pocketGroovebox.setV2Project(studioController.getProject());
+        musicController.updatePattern(v1, kind);
+        if (musicController.getView().cueMode === "live" && musicController.amILeaseHolder()) {
+            musicController.sendSnap2Now(snap2);
+        }
+    });
+
+    let SynthStudioModalComp = $state<any>(null);
+    let isLoadingSynthStudio = $state(false);
+    let synthStudioLoadFailed = $state(false);
+    let synthStudioLoadGen = 0;
+    async function ensureSynthStudioLoaded() {
+        if (SynthStudioModalComp || isLoadingSynthStudio) return;
+        const myGen = ++synthStudioLoadGen;
+        isLoadingSynthStudio = true;
+        synthStudioLoadFailed = false;
+        try {
+            const mod = await import("./SynthStudioModal.svelte");
+            if (myGen === synthStudioLoadGen) {
+                SynthStudioModalComp = mod.default;
+            }
+        } catch {
+            if (myGen === synthStudioLoadGen) {
+                synthStudioLoadFailed = true;
+                showToast("⚠ Failed to load Synth Studio — click Retry.", 4000);
+            }
+        } finally {
+            if (myGen === synthStudioLoadGen) {
+                isLoadingSynthStudio = false;
+            }
+        }
+    }
+
+    function openSynthStudio() {
+        for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+        const curView = musicController.getView();
+        // Seed Studio from live groovebox or current Dock pattern only when clean
+        if (!studioController.getView().dirty && curView.localCuePattern) {
+            studioController.loadProject(upgradeV1ToV2(curView.localCuePattern, studioController.getProject().id), false);
+        }
+        musicController.openSynthStudio();
+        void ensureSynthStudioLoaded();
+    }
+
+    function handleStudioTogglePlay(songMode: boolean) {
+        audioHub.unlock();
+        musicController.toggleStudioPlay(() => {
+            pocketGroovebox.startV2(
+                studioController.getProject(),
+                studioController.getView().playingPatternIdx,
+                songMode
+            );
+        });
+    }
+
     let musicView = $state<ClubControllerView>(musicController.getView());
-    const synthKeysArmed = $derived(musicView.uiMode === "synth_dock");
+    const synthKeysArmed = $derived(
+        musicView.uiMode === "synth_dock" || musicView.uiMode === "synth_studio"
+    );
+
+    $effect(() => {
+        if (synthKeysArmed) {
+            voiceManager?.stopTransmitting();
+        }
+    });
 
     function autoMinimizeSynthIfOpen() {
-        if (musicView.uiMode === "synth_dock") {
+        if (musicView.uiMode === "synth_dock" || musicView.uiMode === "synth_studio") {
             musicController.minimizeSynth();
         }
     }
 
     function ensureWorldMusicStarted() {
-        if (!isMusicPlaying) return;
-        if (clubAudio.isPlaying() || pocketGroovebox.isPlaying()) return;
-        if (musicView.zone !== "casino") {
-            audioHub.unlock();
-            clubAudio.playTrack(currentTrackId);
-            return;
-        }
-        if (musicView.roomState.sourceMode === "groovebox" && musicView.roomState.grooveboxPattern) {
-            audioHub.unlock();
-            pocketGroovebox.start(musicView.roomState.grooveboxPattern);
-            return;
-        }
-        if (!$userProfile) return;
-        audioHub.unlock();
-        clubAudio.playTrack(currentTrackId);
+        musicController.ensureWorldMusicStarted(
+            currentZone !== "casino" ? currentTrackId : undefined
+        );
     }
 
     let canvasElement: HTMLCanvasElement | null = $state(null);
@@ -983,23 +1039,10 @@
     }
 
     function handleClubTogglePlay() {
-        const nextPlaying = !isMusicPlaying;
-        isMusicPlaying = nextPlaying;
-        audioHub.setMusicMuted(!nextPlaying);
-        clubAudio.setMusicMute(!nextPlaying);
-        if (!nextPlaying) {
-            pocketGroovebox.stop();
-            clubAudio.stop();
-            return;
-        }
         audioHub.unlock();
-        if (currentZone !== "casino") {
-            clubAudio.playTrack(currentTrackId);
-        } else if (musicView.roomState.sourceMode === "groovebox" && musicView.roomState.grooveboxPattern) {
-            pocketGroovebox.start(musicView.roomState.grooveboxPattern);
-        } else {
-            clubAudio.playTrack(musicView.roomState.trackId || currentTrackId);
-        }
+        musicController.toggleWorldMusic(
+            currentZone !== "casino" ? currentTrackId : undefined
+        );
     }
 
     function handleClubEnqueueTrack(trackId: number) {
@@ -1275,6 +1318,7 @@
     }
 
     function stopAuthenticatedWorldSession() {
+        musicController.closeUi();
         musicController.releaseLease();
         musicController.setNetwork(null);
         musicController.setIdentity("", "guest", true);
@@ -1613,8 +1657,8 @@
                 );
             }
         };
-        networkManager.onDJTrackChanged = (trackId, djUser) => {
-            musicController.handleRemoteDjTrack(trackId, djUser);
+        networkManager.onDJTrackChanged = (trackId, djUser, meta) => {
+            musicController.handleRemoteDjTrack(trackId, djUser, meta);
             const tr = DJ_TRACKS.find((t) => t.id === trackId);
             showToast(`🪩 DJ @${djUser} dropped [${tr?.genre || "Club"}] ${tr?.title || ""}!`, 4500);
         };
@@ -2025,11 +2069,6 @@
             showAtlasModal = !showAtlasModal;
             return;
         }
-        if (showAtlasModal && e.code === "Escape") {
-            e.preventDefault();
-            showAtlasModal = false;
-            return;
-        }
 
         // If Firefly Net Catcher Modal is open, route arrow/WASD keys to aim the net and Space/Enter to swing!
         if (showFireflyCatcherModal) {
@@ -2058,6 +2097,12 @@
         // Arcade / DJ Deck / PO-98 Dock manage their own keyboard loops
         if (showArcadeModal || showDJModal || synthKeysArmed) {
             for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
+            return;
+        }
+
+        if (showAtlasModal && e.code === "Escape" && openCasinoTable === null && openParkStation === null) {
+            e.preventDefault();
+            showAtlasModal = false;
             return;
         }
 
@@ -2188,8 +2233,20 @@
 
     function switchWorldZone(targetZone: WorldZone, spawnX: number, spawnY: number, notice?: string) {
         const prevZone = sim.zone;
-        // Release DJ lease BEFORE networkManager leaves Casino channel!
-        musicController.setZone(targetZone);
+        const roomTrack = musicView.roomState.trackId;
+        const nextTrackId =
+            targetZone === "forest"
+                ? 11
+                : targetZone === "museum"
+                  ? 10
+                  : roomTrack >= 9 || currentTrackId >= 9
+                    ? roomTrack < 9
+                        ? roomTrack
+                        : 5
+                    : currentTrackId;
+        currentTrackId = nextTrackId;
+        // Release DJ lease & switch audio via musicController BEFORE networkManager leaves Casino channel!
+        musicController.setZone(targetZone, nextTrackId);
 
         const resolved = resolveMoveWithSliding(spawnX, spawnY, 0, 0, PLAYER_COLLISION_RADIUS, targetZone);
         sim.setZoneAndSpawn(targetZone, resolved.x, resolved.y, canvasWidth, canvasHeight);
@@ -2210,31 +2267,15 @@
         }
 
         if (targetZone === "forest") {
-            currentTrackId = 11;
-            if (isMusicPlaying) clubAudio.playTrack(11);
             showDistrictRibbon("🌸 Sakura Park");
             if (notice) showToast(notice, 3500);
         } else if (targetZone === "museum") {
-            currentTrackId = 10;
-            if (isMusicPlaying) clubAudio.playTrack(10);
             loadMuseumState(myUsername).then((mState) => {
                 museumState = mState;
             });
             showDistrictRibbon("🏛️ Grand Art Museum");
             if (notice) showToast(notice, 3500);
         } else {
-            const roomTrack = musicView.roomState.trackId;
-            if (roomTrack >= 9 || currentTrackId >= 9) currentTrackId = roomTrack < 9 ? roomTrack : 5;
-            if (isMusicPlaying) {
-                if (musicView.roomState.sourceMode === "groovebox" && musicView.roomState.grooveboxPattern) {
-                    clubAudio.stop();
-                    audioHub.setDjFilter(0);
-                    pocketGroovebox.start(musicView.roomState.grooveboxPattern);
-                } else {
-                    pocketGroovebox.stop();
-                    clubAudio.playTrack(currentTrackId);
-                }
-            }
             showDistrictRibbon("🎲 High Roller Casino");
             if (notice) showToast(notice, 3000);
         }
@@ -4238,7 +4279,8 @@
             showArcadeModal ||
             showDJModal ||
             showGraffitiModal ||
-            showAtlasModal;
+            showAtlasModal ||
+            musicView.uiMode === "synth_studio";
         const hidden =
             isMinimized ||
             isOpaqueStageOpen ||
@@ -5145,14 +5187,23 @@
                                     class="win98-btn hub-tile-btn"
                                     onclick={() => {
                                         closeAllHudPopovers();
-                                        if (sim.zone !== "casino") {
-                                            teleportTo(12.0, 4.5, "Club Neon", "casino");
-                                        }
                                         openDjOrSynthUi(true);
                                     }}
                                 >
                                     <span>🎛️</span>
                                     <strong>PO-98</strong>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="win98-btn hub-tile-btn"
+                                    onclick={() => {
+                                        closeAllHudPopovers();
+                                        openSynthStudio();
+                                    }}
+                                    title="Open Synth Studio"
+                                >
+                                    <span>🎹</span>
+                                    <strong>Studio</strong>
                                 </button>
                                 <button
                                     type="button"
@@ -5274,11 +5325,11 @@
                     layoutVersion: p.layoutVersion
                 }))
             }
-            isDjLive={isMusicPlaying}
+            isDjLive={musicView.isRoomPlaying}
             openDojoPvpCount={openDojoPvpTables.length}
             museumExhibitCount={Object.keys(museumState.spots).length}
             isAtlasOpen={showAtlasModal}
-            isSuspended={isMinimized || openCasinoTable !== null || openParkStation !== null || showMuseumModal || showArcadeModal || showDJModal || showGraffitiModal}
+            isSuspended={isMinimized || openCasinoTable !== null || openParkStation !== null || showMuseumModal || showArcadeModal || showDJModal || showGraffitiModal || musicView.uiMode === "synth_studio"}
             onToggleAtlas={(open) => (showAtlasModal = open)}
             onSetZoom={setCameraZoom}
             onStepZoom={stepCameraZoom}
@@ -5518,8 +5569,8 @@
             </ParkStageModalComp>
         {/if}
 
-        <!-- Mobile Touch Virtual Joystick (hidden while PO-98 dock is expanded) -->
-        {#if musicView.uiMode !== "synth_dock"}
+        <!-- Mobile Touch Virtual Joystick (hidden while PO-98 dock or Studio is open) -->
+        {#if musicView.uiMode !== "synth_dock" && musicView.uiMode !== "synth_studio"}
         <div
             class="touch-joystick-zone"
             ontouchstart={handleJoystickStart}
@@ -5568,6 +5619,37 @@
         </button>
         {/if}
     </div>
+
+    {#if musicView.uiMode === "synth_mini"}
+        <PocketSynthDock
+            mode="mini"
+            pattern={musicView.cueMode === "live" && musicView.roomState.grooveboxPattern
+                ? musicView.roomState.grooveboxPattern
+                : musicView.localCuePattern}
+            isPlaying={musicView.isGrooveboxPlaying}
+            cueMode={musicView.cueMode}
+            activePunchFx={musicView.activePunchFx}
+            {activeDjUser}
+            isGuest={!$userProfile}
+            canGoLive={musicView.canGoLive}
+            bankQuantize={musicView.bankQuantize}
+            getPlayheadState={() => musicController.getPlayheadState()}
+            onPatternChange={(next, kind) => musicController.updatePattern(next, kind)}
+            onTogglePlay={() => musicController.toggleSynthPlay()}
+            onSelectBank={(bank, q) => musicController.selectPatternBank(bank, q)}
+            onQuantizeChange={(q) => musicController.setBankQuantize(q)}
+            onPunchFx={(fx) => musicController.setPunchFx(fx)}
+            onGoLive={handleSynthGoLive}
+            onStopLive={() => musicController.stopLive()}
+            onPreviewTrack={(tr, deg) => pocketGroovebox.previewTrack(tr, deg)}
+            onMinimize={() => musicController.minimizeSynth()}
+            onExpand={() => musicController.expandSynth()}
+            onOpenDeck={() => musicController.openDeck()}
+            onOpenStudio={openSynthStudio}
+            onClose={() => musicController.closeUi()}
+            onNotify={(msg) => showToast(msg, 2800)}
+        />
+    {/if}
 
     <!-- Compact Bottom Social Dock (34px, with 1-click Dance button!) -->
     <div class="mmo-action-bar">
@@ -6033,8 +6115,11 @@
             tempoRatio={djTempoRatio}
             isDancing={isDancingState}
             musicSource={musicView.sourceMode}
+            grooveboxTitle={musicView.roomState.grooveboxPattern?.name ?? "PO-98 Live"}
+            grooveboxBpm={musicView.roomState.grooveboxPattern?.bpm ?? 128}
             isGuest={!$userProfile}
             onOpenSynth={() => musicController.openSynthDock()}
+            onOpenStudio={openSynthStudio}
             onClose={() => musicController.closeUi()}
             onTogglePlay={handleClubTogglePlay}
             onDropTrack={handleClubDropTrack}
@@ -6059,21 +6144,24 @@
     {/if}
 
     <!-- Bottom-Docked PO-98 Pocket Synth / Drum Machine (Live Dancefloor Visible!) -->
-    {#if musicView.uiMode === "synth_dock" || musicView.uiMode === "synth_mini"}
+    {#if musicView.uiMode === "synth_dock"}
         <PocketSynthDock
-            mode={musicView.uiMode === "synth_mini" ? "mini" : "dock"}
+            mode="dock"
             pattern={musicView.cueMode === "live" && musicView.roomState.grooveboxPattern
                 ? musicView.roomState.grooveboxPattern
                 : musicView.localCuePattern}
-            isPlaying={musicView.localPreviewPlaying || (musicView.roomState.sourceMode === "groovebox" && musicView.isPlaying)}
+            isPlaying={musicView.isGrooveboxPlaying}
             cueMode={musicView.cueMode}
             activePunchFx={musicView.activePunchFx}
             {activeDjUser}
             isGuest={!$userProfile}
             canGoLive={musicView.canGoLive}
+            bankQuantize={musicView.bankQuantize}
             getPlayheadState={() => musicController.getPlayheadState()}
             onPatternChange={(next, kind) => musicController.updatePattern(next, kind)}
             onTogglePlay={() => musicController.toggleSynthPlay()}
+            onSelectBank={(bank, q) => musicController.selectPatternBank(bank, q)}
+            onQuantizeChange={(q) => musicController.setBankQuantize(q)}
             onPunchFx={(fx) => musicController.setPunchFx(fx)}
             onGoLive={handleSynthGoLive}
             onStopLive={() => musicController.stopLive()}
@@ -6081,9 +6169,45 @@
             onMinimize={() => musicController.minimizeSynth()}
             onExpand={() => musicController.expandSynth()}
             onOpenDeck={() => musicController.openDeck()}
+            onOpenStudio={openSynthStudio}
             onClose={() => musicController.closeUi()}
             onNotify={(msg) => showToast(msg, 2800)}
         />
+    {/if}
+
+    <!-- Lazy-Loaded 3-Tab PO-98 Synth Studio (Volca Rack) -->
+    {#if musicView.uiMode === "synth_studio"}
+        {#if SynthStudioModalComp}
+            <SynthStudioModalComp
+                studio={studioController}
+                isPlaying={musicView.isGrooveboxPlaying}
+                cueMode={musicView.cueMode}
+                isGuest={!$userProfile}
+                canGoLive={musicView.canGoLive}
+                bankQuantize={musicView.bankQuantize}
+                getPlayheadState={() => musicController.getPlayheadState()}
+                onTogglePlay={handleStudioTogglePlay}
+                onPlayPattern={(idx: number, q: 'bar' | 'step16') => pocketGroovebox.requestBankJump(idx, q)}
+                onQuantizeChange={(q: 'bar' | 'step16') => musicController.setBankQuantize(q)}
+                onPreviewTrack={(tr: any, deg?: number) => pocketGroovebox.previewTrack(tr, deg)}
+                onGoLive={handleSynthGoLive}
+                onStopLive={() => musicController.stopLive()}
+                onDock={() => musicController.expandSynth()}
+                onClose={() => musicController.closeUi()}
+            />
+        {:else}
+            <div class="modal-overlay" data-sfx="none">
+                <div class="win98-window" style="padding:14px; text-align:center;">
+                    {#if synthStudioLoadFailed}
+                        <p>Failed to load Synth Studio.</p>
+                        <button type="button" class="win98-btn" onclick={() => ensureSynthStudioLoaded()}>Retry</button>
+                        <button type="button" class="win98-btn" onclick={() => musicController.expandSynth()}>Open Dock</button>
+                    {:else}
+                        <p>Loading PO-98 Synth Studio…</p>
+                    {/if}
+                </div>
+            </div>
+        {/if}
     {/if}
 
     <!-- Modal 5: 🦋 WILD FIREFLY NET CATCHER CHALLENGE -->

@@ -4,18 +4,23 @@ import {
     GROOVEBOX_MIN_BPM,
     GROOVEBOX_PRESETS,
     GROOVEBOX_TOTAL_STEPS,
+    decodeGrooveboxSnap2,
     decodeGrooveboxSnapshot,
     decodeShareCode,
+    encodeGrooveboxSnap2,
     encodeGrooveboxSnapshot,
     encodeShareCode,
     getGrooveboxPreset,
     mutatePattern,
+    sanitizeGrooveboxSnap2,
     sanitizeGrooveboxSnapshot,
+    sliceUtf8Bytes,
     type GrooveboxPattern
 } from '$lib/game/activities/grooveboxModel';
 import {
     ClubMusicController,
     DJ_LEASE_TTL_MS,
+    GB_BEAT_KEEPALIVE_MS,
     KNOB_THROTTLE_MS,
     STEP_COALESCE_MS,
     SYNC_REPLY_COALESCE_MS,
@@ -60,7 +65,14 @@ function createMockController(startNow = 100_000) {
         setPunchFx: vi.fn(),
         getBeatPosition: vi.fn(() => 4.25),
         syncPhase: vi.fn(),
-        getPlayheadState: vi.fn(() => ({ step: 0, bank: 0 as 0 | 1, playing: gbPlaying }))
+        getPlayheadState: vi.fn(() => ({
+            step: 0,
+            bank: 0 as 0 | 1,
+            patternIdx: 0,
+            queuedIdx: null,
+            songEntryIdx: 0,
+            playing: gbPlaying
+        }))
     };
 
     const hub: IAudioHubControl = {
@@ -364,7 +376,11 @@ describe('ClubMusicController state machine', () => {
         ctrl.dropDeckTrack(1, true);
         expect(ctrl.amILeaseHolder()).toBe(true);
         expect(ctrl.handleBarCompleted()).toBe(true);
-        expect(network.broadcastDJTrack).toHaveBeenLastCalledWith(4, 'alice');
+        expect(network.broadcastDJTrack).toHaveBeenLastCalledWith(
+            4,
+            'alice',
+            expect.objectContaining({ djId: 'u-a' })
+        );
 
         // Lease expires after 45s idle
         advanceNow(DJ_LEASE_TTL_MS + 10);
@@ -422,5 +438,130 @@ describe('ClubMusicController state machine', () => {
         expect(network.broadcastClubFx).toHaveBeenCalledWith(
             expect.objectContaining({ kind: 'dj_lease_release', djId: 'u1' })
         );
+    });
+
+    it('encodes gb_snap2 <= 345B worst-case with UTF-8 emoji name and rejects coerced v1 fields', () => {
+        const base = encodeGrooveboxSnapshot(getGrooveboxPreset('berlin_acid'));
+        expect(sanitizeGrooveboxSnapshot({ ...base, bpm: null })).toBeNull();
+        expect(sanitizeGrooveboxSnapshot({ ...base, m: '' })).toBeNull();
+        expect(sanitizeGrooveboxSnapshot({ ...base, k: false })).toBeNull();
+        expect(sanitizeGrooveboxSnapshot({ ...base, kn: [[], 10, 20, 30] })).toBeNull();
+
+        const emojiName = '🔥🎶🎛️🪩🎉💥✨🚀';
+        expect(new TextEncoder().encode(sliceUtf8Bytes(emojiName, 24)).length).toBeLessThanOrEqual(24);
+
+        const snap2 = encodeGrooveboxSnap2({
+            bankIndex: 7,
+            name: emojiName,
+            bpm: 200,
+            kit: 'phonk808',
+            scaleId: 4,
+            muteMask: 127,
+            bar: 999999,
+            step: 15,
+            octaveOffset: 1,
+            knobs: [100, 100, 100, 100, 100, 100, 100, 100],
+            drums: {
+                bd: Array.from({ length: 16 }, () => 2 as 0 | 1 | 2),
+                sd: Array.from({ length: 16 }, () => 1 as 0 | 1 | 2),
+                hh: Array.from({ length: 16 }, () => 2 as 0 | 1 | 2),
+                cp: Array.from({ length: 16 }, () => 1 as 0 | 1 | 2)
+            },
+            bass: Array.from({ length: 16 }, (_, i) => ({ on: true, degree: i % 15, accent: true, slide: true })),
+            lead: Array.from({ length: 16 }, (_, i) => ({ on: true, degree: i % 15, accent: false, slide: true })),
+            chord: Array.from({ length: 16 }, (_, i) => ({ on: true, degree: i % 15, accent: true, slide: false })),
+            trackVol: [100, 100, 100, 100, 100, 100, 100],
+            trackPan: [-100, 100, -50, 50, 0, 100, -100],
+            dubSend: [100, 100, 100, 100, 100, 100, 100],
+            revSend: [100, 100, 100, 100, 100, 100, 100]
+        });
+
+        const ev: ClubFxEvent = {
+            kind: 'gb_snap2',
+            djId: '12345678-1234-1234-1234-1234567890ab',
+            djUser: 'super_long_username_20',
+            ep: 999999,
+            ts: 1799999999999,
+            s: snap2
+        };
+        const byteLen = new TextEncoder().encode(JSON.stringify(ev)).length;
+        expect(byteLen).toBeLessThanOrEqual(345);
+
+        const decoded = decodeGrooveboxSnap2(snap2);
+        expect(decoded).not.toBeNull();
+        expect(decoded!.bankIndex).toBe(7);
+        expect(decoded!.bpm).toBe(200);
+        expect(decoded!.bar).toBe(999999);
+        expect(decoded!.step).toBe(15);
+        expect(decoded!.octaveOffset).toBe(1);
+        expect(sanitizeGrooveboxSnap2({ ...snap2, v: 1 })).toBeNull();
+    });
+
+    it('keeps live groovebox lease alive via 15s gb_beat and fixes play/pause, mute, and dirty cue bugs', () => {
+        vi.useFakeTimers();
+        const { ctrl, groovebox, hub, network, advanceNow } = createMockController();
+        ctrl.setIdentity('u1', 'alice', false);
+
+        // Local Cue dirty guard stops openSynthDock() from wiping edits
+        const edited = { ...ctrl.getView().localCuePattern, bpm: 141 };
+        ctrl.updatePattern(edited, 'instant');
+        const remoteSnap = encodeGrooveboxSnapshot(getGrooveboxPreset('dub_minimal'));
+        ctrl.handleRemoteClubFx({ kind: 'gb_snap', djId: 'u-b', djUser: 'bob', ep: 1, beat: 0, snap: remoteSnap, ts: 1 });
+        ctrl.openSynthDock();
+        expect(ctrl.getView().localCuePattern.bpm).toBe(141);
+
+        // Explicit synth Play unmutes muted hub
+        hub.setMusicMuted(true);
+        ctrl.toggleSynthPlay();
+        expect(hub.isMusicMuted).toBe(false);
+        expect(ctrl.getView().isGrooveboxPlaying).toBe(true);
+
+        // Pause Local Cue; ensureWorldMusicStarted must NOT restart it
+        ctrl.toggleSynthPlay();
+        expect(ctrl.getView().isGrooveboxPlaying).toBe(false);
+        ctrl.ensureWorldMusicStarted();
+        expect(ctrl.getView().isGrooveboxPlaying).toBe(false);
+
+        // Go Live -> 15s gb_beat keeps lease alive past 45s while playing
+        ctrl.goLive();
+        (network.broadcastClubFx as ReturnType<typeof vi.fn>).mockClear();
+        for (let i = 0; i < 4; i++) {
+            advanceNow(GB_BEAT_KEEPALIVE_MS);
+        }
+        expect(ctrl.amILeaseHolder()).toBe(true);
+        expect(network.broadcastClubFx).toHaveBeenCalledWith(
+            expect.objectContaining({ kind: 'gb_beat', djId: 'u1' })
+        );
+
+        // Live Pause sends gb_stop, keeps cueMode='live' and lease, and stops gb_beat so 45s expires cleanly
+        (network.broadcastClubFx as ReturnType<typeof vi.fn>).mockClear();
+        ctrl.toggleSynthPlay();
+        expect(groovebox.isPlaying()).toBe(false);
+        expect(ctrl.getView().cueMode).toBe('live');
+        expect(network.broadcastClubFx).toHaveBeenCalledWith(
+            expect.objectContaining({ kind: 'gb_stop', djId: 'u1' })
+        );
+        advanceNow(DJ_LEASE_TTL_MS + 10);
+        expect(ctrl.amILeaseHolder()).toBe(false);
+        expect(ctrl.getView().cueMode).toBe('local');
+    });
+
+    it('toggleWorldMusic silences live groovebox via gb_stop and notifies subscribers', () => {
+        vi.useFakeTimers();
+        const { ctrl, hub, network } = createMockController();
+        ctrl.setIdentity('u1', 'alice', false);
+        ctrl.goLive();
+        (network.broadcastClubFx as ReturnType<typeof vi.fn>).mockClear();
+
+        ctrl.toggleWorldMusic();
+        expect(hub.isMusicMuted).toBe(true);
+        expect(ctrl.getView().isGrooveboxPlaying).toBe(false);
+        expect(network.broadcastClubFx).toHaveBeenCalledWith(
+            expect.objectContaining({ kind: 'gb_stop', djId: 'u1' })
+        );
+
+        ctrl.toggleWorldMusic();
+        expect(hub.isMusicMuted).toBe(false);
+        expect(ctrl.getView().isGrooveboxPlaying).toBe(true);
     });
 });

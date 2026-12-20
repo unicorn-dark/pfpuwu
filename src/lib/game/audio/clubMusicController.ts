@@ -20,25 +20,30 @@ import {
 } from '$lib/game/activities/clubNeon';
 import {
     clonePattern,
+    decodeGrooveboxSnap2,
     decodeGrooveboxSnapshot,
     encodeGrooveboxSnapshot,
     getGrooveboxPreset,
     type GrooveboxPattern,
-    type GrooveboxPunchFxId
+    type GrooveboxPunchFxId,
+    type GrooveboxSnap2Input,
+    type GrooveboxWireSnap2
 } from '$lib/game/activities/grooveboxModel';
 import { audioHub } from './audioHub';
 import { clubAudio } from './clubAudioEngine';
 import { pocketGroovebox, type PlayheadState } from './pocketGroovebox';
 
 export const DJ_LEASE_TTL_MS = 45_000;
+export const GB_BEAT_KEEPALIVE_MS = 15_000;
 export const STEP_COALESCE_MS = 100;
 export const KNOB_THROTTLE_MS = 180;
 export const SYNC_REPLY_COALESCE_MS = 250;
 
 export type MusicSourceMode = 'deck' | 'groovebox';
 export type MusicCueMode = 'local' | 'live';
-export type MusicUiMode = 'closed' | 'deck' | 'synth_dock' | 'synth_mini';
+export type MusicUiMode = 'closed' | 'deck' | 'synth_dock' | 'synth_mini' | 'synth_studio';
 export type WorldZoneName = 'casino' | 'forest' | 'museum';
+export type BankQuantizeMode = 'bar' | 'step16';
 
 export interface DjLease {
     djId: string;
@@ -55,6 +60,7 @@ export interface ClubRoomState {
     filterNorm: number;
     tempoRatio: number;
     grooveboxPattern: GrooveboxPattern | null;
+    grooveboxSnap2: GrooveboxSnap2Input | null;
     grooveboxFx: GrooveboxPunchFxId | null;
     djLease: DjLease | null;
 }
@@ -64,7 +70,11 @@ export interface ClubControllerView {
     sourceMode: MusicSourceMode;
     cueMode: MusicCueMode;
     isPlaying: boolean;
+    isGrooveboxPlaying: boolean;
+    isCuePlaying: boolean;
+    isRoomPlaying: boolean;
     localPreviewPlaying: boolean;
+    localCueDirty: boolean;
     isMusicMuted: boolean;
     isGuest: boolean;
     zone: WorldZoneName;
@@ -73,6 +83,7 @@ export interface ClubControllerView {
     activePunchFx: GrooveboxPunchFxId | null;
     amILeaseHolder: boolean;
     canGoLive: boolean;
+    bankQuantize: BankQuantizeMode;
 }
 
 export interface IClubAudio {
@@ -93,6 +104,8 @@ export interface IGrooveboxAudio {
     getBeatPosition(): number;
     syncPhase(beatPos: number): void;
     getPlayheadState(audioTime?: number): PlayheadState;
+    requestBankJump?(bankIdx: number, quantize: BankQuantizeMode): void;
+    syncPatternPhase?(patternIdx: number, stepFrac: number, force?: boolean): void;
 }
 
 export interface IAudioHubControl {
@@ -103,7 +116,7 @@ export interface IAudioHubControl {
 }
 
 export interface IClubNetwork {
-    broadcastDJTrack(trackId: number, djUser: string): void;
+    broadcastDJTrack(trackId: number, djUser: string, meta?: { djId?: string; ep?: number }): void;
     broadcastClubFx(payload: ClubFxEvent): void;
 }
 
@@ -129,8 +142,14 @@ export class ClubMusicController {
     private uiMode: MusicUiMode = 'closed';
     private cueMode: MusicCueMode = 'local';
     private localPreviewPlaying = false;
+    private localCueDirty = false;
+    private userPausedSynth = false;
+    private bankQuantize: BankQuantizeMode = 'bar';
     private activePunchFx: GrooveboxPunchFxId | null = null;
     private myEpoch = 0;
+    private liveRev = 0;
+    private syncReplyWantsV2 = false;
+    private liveSnap2Provider: ((bar: number, step: number) => GrooveboxWireSnap2 | null) | null = null;
 
     private roomState: ClubRoomState = {
         sourceMode: 'deck',
@@ -140,13 +159,14 @@ export class ClubMusicController {
         filterNorm: 0,
         tempoRatio: 1,
         grooveboxPattern: null,
+        grooveboxSnap2: null,
         grooveboxFx: null,
         djLease: null
     };
 
     private localCuePattern: GrooveboxPattern = getGrooveboxPreset('berlin_acid');
 
-    // Rate-limit / coalesce timers
+    // Rate-limit / coalesce / keepalive timers
     private stepCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
     private knobThrottleTimer: ReturnType<typeof setTimeout> | null = null;
     private knobTrailingPending = false;
@@ -155,6 +175,7 @@ export class ClubMusicController {
     private filterTrailingPending = false;
     private filterLastSentMs = -Infinity;
     private syncReplyTimer: ReturnType<typeof setTimeout> | null = null;
+    private beatKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
     private listeners = new Set<(view: ClubControllerView) => void>();
 
@@ -176,29 +197,36 @@ export class ClubMusicController {
         this.network = network;
     }
 
-    public subscribe(listener: (view: ClubControllerView) => void): () => void {
-        this.listeners.add(listener);
-        listener(this.getView());
-        return () => this.listeners.delete(listener);
+    public setLiveSnap2Provider(provider: ((bar: number, step: number) => GrooveboxWireSnap2 | null) | null): void {
+        this.liveSnap2Provider = provider;
     }
 
-    private emit(): void {
-        if (this.listeners.size === 0) return;
-        const view = this.getView();
-        for (const fn of this.listeners) {
-            fn(view);
-        }
+    public setBankQuantize(mode: BankQuantizeMode): void {
+        this.bankQuantize = mode;
+        this.emit();
     }
 
     public getView(): ClubControllerView {
+        this.reconcileLazyLeaseExpiry();
         const amIHolder = this.amILeaseHolder();
-        const isPlaying = this.clubAudio.isPlaying() || this.groovebox.isPlaying();
+        const gbPlaying = this.groovebox.isPlaying();
+        const deckPlaying = this.clubAudio.isPlaying();
+        const isPlaying = deckPlaying || gbPlaying;
+        const isCuePlaying = this.localPreviewPlaying || (this.cueMode === 'live' && amIHolder && gbPlaying);
+        const isRoomPlaying =
+            this.zone === 'casino' && this.roomState.sourceMode === 'groovebox'
+                ? gbPlaying && !this.localPreviewPlaying
+                : deckPlaying;
         return {
             uiMode: this.uiMode,
             sourceMode: this.roomState.sourceMode,
             cueMode: this.cueMode,
             isPlaying,
+            isGrooveboxPlaying: gbPlaying,
+            isCuePlaying,
+            isRoomPlaying,
             localPreviewPlaying: this.localPreviewPlaying,
+            localCueDirty: this.localCueDirty,
             isMusicMuted: this.hub.isMusicMuted,
             isGuest: this.isGuest,
             zone: this.zone,
@@ -208,13 +236,43 @@ export class ClubMusicController {
                 grooveboxPattern: this.roomState.grooveboxPattern
                     ? clonePattern(this.roomState.grooveboxPattern)
                     : null,
+                grooveboxSnap2: this.roomState.grooveboxSnap2
+                    ? {
+                          ...this.roomState.grooveboxSnap2,
+                          drums: {
+                              bd: [...this.roomState.grooveboxSnap2.drums.bd],
+                              sd: [...this.roomState.grooveboxSnap2.drums.sd],
+                              hh: [...this.roomState.grooveboxSnap2.drums.hh],
+                              cp: [...this.roomState.grooveboxSnap2.drums.cp]
+                          },
+                          bass: this.roomState.grooveboxSnap2.bass.map((s) => ({ ...s })),
+                          lead: this.roomState.grooveboxSnap2.lead.map((s) => ({ ...s })),
+                          chord: this.roomState.grooveboxSnap2.chord.map((s) => ({ ...s }))
+                      }
+                    : null,
                 djLease: this.roomState.djLease ? { ...this.roomState.djLease } : null
             },
             localCuePattern: clonePattern(this.localCuePattern),
             activePunchFx: this.activePunchFx,
             amILeaseHolder: amIHolder,
-            canGoLive: !this.isGuest && this.zone === 'casino'
+            canGoLive: !this.isGuest && this.zone === 'casino',
+            bankQuantize: this.bankQuantize
         };
+    }
+
+    private reconcileLazyLeaseExpiry(): void {
+        const lease = this.roomState.djLease;
+        if (lease && !this.isLeaseActive(lease)) {
+            const wasMine = lease.djId === this.localUserId && this.cueMode === 'live';
+            this.roomState.djLease = null;
+            this.stopBeatKeepalive();
+            if (wasMine) {
+                this.cueMode = 'local';
+                if (this.roomState.grooveboxPattern) {
+                    this.localCuePattern = clonePattern(this.roomState.grooveboxPattern);
+                }
+            }
+        }
     }
 
     public getPlayheadState(audioTime?: number): PlayheadState {
@@ -256,7 +314,47 @@ export class ClubMusicController {
         return lease;
     }
 
+    private stopBeatKeepalive(): void {
+        if (this.beatKeepaliveTimer !== null) {
+            clearInterval(this.beatKeepaliveTimer);
+            this.beatKeepaliveTimer = null;
+        }
+    }
+
+    private startBeatKeepalive(): void {
+        this.stopBeatKeepalive();
+        if (this.cueMode !== 'live' || !this.amILeaseHolder() || !this.groovebox.isPlaying()) return;
+        this.beatKeepaliveTimer = setInterval(() => {
+            if (
+                this.zone !== 'casino' ||
+                this.cueMode !== 'live' ||
+                !this.amILeaseHolder() ||
+                !this.groovebox.isPlaying()
+            ) {
+                this.stopBeatKeepalive();
+                return;
+            }
+            const lease = this.roomState.djLease;
+            if (!lease) {
+                this.stopBeatKeepalive();
+                return;
+            }
+            lease.lastActivityMs = this.now();
+            const ph = this.groovebox.getPlayheadState();
+            this.network?.broadcastClubFx({
+                kind: 'gb_beat',
+                djId: this.localUserId,
+                ep: lease.ep,
+                bar: 0,
+                step: ph.step,
+                rev: this.liveRev,
+                ts: this.now()
+            });
+        }, GB_BEAT_KEEPALIVE_MS);
+    }
+
     private clearTimers(): void {
+        this.stopBeatKeepalive();
         if (this.stepCoalesceTimer !== null) {
             clearTimeout(this.stepCoalesceTimer);
             this.stepCoalesceTimer = null;
@@ -277,6 +375,20 @@ export class ClubMusicController {
         }
     }
 
+    public subscribe(listener: (view: ClubControllerView) => void): () => void {
+        this.listeners.add(listener);
+        listener(this.getView());
+        return () => this.listeners.delete(listener);
+    }
+
+    private emit(): void {
+        if (this.listeners.size === 0) return;
+        const view = this.getView();
+        for (const fn of this.listeners) {
+            fn(view);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // UI Mode Transitions
     // -------------------------------------------------------------------------
@@ -291,8 +403,19 @@ export class ClubMusicController {
         this.uiMode = 'synth_dock';
         if (!this.amILeaseHolder()) {
             this.cueMode = 'local';
-            // Seed cue sketchpad from live groovebox if one is playing & local cue hasn't been touched
-            if (this.roomState.grooveboxPattern && !this.localPreviewPlaying) {
+            // Seed cue sketchpad from live groovebox ONLY if clean & not previewing
+            if (this.roomState.grooveboxPattern && !this.localPreviewPlaying && !this.localCueDirty) {
+                this.localCuePattern = clonePattern(this.roomState.grooveboxPattern);
+            }
+        }
+        this.emit();
+    }
+
+    public openSynthStudio(): void {
+        this.uiMode = 'synth_studio';
+        if (!this.amILeaseHolder()) {
+            this.cueMode = 'local';
+            if (this.roomState.grooveboxPattern && !this.localPreviewPlaying && !this.localCueDirty) {
                 this.localCuePattern = clonePattern(this.roomState.grooveboxPattern);
             }
         }
@@ -300,14 +423,14 @@ export class ClubMusicController {
     }
 
     public minimizeSynth(): void {
-        if (this.uiMode === 'synth_dock') {
+        if (this.uiMode === 'synth_dock' || this.uiMode === 'synth_studio') {
             this.uiMode = 'synth_mini';
             this.emit();
         }
     }
 
     public expandSynth(): void {
-        if (this.uiMode === 'synth_mini' || this.uiMode === 'deck') {
+        if (this.uiMode === 'synth_mini' || this.uiMode === 'deck' || this.uiMode === 'synth_studio') {
             this.uiMode = 'synth_dock';
             this.emit();
         }
@@ -321,6 +444,88 @@ export class ClubMusicController {
             this.groovebox.stop();
             this.restoreRoomPlayback();
         }
+        this.emit();
+    }
+
+    /** Unified World Music Play/Mute toggle (single source of truth for HUD & ClubDeckModal). */
+    public toggleWorldMusic(fallbackTrackId?: number): void {
+        const nextMuted = !this.hub.isMusicMuted;
+        this.hub.setMusicMuted(nextMuted);
+        this.clubAudio.setMusicMute(nextMuted);
+
+        if (nextMuted) {
+            this.localPreviewPlaying = false;
+            this.stopBeatKeepalive();
+            if (this.cueMode === 'live' && this.amILeaseHolder() && this.groovebox.isPlaying()) {
+                const lease = this.roomState.djLease;
+                this.groovebox.stop();
+                if (lease && this.zone === 'casino') {
+                    this.network?.broadcastClubFx({
+                        kind: 'gb_stop',
+                        djId: this.localUserId,
+                        ep: lease.ep,
+                        ts: this.now()
+                    });
+                }
+            } else {
+                this.groovebox.stop();
+                this.clubAudio.stop();
+            }
+            this.userPausedSynth = true;
+            this.emit();
+            return;
+        }
+
+        this.userPausedSynth = false;
+        this.localPreviewPlaying = false;
+        if (this.zone !== 'casino') {
+            const tr = fallbackTrackId ?? (this.roomState.trackId || 10);
+            this.clubAudio.playTrack(tr);
+            this.emit();
+            return;
+        }
+        if (this.cueMode === 'live' && this.amILeaseHolder() && this.roomState.sourceMode === 'groovebox') {
+            this.clubAudio.stop();
+            this.hub.setDjFilter(0);
+            this.groovebox.start(this.roomState.grooveboxPattern ?? this.localCuePattern);
+            this.startBeatKeepalive();
+            this.sendGrooveboxSnapshotNow();
+        } else {
+            this.restoreRoomPlayback();
+        }
+        this.emit();
+    }
+
+    /** Safe user-gesture autoplay hook (never restarts stopped Local Cue or guest groovebox). */
+    public ensureWorldMusicStarted(ambientTrackId?: number): void {
+        if (this.hub.isMusicMuted) return;
+        if (this.clubAudio.isPlaying() || this.groovebox.isPlaying()) return;
+        if (
+            this.uiMode === 'synth_dock' ||
+            this.uiMode === 'synth_mini' ||
+            this.uiMode === 'synth_studio' ||
+            this.userPausedSynth
+        ) {
+            return;
+        }
+        if (this.zone !== 'casino') {
+            this.clubAudio.playTrack(ambientTrackId ?? this.roomState.trackId);
+            this.emit();
+            return;
+        }
+        if (
+            this.roomState.sourceMode === 'groovebox' &&
+            this.roomState.grooveboxPattern &&
+            this.isLeaseActive()
+        ) {
+            this.clubAudio.stop();
+            this.hub.setDjFilter(0);
+            this.groovebox.start(this.roomState.grooveboxPattern);
+            this.emit();
+            return;
+        }
+        if (this.isGuest) return;
+        this.clubAudio.playTrack(this.roomState.trackId);
         this.emit();
     }
 
@@ -346,25 +551,47 @@ export class ClubMusicController {
     public toggleSynthPlay(): void {
         if (this.cueMode === 'live' && this.amILeaseHolder()) {
             if (this.groovebox.isPlaying()) {
+                const lease = this.roomState.djLease;
                 this.groovebox.stop();
-                this.releaseLease();
+                this.stopBeatKeepalive();
+                this.userPausedSynth = true;
+                if (lease && this.zone === 'casino') {
+                    lease.lastActivityMs = this.now();
+                    this.network?.broadcastClubFx({
+                        kind: 'gb_stop',
+                        djId: this.localUserId,
+                        ep: lease.ep,
+                        ts: this.now()
+                    });
+                }
             } else {
+                if (this.hub.isMusicMuted) {
+                    this.hub.setMusicMuted(false);
+                    this.clubAudio.setMusicMute(false);
+                }
+                this.userPausedSynth = false;
                 this.clubAudio.stop();
                 this.hub.setDjFilter(0);
                 this.roomState.sourceMode = 'groovebox';
                 this.groovebox.start(this.roomState.grooveboxPattern ?? this.localCuePattern);
+                this.startBeatKeepalive();
                 this.sendGrooveboxSnapshotNow();
             }
             this.emit();
             return;
         }
 
-        // Local Cue preview
+        // Local Cue preview (stopping stays quiet inside PO-98; closeUi restores room audio)
         if (this.localPreviewPlaying) {
             this.localPreviewPlaying = false;
+            this.userPausedSynth = true;
             this.groovebox.stop();
-            this.restoreRoomPlayback();
         } else {
+            if (this.hub.isMusicMuted) {
+                this.hub.setMusicMuted(false);
+                this.clubAudio.setMusicMute(false);
+            }
+            this.userPausedSynth = false;
             this.localPreviewPlaying = true;
             this.clubAudio.stop();
             this.hub.setDjFilter(0);
@@ -373,9 +600,70 @@ export class ClubMusicController {
         this.emit();
     }
 
+    /** Single-authority transport entry for Studio V2 playback (keeps Local Cue / Live state consistent). */
+    public toggleStudioPlay(startEngine: () => void): void {
+        if (this.groovebox.isPlaying()) {
+            this.toggleSynthPlay();
+            return;
+        }
+        if (this.hub.isMusicMuted) {
+            this.hub.setMusicMuted(false);
+            this.clubAudio.setMusicMute(false);
+        }
+        this.userPausedSynth = false;
+        this.clubAudio.stop();
+        this.hub.setDjFilter(0);
+        if (this.cueMode === 'live' && this.amILeaseHolder()) {
+            this.roomState.sourceMode = 'groovebox';
+            startEngine();
+            this.startBeatKeepalive();
+            this.sendGrooveboxSnapshotNow();
+        } else {
+            this.localPreviewPlaying = true;
+            startEngine();
+        }
+        this.emit();
+    }
+
+    public selectPatternBank(bankIdx: 0 | 1, quantize: BankQuantizeMode = this.bankQuantize): void {
+        const nextChain = bankIdx === 0 ? 'A' : 'B';
+        const nextPat = { ...this.localCuePattern, chainMode: nextChain as 'A' | 'B' };
+        this.localCuePattern = clonePattern(nextPat);
+        this.localCueDirty = true;
+
+        if (this.cueMode === 'live' && this.amILeaseHolder()) {
+            this.roomState.grooveboxPattern = clonePattern(nextPat);
+            this.roomState.djLease!.lastActivityMs = this.now();
+            this.groovebox.setPattern(nextPat);
+            this.groovebox.requestBankJump?.(bankIdx, quantize);
+            this.sendGrooveboxSnapshotNow();
+        } else if (this.localPreviewPlaying) {
+            this.groovebox.setPattern(nextPat);
+            this.groovebox.requestBankJump?.(bankIdx, quantize);
+        }
+        this.emit();
+    }
+
+    public sendSnap2Now(snap2: GrooveboxWireSnap2): void {
+        if (this.zone !== 'casino' || !this.network || this.cueMode !== 'live') return;
+        const lease = this.roomState.djLease;
+        if (!lease || lease.djId !== this.localUserId || !this.isLeaseActive(lease)) return;
+        lease.lastActivityMs = this.now();
+        this.liveRev++;
+        this.network.broadcastClubFx({
+            kind: 'gb_snap2',
+            djId: this.localUserId,
+            djUser: this.localUsername,
+            ep: lease.ep,
+            ts: this.now(),
+            s: snap2
+        });
+    }
+
     public updatePattern(next: GrooveboxPattern, kind: 'step' | 'knob' | 'instant' = 'step'): void {
         const cloned = clonePattern(next);
         this.localCuePattern = cloned;
+        this.localCueDirty = true;
 
         if (this.cueMode === 'live' && this.amILeaseHolder()) {
             this.roomState.grooveboxPattern = clonePattern(cloned);
@@ -406,6 +694,7 @@ export class ClubMusicController {
             this.network?.broadcastClubFx({
                 kind: 'gb_fx',
                 djId: this.localUserId,
+                ep: this.roomState.djLease!.ep,
                 fx,
                 ts: this.now()
             });
@@ -420,6 +709,11 @@ export class ClubMusicController {
         if (this.zone !== 'casino') {
             return { ok: false, reason: 'wrong_zone' };
         }
+        if (this.hub.isMusicMuted) {
+            this.hub.setMusicMuted(false);
+            this.clubAudio.setMusicMute(false);
+        }
+        this.userPausedSynth = false;
         const lease = this.claimLocalLease();
         this.cueMode = 'live';
         this.localPreviewPlaying = false;
@@ -434,14 +728,19 @@ export class ClubMusicController {
         if (!this.groovebox.isPlaying()) {
             this.groovebox.start(this.roomState.grooveboxPattern);
         }
+        this.startBeatKeepalive();
         this.sendGrooveboxSnapshotNow();
         this.emit();
         return { ok: true };
     }
 
     public stopLive(): void {
+        this.stopBeatKeepalive();
         this.releaseLease();
         this.cueMode = 'local';
+        this.localPreviewPlaying = false;
+        this.groovebox.stop();
+        this.restoreRoomPlayback();
         this.emit();
     }
 
@@ -466,23 +765,29 @@ export class ClubMusicController {
     // -------------------------------------------------------------------------
 
     public dropDeckTrack(trackId: number, claimBroadcast = true): void {
+        if (!Number.isFinite(trackId) || trackId < 1 || trackId > 99) return;
+        this.stopBeatKeepalive();
         this.groovebox.stop();
         this.localPreviewPlaying = false;
+        this.userPausedSynth = false;
         this.activePunchFx = null;
         this.cueMode = 'local';
         this.roomState.sourceMode = 'deck';
-        this.roomState.trackId = trackId;
+        this.roomState.trackId = Math.round(trackId);
         this.roomState.grooveboxFx = null;
 
         if (claimBroadcast && !this.isGuest && this.zone === 'casino') {
             const lease = this.claimLocalLease();
             this.roomState.djUser = lease.djUsername;
-            this.network?.broadcastDJTrack(trackId, lease.djUsername);
+            this.network?.broadcastDJTrack(this.roomState.trackId, lease.djUsername, {
+                djId: lease.djId,
+                ep: lease.ep
+            });
         }
         if (!this.hub.isMusicMuted) {
             this.clubAudio.setTempoRatio(this.roomState.tempoRatio);
             this.hub.setDjFilter(this.roomState.filterNorm);
-            this.clubAudio.playTrack(trackId);
+            this.clubAudio.playTrack(this.roomState.trackId);
         }
         this.emit();
     }
@@ -505,8 +810,9 @@ export class ClubMusicController {
     }
 
     public enqueueDeckTrack(trackId: number): void {
-        this.roomState.trackQueue = enqueueTrack(this.roomState.trackQueue, trackId);
-        if (this.zone === 'casino') {
+        if (!Number.isFinite(trackId) || trackId < 1 || trackId > 99) return;
+        this.roomState.trackQueue = enqueueTrack(this.roomState.trackQueue, Math.round(trackId));
+        if (!this.isGuest && this.zone === 'casino') {
             this.network?.broadcastClubFx({
                 kind: 'queue_sync',
                 queue: [...this.roomState.trackQueue],
@@ -519,7 +825,7 @@ export class ClubMusicController {
 
     public removeDeckQueuedTrack(idx: number): void {
         this.roomState.trackQueue = removeQueuedTrack(this.roomState.trackQueue, idx);
-        if (this.zone === 'casino') {
+        if (!this.isGuest && this.zone === 'casino') {
             this.network?.broadcastClubFx({
                 kind: 'queue_sync',
                 queue: [...this.roomState.trackQueue],
@@ -535,7 +841,7 @@ export class ClubMusicController {
         if (nextTrackId === null) return false;
         this.roomState.trackQueue = remaining;
         this.dropDeckTrack(nextTrackId, !this.isGuest);
-        if (this.zone === 'casino') {
+        if (!this.isGuest && this.zone === 'casino') {
             this.network?.broadcastClubFx({
                 kind: 'queue_sync',
                 queue: [...this.roomState.trackQueue],
@@ -641,12 +947,22 @@ export class ClubMusicController {
         if (this.syncReplyTimer !== null) return;
         this.syncReplyTimer = setTimeout(() => {
             this.syncReplyTimer = null;
+            const wantsV2 = this.syncReplyWantsV2;
+            this.syncReplyWantsV2 = false;
             if (!this.amILeaseHolder() || this.zone !== 'casino') return;
             if (this.roomState.sourceMode === 'groovebox' && this.roomState.grooveboxPattern) {
+                if (wantsV2 && this.liveSnap2Provider) {
+                    const ph = this.groovebox.getPlayheadState();
+                    const s2 = this.liveSnap2Provider(0, ph.step);
+                    if (s2) {
+                        this.sendSnap2Now(s2);
+                        return;
+                    }
+                }
                 this.sendGrooveboxSnapshotNow();
             } else {
                 this.network?.broadcastDJTrack(this.roomState.trackId, this.localUsername);
-                if (this.roomState.trackQueue.length > 0) {
+                if (this.roomState.trackQueue.length > 0 && !this.isGuest) {
                     this.network?.broadcastClubFx({
                         kind: 'queue_sync',
                         queue: [...this.roomState.trackQueue],
@@ -662,11 +978,28 @@ export class ClubMusicController {
     // Inbound Network Events
     // -------------------------------------------------------------------------
 
-    public handleRemoteDjTrack(trackId: number, djUser: string): void {
+    public handleRemoteDjTrack(
+        trackId: number,
+        djUser: string,
+        meta?: { djId?: string; ep?: number }
+    ): void {
+        if (!Number.isFinite(trackId) || trackId < 1 || trackId > 99) return;
+        const cur = this.roomState.djLease;
+        if (
+            cur &&
+            (!this.isLeaseActive(cur) ||
+                meta?.ep === undefined ||
+                meta.ep >= cur.ep ||
+                (meta.djId && meta.djId === cur.djId))
+        ) {
+            this.roomState.djLease = null;
+            this.stopBeatKeepalive();
+        }
         this.roomState.sourceMode = 'deck';
-        this.roomState.trackId = trackId;
+        this.roomState.trackId = Math.round(trackId);
         this.roomState.djUser = djUser || 'Club Neon';
         this.roomState.grooveboxFx = null;
+        this.userPausedSynth = false;
 
         // If user is in Local Cue auditioning their own sketchpad, update roomState silently
         if (!this.localPreviewPlaying && this.zone === 'casino') {
@@ -675,15 +1008,30 @@ export class ClubMusicController {
             if (!this.hub.isMusicMuted) {
                 this.hub.setDjFilter(this.roomState.filterNorm);
                 this.clubAudio.setTempoRatio(this.roomState.tempoRatio);
-                this.clubAudio.playTrack(trackId);
+                this.clubAudio.playTrack(this.roomState.trackId);
             }
         }
         this.emit();
     }
 
+    private isValidEpochForLease(cur: DjLease | null, djId: string, ep?: number): boolean {
+        if (!cur) return false;
+        if (cur.djId === djId) {
+            return ep === undefined || ep >= cur.ep;
+        }
+        // Cross-peer epoch takeover allowed (> cur.ep + 1000) ONLY while current lease is active
+        return Boolean(
+            this.isLeaseActive(cur) &&
+                typeof ep === 'number' &&
+                Number.isFinite(ep) &&
+                ep > cur.ep + 1000
+        );
+    }
+
     public handleRemoteClubFx(ev: ClubFxEvent): void {
         if (ev.kind === 'gb_sync_req') {
             if (this.amILeaseHolder() && this.zone === 'casino' && ev.requesterId !== this.localUserId) {
+                if (ev.v === 2) this.syncReplyWantsV2 = true;
                 this.scheduleCoalescedSyncReply();
             }
             return;
@@ -702,6 +1050,60 @@ export class ClubMusicController {
             return;
         }
 
+        if (ev.kind === 'gb_beat') {
+            const cur = this.roomState.djLease;
+            if (!cur || !this.isValidEpochForLease(cur, ev.djId, ev.ep)) return;
+            cur.lastActivityMs = this.now();
+            return;
+        }
+
+        if (ev.kind === 'gb_stop') {
+            const cur = this.roomState.djLease;
+            if (!cur || !this.isValidEpochForLease(cur, ev.djId, ev.ep)) return;
+            cur.lastActivityMs = this.now();
+            this.roomState.grooveboxFx = null;
+            if (!this.localPreviewPlaying && this.zone === 'casino') {
+                this.groovebox.stop();
+            }
+            this.emit();
+            return;
+        }
+
+        if (ev.kind === 'gb_snap2') {
+            const decoded = decodeGrooveboxSnap2(ev.s);
+            if (!decoded) return;
+            if (!this.shouldAcceptLease(ev.djId, ev.ep)) return;
+
+            this.roomState.djLease = {
+                djId: ev.djId,
+                djUsername: ev.djUser || 'DJ',
+                ep: ev.ep,
+                lastActivityMs: this.now()
+            };
+            this.roomState.sourceMode = 'groovebox';
+            this.roomState.djUser = ev.djUser || 'DJ';
+            this.roomState.grooveboxSnap2 = decoded;
+            this.userPausedSynth = false;
+
+            if (!this.localPreviewPlaying && this.zone === 'casino') {
+                if (this.cueMode === 'live' && ev.djId !== this.localUserId) {
+                    this.cueMode = 'local';
+                    this.stopBeatKeepalive();
+                }
+                this.clubAudio.stop();
+                this.hub.setDjFilter(0);
+                if (!this.hub.isMusicMuted) {
+                    if (this.groovebox.isPlaying()) {
+                        this.groovebox.syncPatternPhase?.(decoded.bankIndex, decoded.step);
+                    } else {
+                        this.groovebox.start(this.roomState.grooveboxPattern ?? this.localCuePattern);
+                    }
+                }
+            }
+            this.emit();
+            return;
+        }
+
         if (ev.kind === 'gb_snap') {
             const decoded = decodeGrooveboxSnapshot(ev.snap);
             if (!decoded) return;
@@ -716,11 +1118,13 @@ export class ClubMusicController {
             this.roomState.sourceMode = 'groovebox';
             this.roomState.djUser = ev.djUser || 'DJ';
             this.roomState.grooveboxPattern = decoded;
+            this.userPausedSynth = false;
 
             // Keep local cue playback uninterrupted; only update engine if following room
             if (!this.localPreviewPlaying && this.zone === 'casino') {
                 if (this.cueMode === 'live' && ev.djId !== this.localUserId) {
                     this.cueMode = 'local';
+                    this.stopBeatKeepalive();
                 }
                 this.clubAudio.stop();
                 this.hub.setDjFilter(0);
@@ -741,7 +1145,7 @@ export class ClubMusicController {
 
         if (ev.kind === 'gb_fx') {
             const cur = this.roomState.djLease;
-            if (!cur || cur.djId !== ev.djId) return;
+            if (!cur || !this.isValidEpochForLease(cur, ev.djId, ev.ep)) return;
             cur.lastActivityMs = this.now();
             this.roomState.grooveboxFx = ev.fx;
             if (!this.localPreviewPlaying && this.roomState.sourceMode === 'groovebox') {
@@ -764,7 +1168,10 @@ export class ClubMusicController {
 
         if (ev.kind === 'queue_sync') {
             if (Array.isArray(ev.queue)) {
-                this.roomState.trackQueue = ev.queue.slice(0, 3);
+                this.roomState.trackQueue = ev.queue
+                    .filter((id): id is number => typeof id === 'number' && Number.isFinite(id) && id >= 1 && id <= 99)
+                    .map((id) => Math.round(id))
+                    .slice(0, 3);
                 this.emit();
             }
         }
@@ -791,7 +1198,7 @@ export class ClubMusicController {
     // Zone Transitions & Cleanup
     // -------------------------------------------------------------------------
 
-    public setZone(nextZone: WorldZoneName): void {
+    public setZone(nextZone: WorldZoneName, zoneTrackId?: number): void {
         const prev = this.zone;
         if (prev === 'casino' && nextZone !== 'casino') {
             if (this.amILeaseHolder()) {
@@ -806,6 +1213,25 @@ export class ClubMusicController {
             this.clearTimers();
         }
         this.zone = nextZone;
+        if (zoneTrackId !== undefined && !this.hub.isMusicMuted) {
+            if (nextZone === 'casino') {
+                this.roomState.trackId = zoneTrackId;
+                if (this.roomState.sourceMode === 'groovebox' && this.roomState.grooveboxPattern && this.isLeaseActive()) {
+                    this.clubAudio.stop();
+                    this.hub.setDjFilter(0);
+                    this.groovebox.start(this.roomState.grooveboxPattern);
+                } else {
+                    this.roomState.sourceMode = 'deck';
+                    this.groovebox.stop();
+                    this.hub.setDjFilter(this.roomState.filterNorm);
+                    this.clubAudio.setTempoRatio(this.roomState.tempoRatio);
+                    this.clubAudio.playTrack(zoneTrackId);
+                }
+            } else {
+                this.groovebox.stop();
+                this.clubAudio.playTrack(zoneTrackId);
+            }
+        }
         this.emit();
     }
 

@@ -7,6 +7,14 @@
  * - Shared DynamicsCompressorNode limiter
  */
 
+export const AUDIO_HUB_COMP_PARAMS = {
+    threshold: -16,
+    knee: 12,
+    ratio: 6,
+    attack: 0.003,
+    release: 0.12
+} as const;
+
 export class AudioHub {
     private ctx: AudioContext | null = null;
     private masterGain: GainNode | null = null;
@@ -121,11 +129,11 @@ export class AudioHub {
             this.masterGain.gain.value = this._masterVolume;
 
             this.compressor = this.ctx.createDynamicsCompressor();
-            this.compressor.threshold.setValueAtTime(-16, this.ctx.currentTime);
-            this.compressor.knee.setValueAtTime(12, this.ctx.currentTime);
-            this.compressor.ratio.setValueAtTime(6, this.ctx.currentTime);
-            this.compressor.attack.setValueAtTime(0.003, this.ctx.currentTime);
-            this.compressor.release.setValueAtTime(0.12, this.ctx.currentTime);
+            this.compressor.threshold.setValueAtTime(AUDIO_HUB_COMP_PARAMS.threshold, this.ctx.currentTime);
+            this.compressor.knee.setValueAtTime(AUDIO_HUB_COMP_PARAMS.knee, this.ctx.currentTime);
+            this.compressor.ratio.setValueAtTime(AUDIO_HUB_COMP_PARAMS.ratio, this.ctx.currentTime);
+            this.compressor.attack.setValueAtTime(AUDIO_HUB_COMP_PARAMS.attack, this.ctx.currentTime);
+            this.compressor.release.setValueAtTime(AUDIO_HUB_COMP_PARAMS.release, this.ctx.currentTime);
 
             this.voiceDuckGain = this.ctx.createGain();
             this.voiceDuckGain.gain.value = this._isVoiceDucking ? 0.25 : 1.0;
@@ -163,10 +171,10 @@ export class AudioHub {
             this.uiGain = this.ctx.createGain();
             this.uiGain.gain.value = 1;
 
-            // Signal graph (click-free dual-biquad cascade; never mutates .type):
+            // Signal graph (D6 single dynamics stage; click-free dual-biquad cascade; never mutates .type):
             // musicMuteGain -> musicDuckGain -> djLpf -> djHpf -> musicAnalyser -> voiceDuckGain -> compressor -> masterGain -> destination
-            // sfxGain -> compressor
-            // uiGain  -> compressor
+            // sfxGain -> masterGain (bypasses compressor so SFX never pump music!)
+            // uiGain  -> masterGain
             this.musicMuteGain.connect(this.musicDuckGain);
             let musicTail: AudioNode = this.musicDuckGain;
             if (this.djLpf) {
@@ -183,8 +191,8 @@ export class AudioHub {
             }
             musicTail.connect(this.voiceDuckGain);
             this.voiceDuckGain.connect(this.compressor);
-            this.sfxGain.connect(this.compressor);
-            this.uiGain.connect(this.compressor);
+            this.sfxGain.connect(this.masterGain);
+            this.uiGain.connect(this.masterGain);
             this.compressor.connect(this.masterGain);
             this.masterGain.connect(this.ctx.destination);
 

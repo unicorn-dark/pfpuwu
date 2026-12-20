@@ -38,6 +38,8 @@
 		type SavedGrooveboxSlots
 	} from '$lib/game/activities/grooveboxModel';
 	import type { PlayheadState } from '$lib/game/audio/pocketGroovebox';
+	import type { BankQuantizeMode } from '$lib/game/audio/clubMusicController';
+	import { wheelStep } from '$lib/utils/wheelStep';
 
 	interface Props {
 		mode: 'dock' | 'mini';
@@ -48,9 +50,12 @@
 		activeDjUser: string;
 		isGuest?: boolean;
 		canGoLive?: boolean;
+		bankQuantize?: BankQuantizeMode;
 		getPlayheadState: () => PlayheadState;
 		onPatternChange: (next: GrooveboxPattern, kind: 'step' | 'knob' | 'instant') => void;
 		onTogglePlay: () => void;
+		onSelectBank?: (bank: 0 | 1, quantize: BankQuantizeMode) => void;
+		onQuantizeChange?: (q: BankQuantizeMode) => void;
 		onPunchFx: (fx: GrooveboxPunchFxId | null) => void;
 		onGoLive: () => void;
 		onStopLive: () => void;
@@ -58,6 +63,7 @@
 		onMinimize: () => void;
 		onExpand: () => void;
 		onOpenDeck: () => void;
+		onOpenStudio?: () => void;
 		onClose: () => void;
 		onNotify?: (msg: string) => void;
 	}
@@ -71,9 +77,12 @@
 		activeDjUser,
 		isGuest = false,
 		canGoLive = false,
+		bankQuantize = 'bar',
 		getPlayheadState,
 		onPatternChange,
 		onTogglePlay,
+		onSelectBank,
+		onQuantizeChange,
 		onPunchFx,
 		onGoLive,
 		onStopLive,
@@ -81,6 +90,7 @@
 		onMinimize,
 		onExpand,
 		onOpenDeck,
+		onOpenStudio,
 		onClose,
 		onNotify
 	}: Props = $props();
@@ -112,9 +122,16 @@
 	// Cached DOM refs for zero-60Hz-Svelte-churn playhead LED updates
 	const desktopStepRefs = new Map<string, HTMLElement>();
 	const mobileStepRefs = new Map<number, HTMLElement>();
+	const bankBtnRefs = new Map<number, HTMLElement>();
 	let lastHighlightedCol = -1;
+	let lastPlayingBank = -1;
+	let lastQueuedBank = -1;
 	let playheadRaf: number | null = null;
 	let heldFxPointerId: number | null = null;
+	let lastMode: 'dock' | 'mini' = mode;
+	let playingBankState = $state<0 | 1>(pattern.chainMode === 'B' ? 1 : 0);
+	let queuedBankState = $state<0 | 1 | null>(null);
+	const isKnownPreset = $derived(GROOVEBOX_PRESETS.some((p) => p.presetId === pattern.presetId));
 
 	// Pointer-capture rotary knob drag state
 	let draggingKnob: {
@@ -155,13 +172,31 @@
 		};
 	}
 
+	function registerBankBtn(node: HTMLElement, idx: number) {
+		bankBtnRefs.set(idx, node);
+		return {
+			destroy() {
+				if (bankBtnRefs.get(idx) === node) bankBtnRefs.delete(idx);
+			}
+		};
+	}
+
 	function clearPlayheadHighlights() {
-		if (lastHighlightedCol < 0) return;
-		for (const tr of GROOVEBOX_TRACKS) {
-			desktopStepRefs.get(`${tr}_${lastHighlightedCol}`)?.classList.remove('is-playhead');
+		if (lastHighlightedCol >= 0) {
+			for (const tr of GROOVEBOX_TRACKS) {
+				desktopStepRefs.get(`${tr}_${lastHighlightedCol}`)?.classList.remove('is-playhead');
+			}
+			mobileStepRefs.get(lastHighlightedCol)?.classList.remove('is-playhead');
+			lastHighlightedCol = -1;
 		}
-		mobileStepRefs.get(lastHighlightedCol)?.classList.remove('is-playhead');
-		lastHighlightedCol = -1;
+		if (lastPlayingBank >= 0) {
+			bankBtnRefs.get(lastPlayingBank)?.classList.remove('is-playing-bank');
+			lastPlayingBank = -1;
+		}
+		if (lastQueuedBank >= 0) {
+			bankBtnRefs.get(lastQueuedBank)?.classList.remove('is-queued-bank');
+			lastQueuedBank = -1;
+		}
 	}
 
 	function startPlayheadLoop() {
@@ -173,16 +208,34 @@
 				return;
 			}
 			const ph = getPlayheadState();
-			const col = ph.playing && ph.bank === activeBank ? ph.step : ph.playing ? -1 : -1;
+			const col = ph.playing && ph.bank === activeBank ? ph.step : -1;
 			if (col !== lastHighlightedCol) {
-				clearPlayheadHighlights();
+				if (lastHighlightedCol >= 0) {
+					for (const tr of GROOVEBOX_TRACKS) {
+						desktopStepRefs.get(`${tr}_${lastHighlightedCol}`)?.classList.remove('is-playhead');
+					}
+					mobileStepRefs.get(lastHighlightedCol)?.classList.remove('is-playhead');
+				}
 				if (col >= 0 && col < GROOVEBOX_STEPS_PER_BANK) {
 					for (const tr of GROOVEBOX_TRACKS) {
 						desktopStepRefs.get(`${tr}_${col}`)?.classList.add('is-playhead');
 					}
 					mobileStepRefs.get(col)?.classList.add('is-playhead');
-					lastHighlightedCol = col;
 				}
+				lastHighlightedCol = col;
+			}
+			if (ph.bank !== lastPlayingBank) {
+				if (lastPlayingBank >= 0) bankBtnRefs.get(lastPlayingBank)?.classList.remove('is-playing-bank');
+				bankBtnRefs.get(ph.bank)?.classList.add('is-playing-bank');
+				lastPlayingBank = ph.bank;
+				playingBankState = ph.bank;
+			}
+			const qBank = ph.queuedIdx !== undefined && ph.queuedIdx !== null ? ph.queuedIdx : -1;
+			if (qBank !== lastQueuedBank) {
+				if (lastQueuedBank >= 0) bankBtnRefs.get(lastQueuedBank)?.classList.remove('is-queued-bank');
+				if (qBank >= 0) bankBtnRefs.get(qBank)?.classList.add('is-queued-bank');
+				lastQueuedBank = qBank;
+				queuedBankState = qBank === 0 || qBank === 1 ? qBank : null;
 			}
 			playheadRaf = requestAnimationFrame(tick);
 		};
@@ -190,6 +243,10 @@
 	}
 
 	$effect(() => {
+		if (mode !== lastMode) {
+			lastMode = mode;
+			releasePunchFx();
+		}
 		if (isPlaying && mode === 'dock') {
 			startPlayheadLoop();
 		} else {
@@ -198,6 +255,8 @@
 				playheadRaf = null;
 			}
 			clearPlayheadHighlights();
+			playingBankState = pattern.chainMode === 'B' ? 1 : 0;
+			queuedBankState = null;
 		}
 	});
 
@@ -223,8 +282,58 @@
 
 	function handleChainMode(chainMode: GrooveboxChainMode) {
 		onPatternChange({ ...pattern, chainMode }, 'instant');
-		if (chainMode === 'A') activeBank = 0;
-		else if (chainMode === 'B') activeBank = 1;
+		if (chainMode === 'A') {
+			activeBank = 0;
+			onSelectBank?.(0, bankQuantize);
+		} else if (chainMode === 'B') {
+			activeBank = 1;
+			onSelectBank?.(1, bankQuantize);
+		}
+	}
+
+	/** Context-aware A/B bank tap (zero hidden Shift/Alt modifiers):
+	 * - Stopped: immediate Play + Edit switch.
+	 * - Playing Local Cue: FOLLOW (switches active playback + edit).
+	 * - Playing Live: auto-PEEK (changes edit view only; Launch button pushes live).
+	 */
+	function handleBankTap(bank: 0 | 1) {
+		activeBank = bank;
+		if (!isPlaying || cueMode === 'local') {
+			playingBankState = bank;
+			if (onSelectBank) {
+				onSelectBank(bank, bankQuantize);
+			} else {
+				onPatternChange({ ...pattern, chainMode: bank === 0 ? 'A' : 'B' }, 'instant');
+			}
+		}
+	}
+
+	function handleLaunchEditedBank() {
+		if (onSelectBank) {
+			onSelectBank(activeBank, bankQuantize);
+		} else {
+			onPatternChange({ ...pattern, chainMode: activeBank === 0 ? 'A' : 'B' }, 'instant');
+		}
+		queuedBankState = activeBank;
+	}
+
+	function handleKnobWheelDelta(key: keyof GrooveboxKnobs, delta: number) {
+		const nextVal = Math.max(0, Math.min(100, pattern.knobs[key] + delta));
+		if (nextVal === pattern.knobs[key]) return;
+		onPatternChange({ ...pattern, knobs: { ...pattern.knobs, [key]: nextVal } }, 'knob');
+	}
+
+	function handleMelodicStepWheel(trackId: 'bass' | 'lead', col: number, delta: number) {
+		selectedTrack = trackId;
+		selectedStep = col;
+		const globalIdx = bankOffset + col;
+		const cur = pattern[trackId][globalIdx];
+		const baseDeg = cur?.on ? cur.degree : trackId === 'lead' ? 7 : 0;
+		const nextDeg = Math.max(0, Math.min(14, baseDeg + delta));
+		if (cur?.on && nextDeg === cur.degree) return;
+		const next = setMelodicStep(pattern, trackId, globalIdx, { on: true, degree: nextDeg });
+		onPatternChange(next, 'step');
+		if (!isPlaying) onPreviewTrack?.(trackId, nextDeg);
 	}
 
 	function handleMutate() {
@@ -417,8 +526,9 @@
 
 	// --- Scoped Keyboard Handling ---
 	function handleWindowKeyDown(e: KeyboardEvent) {
-		const tag = (e.target as HTMLElement | null)?.tagName;
-		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+		const target = e.target as HTMLElement | null;
+		const tag = target?.tagName;
+		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
 		if (e.code === 'Escape' && mode === 'dock') {
 			e.preventDefault();
 			onMinimize();
@@ -523,18 +633,24 @@
 				{isPlaying ? '■ STOP' : '▶ PLAY'}
 			</button>
 
-			<div class="bpm-box" aria-label="Tempo BPM">
-				<button type="button" class="tiny-btn" onclick={() => handleBpmDelta(-2)} aria-label="Decrease BPM">−</button>
+			<div class="bpm-box" aria-label="Tempo BPM" title="Scroll wheel: ±1 BPM (Shift ±5)" use:wheelStep={{ step: 1, shiftStep: 5, onStep: (d) => handleBpmDelta(d) }}>
+				<button type="button" class="tiny-btn" onclick={() => handleBpmDelta(-1)} aria-label="Decrease BPM">−</button>
 				<span class="bpm-val">{pattern.bpm}</span>
-				<button type="button" class="tiny-btn" onclick={() => handleBpmDelta(2)} aria-label="Increase BPM">+</button>
+				<button type="button" class="tiny-btn" onclick={() => handleBpmDelta(1)} aria-label="Increase BPM">+</button>
 			</div>
 
 			<select
 				class="hw-select preset-select"
-				value={pattern.presetId}
-				onchange={(e) => handlePresetSelect((e.currentTarget as HTMLSelectElement).value)}
+				value={isKnownPreset ? pattern.presetId : 'custom'}
+				onchange={(e) => {
+					const val = (e.currentTarget as HTMLSelectElement).value;
+					if (val !== 'custom') handlePresetSelect(val);
+				}}
 				aria-label="Factory Preset"
 			>
+				{#if !isKnownPreset}
+					<option value="custom">Custom: {pattern.name}</option>
+				{/if}
 				{#each GROOVEBOX_PRESETS as pr (pr.presetId)}
 					<option value={pr.presetId}>{pr.name}</option>
 				{/each}
@@ -545,15 +661,19 @@
 			<div class="bank-group" role="group" aria-label="Pattern Bank">
 				<button
 					type="button"
-					class="tiny-btn {activeBank === 0 ? 'on' : ''}"
-					onclick={() => (activeBank = 0)}
+					class="tiny-btn bank-pill {activeBank === 0 ? 'is-edit-bank' : ''} {isPlaying && playingBankState === 0 ? 'is-playing-bank' : ''} {queuedBankState === 0 ? 'is-queued-bank' : ''}"
+					use:registerBankBtn={0}
+					onclick={() => handleBankTap(0)}
+					title={isPlaying && cueMode === 'live' ? 'Peek Bank A (use Launch to switch live)' : 'Select Bank A'}
 				>
 					A
 				</button>
 				<button
 					type="button"
-					class="tiny-btn {activeBank === 1 ? 'on' : ''}"
-					onclick={() => (activeBank = 1)}
+					class="tiny-btn bank-pill {activeBank === 1 ? 'is-edit-bank' : ''} {isPlaying && playingBankState === 1 ? 'is-playing-bank' : ''} {queuedBankState === 1 ? 'is-queued-bank' : ''}"
+					use:registerBankBtn={1}
+					onclick={() => handleBankTap(1)}
+					title={isPlaying && cueMode === 'live' ? 'Peek Bank B (use Launch to switch live)' : 'Select Bank B'}
 				>
 					B
 				</button>
@@ -565,7 +685,34 @@
 				>
 					A↔B
 				</button>
+				{#if isPlaying && cueMode === 'live'}
+					<span class="peek-tag" title="Live mode peeks silently until you click Launch">PEEK</span>
+					<button
+						type="button"
+						class="tiny-btn quant-btn"
+						onclick={() => onQuantizeChange?.(bankQuantize === 'bar' ? 'step16' : 'bar')}
+						title="Bank launch quantization"
+					>
+						{bankQuantize === 'bar' ? 'BAR' : '1/16'}
+					</button>
+					{#if activeBank !== playingBankState}
+						<button
+							type="button"
+							class="tiny-btn launch-chip"
+							onclick={handleLaunchEditedBank}
+							title="Launch Bank {activeBank === 0 ? 'A' : 'B'} live"
+						>
+							▶ {activeBank === 0 ? 'A' : 'B'}
+						</button>
+					{/if}
+				{/if}
 			</div>
+
+			{#if onOpenStudio}
+				<button type="button" class="hw-btn studio-btn" onclick={onOpenStudio} title="Open full Synth Studio (8 patterns, Mixer, WAV/MIDI Export)">
+					🎹 Studio
+				</button>
+			{/if}
 
 			{#if cueMode === 'live'}
 				<button type="button" class="hw-btn live-btn on" onclick={onStopLive} title="Stop Broadcasting">
@@ -703,7 +850,16 @@
 									class="step-led {col % 4 === 0 ? 'beat-start' : ''} {isOn ? 'on' : ''} {isAccent ? 'accent' : ''} {isSlide ? 'slide' : ''} {selectedTrack === tr && selectedStep === col ? 'focused' : ''}"
 									style="--tr-color: {meta.color};"
 									use:registerDesktopStep={`${tr}_${col}`}
+									use:wheelStep={{
+										step: 1,
+										shiftStep: currentScale.intervals.length,
+										disabled: isDrum,
+										onStep: (d) => {
+											if (!isDrum) handleMelodicStepWheel(tr as 'bass' | 'lead', col, d);
+										}
+									}}
 									onclick={() => handleStepTap(tr, col)}
+									title={!isDrum ? 'Click to toggle • Scroll wheel: pitch (Shift octave)' : undefined}
 									aria-label="{meta.label} step {col + 1}{isOn ? (isAccent ? ' accent' : ' active') : ''}"
 								>
 									{#if isOn && !isDrum && melStep}
@@ -723,7 +879,15 @@
 						<span class="mel-tag" style="color: {TRACK_META[selectedMelodicTrack].color};">
 							{TRACK_META[selectedMelodicTrack].label} #{selectedStep + 1}
 						</span>
-						<span class="mel-note-name">
+						<span
+							class="mel-note-name wheelable"
+							title="Scroll wheel: ±1 scale degree (Shift octave)"
+							use:wheelStep={{
+								step: 1,
+								shiftStep: currentScale.intervals.length,
+								onStep: (d) => handleMelodicPitchDelta(d)
+							}}
+						>
 							{scaleDegreeToNoteName(
 								pattern.scaleId,
 								selectedMelStepObj.degree,
@@ -838,8 +1002,11 @@
 								onpointermove={handleKnobPointerMove}
 								onpointerup={handleKnobPointerUp}
 								onpointercancel={handleKnobPointerUp}
+								onlostpointercapture={handleKnobPointerUp}
 								ondblclick={() => handleKnobDoubleClick(km.key)}
 								onkeydown={(e) => handleKnobKeyDown(e, km.key)}
+								use:wheelStep={{ step: 2, shiftStep: 10, onStep: (d) => handleKnobWheelDelta(km.key, d) }}
+								title="{km.label}: drag, arrow keys, or scroll wheel (±2, Shift ±10)"
 							>
 								<svg viewBox="0 0 40 40" class="knob-svg" aria-hidden="true">
 									<circle cx="20" cy="20" r="15" class="knob-ring" />
@@ -907,7 +1074,13 @@
 	}
 
 	.po98-dock.is-mini {
-		height: 42px;
+		position: relative;
+		left: auto;
+		right: auto;
+		bottom: auto;
+		flex-shrink: 0;
+		min-height: 44px;
+		height: auto;
 		padding: 4px 8px max(4px, env(safe-area-inset-bottom, 0px));
 		justify-content: center;
 	}
@@ -1043,6 +1216,56 @@
 		background: #4d7c0f;
 		border-color: #a3e635;
 		color: #f7fee7;
+	}
+
+	.bank-pill {
+		position: relative;
+	}
+	.bank-pill.is-edit-bank {
+		border-color: #00e5ff;
+		box-shadow: inset 0 0 0 1px #00e5ff;
+		color: #e0f2fe;
+	}
+	:global(.po98-dock .bank-pill.is-playing-bank) {
+		background: #065f46;
+		border-color: #34d399;
+		color: #ecfdf5;
+	}
+	:global(.po98-dock .bank-pill.is-queued-bank) {
+		animation: po98-blink-amber 0.45s steps(2, start) infinite;
+		border-color: #fbbf24;
+		color: #fef3c7;
+	}
+	@keyframes po98-blink-amber {
+		to {
+			background: #92400e;
+		}
+	}
+	.peek-tag {
+		font-size: 8px;
+		font-weight: 900;
+		color: #38bdf8;
+		padding: 0 3px;
+		letter-spacing: 0.4px;
+	}
+	.quant-btn {
+		color: #fde047;
+		border-color: #ca8a04;
+		font-size: 9px;
+	}
+	.launch-chip {
+		background: #b91c1c;
+		border-color: #fca5a5;
+		color: #fff;
+		animation: po98-blink-amber 0.7s ease-in-out infinite alternate;
+	}
+	.studio-btn {
+		background: #312e81;
+		border-color: #818cf8;
+		color: #e0e7ff;
+	}
+	.wheelable {
+		cursor: ns-resize;
 	}
 
 	.play-btn.active {
@@ -1289,8 +1512,8 @@
 	}
 
 	/* Direct DOM playhead class toggled at rAF rate (zero Svelte re-renders!) */
-	:global(.step-led.is-playhead),
-	:global(.po-touch-pad.is-playhead) {
+	:global(.po98-dock .step-led.is-playhead),
+	:global(.po98-dock .po-touch-pad.is-playhead) {
 		box-shadow: inset 0 0 0 2px #fde047, 0 0 10px rgba(253, 224, 71, 0.75) !important;
 	}
 
@@ -1477,7 +1700,17 @@
 	@container mmo (max-width: 640px) {
 		.po98-dock.is-dock {
 			height: auto;
-			max-height: 326px;
+			max-height: 360px;
+			overflow-y: auto;
+		}
+		.po98-topbar {
+			flex-wrap: wrap;
+			overflow-x: visible;
+			gap: 4px;
+		}
+		.po98-topbar .hw-btn,
+		.po98-topbar .tiny-btn {
+			min-height: 34px;
 		}
 		.hide-sm {
 			display: none;

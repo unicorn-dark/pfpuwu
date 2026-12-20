@@ -41,7 +41,10 @@
 		onTipDj: () => void;
 		onToggleDance: () => void;
 		onOpenSynth?: () => void;
+		onOpenStudio?: () => void;
 		musicSource?: 'deck' | 'groovebox';
+		grooveboxTitle?: string;
+		grooveboxBpm?: number;
 		isGuest?: boolean;
 	}
 
@@ -72,7 +75,10 @@
 		onTipDj,
 		onToggleDance,
 		onOpenSynth,
+		onOpenStudio,
 		musicSource = 'deck',
+		grooveboxTitle = 'PO-98 Live',
+		grooveboxBpm = 128,
 		isGuest = false
 	}: Props = $props();
 
@@ -109,8 +115,12 @@
 	const peakHold = new Float32Array(24);
 	const cleanTimers = new Set<number>();
 
+	const DROP_HUE_PALETTE = Array.from({ length: 360 }, (_, h) => `hsl(${h}, 95%, 56%)`);
+
 	const activeTrack = $derived(DJ_TRACKS.find((t) => t.id === currentTrackId) || DJ_TRACKS[0]);
-	const effectiveBpm = $derived(Math.round(activeTrack.bpm * tempoRatio));
+	const effectiveBpm = $derived(
+		musicSource === 'groovebox' ? grooveboxBpm : Math.round(activeTrack.bpm * tempoRatio)
+	);
 	const filteredTracks = $derived(
 		selectedGenre === 'All'
 			? DJ_TRACKS
@@ -196,8 +206,47 @@
 		backdropPressStarted = false;
 	}
 
+	function stopFftLoop() {
+		if (fftRaf !== null) {
+			cancelAnimationFrame(fftRaf);
+			fftRaf = null;
+		}
+	}
+
+	function drawFftStaticIdle() {
+		if (!fftCanvas) return;
+		const ctx = fftCanvas.getContext('2d');
+		if (!ctx) return;
+		const w = fftCanvas.width;
+		const h = fftCanvas.height;
+		ctx.fillStyle = '#070511';
+		ctx.fillRect(0, 0, w, h);
+		ctx.strokeStyle = 'rgba(0, 255, 255, 0.1)';
+		ctx.lineWidth = 1;
+		for (let y = 14; y < h; y += 14) {
+			ctx.beginPath();
+			ctx.moveTo(0, y);
+			ctx.lineTo(w, y);
+			ctx.stroke();
+		}
+		const barCount = FFT_BAR_BINS.length;
+		const gap = 2;
+		const barW = Math.floor((w - gap * (barCount - 1) - 8) / barCount);
+		const startX = Math.floor((w - (barW * barCount + gap * (barCount - 1))) / 2);
+		ctx.fillStyle = '#1e293b';
+		for (let i = 0; i < barCount; i++) {
+			ctx.fillRect(startX + i * (barW + gap), h - 6, barW, 3);
+		}
+	}
+
 	function startFftLoop() {
+		if (fftRaf !== null) return;
 		const draw = () => {
+			if (!isMusicPlaying || (typeof document !== 'undefined' && document.hidden)) {
+				stopFftLoop();
+				drawFftStaticIdle();
+				return;
+			}
 			if (fftCanvas) {
 				const ctx = fftCanvas.getContext('2d');
 				if (ctx) {
@@ -237,13 +286,11 @@
 
 					for (let i = 0; i < barCount; i++) {
 						const binIdx = Math.min(bins.length - 1, FFT_BAR_BINS[i]);
-						const raw = isMusicPlaying ? bins[binIdx] / 255 : 0;
+						const raw = bins[binIdx] / 255;
 						const val =
 							raw > 0.01
 								? raw
-								: isMusicPlaying
-									? 0.08 + 0.06 * Math.abs(Math.sin(nowTs * 0.005 + i * 0.5))
-									: 0.04;
+								: 0.08 + 0.06 * Math.abs(Math.sin(nowTs * 0.005 + i * 0.5));
 
 						if (val > peakHold[i]) peakHold[i] = val;
 						else peakHold[i] = Math.max(val, peakHold[i] - 0.016);
@@ -253,8 +300,8 @@
 						const y = h - 3 - barH;
 
 						if (dropLive) {
-							const hue = (nowTs * 0.25 + i * 16) % 360;
-							ctx.fillStyle = `hsl(${hue}, 95%, 56%)`;
+							const hueIdx = Math.floor(nowTs * 0.25 + i * 16) % 360;
+							ctx.fillStyle = DROP_HUE_PALETTE[hueIdx];
 						} else {
 							ctx.fillStyle = cachedNormalGrad;
 						}
@@ -272,17 +319,37 @@
 		fftRaf = requestAnimationFrame(draw);
 	}
 
+	function handleVisibilityChange() {
+		if (document.hidden) {
+			stopFftLoop();
+		} else if (isMusicPlaying) {
+			startFftLoop();
+		}
+	}
+
+	$effect(() => {
+		if (isMusicPlaying && (typeof document === 'undefined' || !document.hidden)) {
+			startFftLoop();
+		} else {
+			stopFftLoop();
+			drawFftStaticIdle();
+		}
+	});
+
 	onMount(() => {
 		window.addEventListener('keydown', handleKeyDown);
+		document.addEventListener('visibilitychange', handleVisibilityChange);
 		clockInterval = window.setInterval(() => {
 			clockNowMs = Date.now();
 		}, 250);
-		startFftLoop();
+		if (isMusicPlaying && !document.hidden) startFftLoop();
+		else drawFftStaticIdle();
 	});
 
 	onDestroy(() => {
 		window.removeEventListener('keydown', handleKeyDown);
-		if (fftRaf !== null) cancelAnimationFrame(fftRaf);
+		document.removeEventListener('visibilitychange', handleVisibilityChange);
+		stopFftLoop();
 		if (clockInterval !== null) window.clearInterval(clockInterval);
 		for (const id of cleanTimers) window.clearTimeout(id);
 		cleanTimers.clear();
@@ -301,10 +368,13 @@
 					<div class="deck-mode-switch" data-sfx="none">
 						<button type="button" class="dm-tab active">🪩 DJ Deck</button>
 						<button type="button" class="dm-tab" onclick={onOpenSynth}>🎛️ Pocket Synth</button>
+						{#if onOpenStudio}
+							<button type="button" class="dm-tab" onclick={onOpenStudio}>🎹 Studio</button>
+						{/if}
 					</div>
 				{/if}
 				{#if musicSource === 'groovebox'}
-					<span class="on-air-pill po-live-pill">PO-98 ON AIR</span>
+					<span class="on-air-pill po-live-pill">PO-98: {grooveboxTitle} ({effectiveBpm} BPM)</span>
 				{:else}
 					<span class="on-air-pill">🎧 ON AIR: @{activeDjUser || 'Auto-DJ'}</span>
 				{/if}

@@ -38,6 +38,7 @@ export class ClubAudioEngine {
     private mediaEl: HTMLAudioElement | null = null;
     private mediaSource: MediaElementAudioSourceNode | null = null;
     private usingCuratedAudio = false;
+    private playGen = 0;
 
     /** Fired at the end of every 4/4 bar (useful for auto-advancing the DJ queue). */
     public onBarCompleted: ((barCount: number) => void) | null = null;
@@ -126,18 +127,19 @@ export class ClubAudioEngine {
         this.playing = true;
         this.stepIdx = 0;
         this.barCount = 0;
+        const myGen = ++this.playGen;
 
         // Check optional curated audio override first
         const curatedUrl = CURATED_TRACK_URLS[track.id];
         if (curatedUrl) {
-            this.tryPlayCurated(ctx, curatedUrl);
+            this.tryPlayCurated(ctx, curatedUrl, myGen);
             return;
         }
 
         this.startLookaheadScheduler(ctx);
     }
 
-    private tryPlayCurated(ctx: AudioContext, url: string): void {
+    private tryPlayCurated(ctx: AudioContext, url: string, myGen: number): void {
         try {
             if (!this.mediaEl) {
                 this.mediaEl = new Audio();
@@ -153,13 +155,15 @@ export class ClubAudioEngine {
             this.mediaEl.playbackRate = this.tempoRatio;
             this.usingCuratedAudio = true;
             this.mediaEl.play().catch(() => {
-                // Graceful fallback to lookahead synth on decode/network block
+                // Ignore stale promise rejection after subsequent stop/playTrack
+                if (this.playGen !== myGen) return;
                 this.usingCuratedAudio = false;
                 if (this.playing && !this.musicMuted) {
                     this.startLookaheadScheduler(ctx);
                 }
             });
         } catch {
+            if (this.playGen !== myGen) return;
             this.usingCuratedAudio = false;
             this.startLookaheadScheduler(ctx);
         }
@@ -176,6 +180,7 @@ export class ClubAudioEngine {
     }
 
     public stop(): void {
+        this.playGen++;
         this.playing = false;
         if (this.schedulerTimer !== null) {
             window.clearInterval(this.schedulerTimer);

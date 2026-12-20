@@ -95,7 +95,7 @@ export class WorldNetworkManager {
     // Event callbacks
     public onChatReceived: (senderId: string, username: string, text: string) => void = () => {};
     public onEmoteReceived: (senderId: string, emote: string) => void = () => {};
-    public onDJTrackChanged: (trackId: number, djUser: string) => void = () => {};
+    public onDJTrackChanged: (trackId: number, djUser: string, meta?: { djId?: string; ep?: number }) => void = () => {};
     public onClubFxReceived: (payload: ClubFxEvent) => void = () => {};
     public onGraffitiPixel: (x: number, y: number, color: string, brush?: number) => void = () => {};
     public onGraffitiSnapshot: (dataUrl: string) => void = () => {};
@@ -305,13 +305,21 @@ export class WorldNetworkManager {
         if (zone === 'casino') {
             this.channel
                 .on('broadcast', { event: 'dj_track' }, ({ payload }: any) => {
-                    if (!payload) return;
+                    if (!payload || typeof payload.trackId !== 'number' || !Number.isFinite(payload.trackId)) return;
                     this.cancelPendingGbSyncReq();
-                    this.onDJTrackChanged(payload.trackId, payload.djUser);
+                    const meta =
+                        typeof payload.djId === 'string' || typeof payload.ep === 'number'
+                            ? {
+                                  djId: typeof payload.djId === 'string' ? payload.djId : undefined,
+                                  ep: typeof payload.ep === 'number' && Number.isFinite(payload.ep) ? payload.ep : undefined
+                              }
+                            : undefined;
+                    this.onDJTrackChanged(payload.trackId, typeof payload.djUser === 'string' ? payload.djUser : 'Club Neon', meta);
                 })
                 .on('broadcast', { event: 'club_fx' }, ({ payload }: any) => {
-                    if (!payload) return;
-                    if (payload.kind === 'gb_snap' || payload.kind === 'queue_sync') {
+                    if (!payload || typeof payload !== 'object' || typeof payload.kind !== 'string') return;
+                    if (payload.kind.length > 24) return;
+                    if (payload.kind === 'gb_snap' || payload.kind === 'gb_snap2') {
                         this.cancelPendingGbSyncReq();
                     }
                     this.onClubFxReceived(payload as ClubFxEvent);
@@ -335,6 +343,7 @@ export class WorldNetworkManager {
                             this.broadcastClubFx({
                                 kind: 'gb_sync_req',
                                 requesterId: this.localUserId,
+                                v: 2,
                                 ts: Date.now()
                             });
                         }
@@ -666,12 +675,15 @@ export class WorldNetworkManager {
         }
     }
 
-    public broadcastDJTrack(trackId: number, djUser: string) {
+    public broadcastDJTrack(trackId: number, djUser: string, meta?: { djId?: string; ep?: number }) {
         if (this.currentZoneName !== 'casino' || !this.channel) return;
+        const payload: Record<string, unknown> = { trackId, djUser };
+        if (meta?.djId) payload.djId = meta.djId;
+        if (typeof meta?.ep === 'number' && Number.isFinite(meta.ep)) payload.ep = meta.ep;
         this.channel.send({
             type: 'broadcast',
             event: 'dj_track',
-            payload: { trackId, djUser }
+            payload
         });
     }
 
