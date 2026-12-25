@@ -17,6 +17,23 @@ import {
     type DuelRole,
     type ShotgunMatchState
 } from '$lib/game/activities/shotgunDuel';
+import {
+    ServerTimingCollector,
+    isServerTimingAuthorized
+} from '$lib/server/serverTiming';
+import { verifySupabaseJwtLocally } from '$lib/server/supabaseJwt';
+
+function timedJson(timing: ServerTimingCollector, body: unknown, status?: number) {
+    const headers = timing.applyHeaders();
+    const hasHeaders = Object.keys(headers).length > 0;
+    if (status !== undefined || hasHeaders) {
+        return json(body, {
+            ...(status !== undefined ? { status } : {}),
+            ...(hasHeaders ? { headers } : {})
+        });
+    }
+    return json(body);
+}
 
 const LOBBY_TTL_MS = 90_000;
 const VALID_WAGER_SET = new Set<number>(DOJO_VALID_WAGERS);
@@ -40,15 +57,42 @@ function getSupabaseAdmin(): { admin: SupabaseClient | null; error?: string } {
     };
 }
 
+function isMissingDojoRpcError(
+    error: { code?: string; message?: string } | null | undefined,
+    fnName: string
+): boolean {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '').toLowerCase();
+    return (
+        code === '42883' ||
+        code === 'PGRST202' ||
+        msg.includes('unknown rpc') ||
+        msg.includes('could not find the function') ||
+        msg.includes(fnName.toLowerCase())
+    );
+}
+
 async function authenticateRequest(
     request: Request,
-    admin: SupabaseClient
+    admin: SupabaseClient,
+    allowLocalJwt = false
 ): Promise<{ userId: string } | { response: Response }> {
     const authHeader = request.headers.get('authorization') || '';
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     const accessToken = match?.[1]?.trim() || '';
     if (!accessToken) {
         return { response: json({ ok: false, error: 'Authentication required' }, { status: 401 }) };
+    }
+    if (allowLocalJwt) {
+        const supabaseUrl = env.PUBLIC_SUPABASE_URL || env.SUPABASE_URL || PUBLIC_SUPABASE_URL;
+        const verified = await verifySupabaseJwtLocally(accessToken, {
+            supabaseUrl,
+            jwksUrl: env.SUPABASE_JWKS_URL
+        });
+        if (verified?.userId) {
+            return { userId: verified.userId };
+        }
     }
     const { data, error } = await admin.auth.getUser(accessToken);
     if (error || !data?.user?.id) {
@@ -268,6 +312,16 @@ async function recordPvpStatsBestEffort(
 
 async function cancelStaleOpenLobbiesForHost(admin: SupabaseClient, hostId: string) {
     const cutoffIso = new Date(Date.now() - LOBBY_TTL_MS).toISOString();
+    // B8-sql: Single-RTT atomic SKIP LOCKED stale lobby sweep + refund
+    const { error: rpcErr } = await admin.rpc('dojo_cancel_stale_lobbies', {
+        p_host_id: hostId,
+        p_cutoff: cutoffIso,
+        p_cancel_all: false
+    });
+    if (!rpcErr) return;
+    if (!isMissingDojoRpcError(rpcErr, 'dojo_cancel_stale_lobbies')) return;
+
+    // Pre-migration fallback
     const { data: staleRows } = await admin
         .from('dojo_matches')
         .select('id, wager, version')
@@ -297,34 +351,62 @@ async function cancelStaleOpenLobbiesForHost(admin: SupabaseClient, hostId: stri
     }
 }
 
-export const GET: RequestHandler = async ({ request, url }) => {
+export const GET: RequestHandler = async ({ request, url, cookies }) => {
+    const timing = new ServerTimingCollector(
+        isServerTimingAuthorized(cookies, env.ADMIN_PASSWORD)
+    );
     try {
         const { admin, error: cfgErr } = getSupabaseAdmin();
-        if (!admin) return json({ ok: false, error: cfgErr }, { status: 500 });
+        if (!admin) return timedJson(timing, { ok: false, error: cfgErr }, 500);
 
-        const auth = await authenticateRequest(request, admin);
+        const auth = await timing.timeAsync('auth', () => authenticateRequest(request, admin, true));
         if ('response' in auth) return auth.response;
         const { userId } = auth;
 
         const matchId = (url.searchParams.get('matchId') || '').trim();
         if (matchId) {
             if (!UUID_RE.test(matchId)) {
-                return json({ ok: false, error: 'Invalid matchId.' }, { status: 400 });
+                return timedJson(timing, { ok: false, error: 'Invalid matchId.' }, 400);
             }
-            const { data: row, error } = await admin
-                .from('dojo_matches')
-                .select('*')
-                .eq('id', matchId)
-                .maybeSingle();
+            const { data: row, error } = await timing.timeAsync(
+                'match',
+                async () =>
+                    await admin
+                        .from('dojo_matches')
+                        .select('*')
+                        .eq('id', matchId)
+                        .maybeSingle()
+            );
 
             if (error || !row) {
-                return json({ ok: false, error: 'Match not found.' }, { status: 404 });
+                return timedJson(timing, { ok: false, error: 'Match not found.' }, 404);
             }
             if (row.status !== 'open' && row.host_id !== userId && row.guest_id !== userId) {
-                return json({ ok: false, error: 'Forbidden.' }, { status: 403 });
+                return timedJson(timing, { ok: false, error: 'Forbidden.' }, 403);
             }
-            const myChips = await loadUserChipBalance(admin, userId);
-            return json({
+
+            // B8-client conditional poll: skip loadUserChipBalance when match version is unchanged
+            // AND status !== 'finished' (terminal finished polls ALWAYS return authoritative myChips!).
+            const sinceVersionRaw = url.searchParams.get('sinceVersion');
+            const sinceVersion =
+                sinceVersionRaw !== null && sinceVersionRaw !== ''
+                    ? parseInt(sinceVersionRaw, 10)
+                    : Number.NaN;
+            if (
+                Number.isFinite(sinceVersion) &&
+                Number(row.version ?? -1) === sinceVersion &&
+                row.status !== 'finished'
+            ) {
+                return timedJson(timing, {
+                    ok: true,
+                    unchanged: true,
+                    status: row.status,
+                    version: Number(row.version ?? 0)
+                });
+            }
+
+            const myChips = await timing.timeAsync('chips', () => loadUserChipBalance(admin, userId));
+            return timedJson(timing, {
                 ok: true,
                 status: row.status,
                 view: row.status === 'open' || row.status === 'cancelled' ? null : toPublicView(stateFromRow(row)),
@@ -333,37 +415,44 @@ export const GET: RequestHandler = async ({ request, url }) => {
         }
 
         // List open lobbies (after lazily expiring caller's own stale open lobbies)
-        await cancelStaleOpenLobbiesForHost(admin, userId);
+        await timing.timeAsync('stale', () => cancelStaleOpenLobbiesForHost(admin, userId));
         const cutoffIso = new Date(Date.now() - LOBBY_TTL_MS).toISOString();
-        const { data: openRows } = await admin
-            .from('dojo_matches')
-            .select('id, host_id, wager, status, state_json, created_at')
-            .eq('status', 'open')
-            .gte('created_at', cutoffIso)
-            .order('created_at', { ascending: false })
-            .limit(20);
+        const { data: openRows } = await timing.timeAsync(
+            'match',
+            async () =>
+                await admin
+                    .from('dojo_matches')
+                    .select('id, host_id, wager, status, state_json, created_at')
+                    .eq('status', 'open')
+                    .gte('created_at', cutoffIso)
+                    .order('created_at', { ascending: false })
+                    .limit(20)
+        );
 
         const lobbies = Array.isArray(openRows) ? openRows.map(lobbyFromRow) : [];
         const myOpenLobby = lobbies.find((l) => l.hostId === userId) || null;
-        const myChips = await loadUserChipBalance(admin, userId);
+        const myChips = await timing.timeAsync('chips', () => loadUserChipBalance(admin, userId));
 
-        return json({
+        return timedJson(timing, {
             ok: true,
             lobbies,
             myOpenMatchId: myOpenLobby?.matchId || null,
             myChips
         });
     } catch (err: any) {
-        return json({ ok: false, error: err?.message || 'Internal dojo error' }, { status: 500 });
+        return timedJson(timing, { ok: false, error: err?.message || 'Internal dojo error' }, 500);
     }
 };
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, cookies }) => {
+    const timing = new ServerTimingCollector(
+        isServerTimingAuthorized(cookies, env.ADMIN_PASSWORD)
+    );
     try {
         const { admin, error: cfgErr } = getSupabaseAdmin();
-        if (!admin) return json({ ok: false, error: cfgErr }, { status: 500 });
+        if (!admin) return timedJson(timing, { ok: false, error: cfgErr }, 500);
 
-        const auth = await authenticateRequest(request, admin);
+        const auth = await timing.timeAsync('auth', () => authenticateRequest(request, admin));
         if ('response' in auth) return auth.response;
         const { userId } = auth;
 
@@ -387,8 +476,53 @@ export const POST: RequestHandler = async ({ request }) => {
 
             const rawTarget = typeof body.targetUserId === 'string' ? body.targetUserId.trim() : '';
             const targetUserId = rawTarget && UUID_RE.test(rawTarget) && rawTarget !== userId ? rawTarget : null;
+            const host = await loadParticipant(admin, userId, body.avatarUrl);
 
-            // Cancel & refund any existing open lobbies owned by this host
+            // B8-sql: Single-transaction cancel prior lobbies + debit escrow + insert open match
+            const { data: atomicCreate, error: createRpcErr } = await timing.timeAsync(
+                'escrow',
+                async () =>
+                    await admin.rpc('dojo_create_match_escrow', {
+                        p_host_id: userId,
+                        p_wager: wager,
+                        p_state_json: { host, targetUserId }
+                    })
+            );
+
+            if (!createRpcErr && atomicCreate) {
+                const res = atomicCreate as {
+                    ok?: boolean;
+                    error?: string;
+                    new_balance?: number;
+                    match?: any;
+                };
+                if (!res.ok || !res.match) {
+                    return timedJson(
+                        timing,
+                        {
+                            ok: false,
+                            error: res.error || 'Insufficient $UWU.',
+                            myChips:
+                                typeof res.new_balance === 'number'
+                                    ? Number(res.new_balance)
+                                    : undefined
+                        },
+                        400
+                    );
+                }
+                return timedJson(timing, {
+                    ok: true,
+                    lobby: lobbyFromRow(res.match),
+                    myChips:
+                        typeof res.new_balance === 'number' ? Number(res.new_balance) : undefined
+                });
+            }
+
+            if (createRpcErr && !isMissingDojoRpcError(createRpcErr, 'dojo_create_match_escrow')) {
+                return timedJson(timing, { ok: false, error: createRpcErr.message || 'Could not open table.' }, 500);
+            }
+
+            // Pre-migration fallback: cancel & refund any existing open lobbies owned by this host
             const { data: existingOpen } = await admin
                 .from('dojo_matches')
                 .select('id, wager, version')
@@ -415,7 +549,6 @@ export const POST: RequestHandler = async ({ request }) => {
                 }
             }
 
-            // Deduct new wager into escrow atomically
             const debit = await escrowTransfer(admin, userId, -wager);
             if (!debit.ok) {
                 return json(
@@ -424,7 +557,6 @@ export const POST: RequestHandler = async ({ request }) => {
                 );
             }
 
-            const host = await loadParticipant(admin, userId, body.avatarUrl);
             const nowIso = new Date().toISOString();
             const { data: inserted, error: insertErr } = await admin
                 .from('dojo_matches')
@@ -442,7 +574,6 @@ export const POST: RequestHandler = async ({ request }) => {
                 .single();
 
             if (insertErr || !inserted) {
-                // Roll back escrowed wager immediately
                 const refund = await escrowTransfer(admin, userId, +wager);
                 return json(
                     {
@@ -466,6 +597,44 @@ export const POST: RequestHandler = async ({ request }) => {
             if (!UUID_RE.test(matchId)) {
                 return json({ ok: false, error: 'Invalid matchId.' }, { status: 400 });
             }
+
+            // B8-sql: Single-transaction cancel + refund
+            const { data: atomicCancel, error: cancelRpcErr } = await timing.timeAsync(
+                'escrow',
+                async () =>
+                    await admin.rpc('dojo_cancel_lobby_escrow', {
+                        p_match_id: matchId,
+                        p_host_id: userId
+                    })
+            );
+            if (!cancelRpcErr && atomicCancel) {
+                const res = atomicCancel as {
+                    ok?: boolean;
+                    status_code?: number;
+                    error?: string;
+                    new_balance?: number;
+                };
+                if (!res.ok) {
+                    return timedJson(
+                        timing,
+                        {
+                            ok: false,
+                            error: res.error || 'Could not cancel table.',
+                            myChips:
+                                typeof res.new_balance === 'number'
+                                    ? Number(res.new_balance)
+                                    : undefined
+                        },
+                        res.status_code || 409
+                    );
+                }
+                return timedJson(timing, {
+                    ok: true,
+                    myChips:
+                        typeof res.new_balance === 'number' ? Number(res.new_balance) : undefined
+                });
+            }
+
             const { data: row } = await admin
                 .from('dojo_matches')
                 .select('id, host_id, wager, status, version')
@@ -531,14 +700,6 @@ export const POST: RequestHandler = async ({ request }) => {
             }
 
             const wager = Number(row.wager || 0);
-            const debit = await escrowTransfer(admin, userId, -wager);
-            if (!debit.ok) {
-                return json(
-                    { ok: false, error: debit.error || 'Insufficient $UWU.', myChips: debit.newBalance },
-                    { status: 400 }
-                );
-            }
-
             const host: DuelParticipant =
                 storedMeta.host || (await loadParticipant(admin, String(row.host_id)));
             const guest = await loadParticipant(admin, userId, body.avatarUrl);
@@ -554,6 +715,63 @@ export const POST: RequestHandler = async ({ request }) => {
             );
             const nextVersion = Number(row.version || 0) + 1;
             const matchState: ShotgunMatchState = { ...init, version: nextVersion };
+
+            // B8-sql: Single-transaction join + guest debit + active match transition
+            const { data: atomicJoin, error: joinRpcErr } = await timing.timeAsync(
+                'escrow',
+                async () =>
+                    await admin.rpc('dojo_join_match_escrow', {
+                        p_match_id: matchId,
+                        p_guest_id: userId,
+                        p_expected_version: Number(row.version || 0),
+                        p_shells: matchState.shells,
+                        p_state_json: sanitizeStateForStorage(matchState),
+                        p_turn_expires_at: matchState.turnExpiresAt
+                    })
+            );
+
+            if (!joinRpcErr && atomicJoin) {
+                const res = atomicJoin as {
+                    ok?: boolean;
+                    status_code?: number;
+                    error?: string;
+                    new_balance?: number;
+                };
+                if (!res.ok) {
+                    return timedJson(
+                        timing,
+                        {
+                            ok: false,
+                            error: res.error || 'Table was already taken or cancelled.',
+                            myChips:
+                                typeof res.new_balance === 'number'
+                                    ? Number(res.new_balance)
+                                    : undefined
+                        },
+                        res.status_code || 409
+                    );
+                }
+                return timedJson(timing, {
+                    ok: true,
+                    view: toPublicView(matchState),
+                    event: matchState.lastEvent,
+                    myChips:
+                        typeof res.new_balance === 'number' ? Number(res.new_balance) : undefined
+                });
+            }
+
+            if (joinRpcErr && !isMissingDojoRpcError(joinRpcErr, 'dojo_join_match_escrow')) {
+                return timedJson(timing, { ok: false, error: joinRpcErr.message || 'Could not join table.' }, 500);
+            }
+
+            // Pre-migration fallback
+            const debit = await escrowTransfer(admin, userId, -wager);
+            if (!debit.ok) {
+                return json(
+                    { ok: false, error: debit.error || 'Insufficient $UWU.', myChips: debit.newBalance },
+                    { status: 400 }
+                );
+            }
 
             const { data: updated } = await admin
                 .from('dojo_matches')
@@ -633,6 +851,74 @@ export const POST: RequestHandler = async ({ request }) => {
                 );
             }
 
+            if (res.nextState.status === 'finished' && res.nextState.winnerRole) {
+                const wager = Number(row.wager || 0);
+                const winnerId =
+                    res.nextState.winnerRole === 'host' ? String(row.host_id) : String(row.guest_id);
+                const loserId =
+                    res.nextState.winnerRole === 'host' ? String(row.guest_id) : String(row.host_id);
+
+                // B8-sql: Single-transaction finish + 2x pot payout + wins/losses/net_profit (0 pot-burn window!)
+                const { data: atomicFin, error: finRpcErr } = await timing.timeAsync(
+                    'escrow',
+                    async () =>
+                        await admin.rpc('dojo_finish_match_and_payout', {
+                            p_match_id: matchId,
+                            p_expected_version: Number(row.version || 0),
+                            p_shells: res.nextState.shells,
+                            p_state_json: sanitizeStateForStorage(res.nextState),
+                            p_winner_id: winnerId,
+                            p_loser_id: loserId,
+                            p_wager: wager
+                        })
+                );
+
+                if (!finRpcErr && atomicFin) {
+                    const finRes = atomicFin as {
+                        ok?: boolean;
+                        conflict?: boolean;
+                        winner_balance?: number;
+                        loser_balance?: number;
+                    };
+                    if (!finRes.ok) {
+                        const { data: freshRow } = await admin
+                            .from('dojo_matches')
+                            .select('*')
+                            .eq('id', matchId)
+                            .maybeSingle();
+                        const myChips = await loadUserChipBalance(admin, userId);
+                        return timedJson(
+                            timing,
+                            {
+                                ok: false,
+                                error: 'State conflict — please sync.',
+                                view: freshRow ? toPublicView(stateFromRow(freshRow)) : undefined,
+                                myChips
+                            },
+                            409
+                        );
+                    }
+                    const myChips =
+                        userId === winnerId
+                            ? typeof finRes.winner_balance === 'number'
+                                ? Number(finRes.winner_balance)
+                                : undefined
+                            : typeof finRes.loser_balance === 'number'
+                              ? Number(finRes.loser_balance)
+                              : undefined;
+                    return timedJson(timing, {
+                        ok: true,
+                        view: toPublicView(res.nextState),
+                        event: res.event,
+                        myChips
+                    });
+                }
+
+                if (finRpcErr && !isMissingDojoRpcError(finRpcErr, 'dojo_finish_match_and_payout')) {
+                    return timedJson(timing, { ok: false, error: finRpcErr.message || 'Payout failed.' }, 500);
+                }
+            }
+
             const { data: updated } = await admin
                 .from('dojo_matches')
                 .update({
@@ -667,28 +953,31 @@ export const POST: RequestHandler = async ({ request }) => {
                 );
             }
 
+            let myChips: number | undefined;
             if (res.nextState.status === 'finished' && res.nextState.winnerRole) {
                 const wager = Number(row.wager || 0);
                 const winnerId =
                     res.nextState.winnerRole === 'host' ? String(row.host_id) : String(row.guest_id);
                 const loserId =
                     res.nextState.winnerRole === 'host' ? String(row.guest_id) : String(row.host_id);
-                await escrowTransfer(admin, winnerId, wager * 2);
-                await recordPvpStatsBestEffort(admin, winnerId, loserId, wager);
+                await timing.timeAsync('escrow', () => escrowTransfer(admin, winnerId, wager * 2));
+                await timing.timeAsync('stats', () =>
+                    recordPvpStatsBestEffort(admin, winnerId, loserId, wager)
+                );
+                myChips = await timing.timeAsync('chips', () => loadUserChipBalance(admin, userId));
             }
 
-            const myChips = await loadUserChipBalance(admin, userId);
             const payload: Record<string, unknown> = {
                 ok: true,
                 view: toPublicView(res.nextState),
                 event: res.event,
-                myChips
+                ...(myChips !== undefined ? { myChips } : {})
             };
             // Private peek result is ONLY returned in this direct HTTP response to the peeking actor!
             if (move === 'peek' && typeof res.privatePeek === 'boolean') {
                 payload.privatePeek = res.privatePeek;
             }
-            return json(payload);
+            return timedJson(timing, payload);
         }
 
         if (action === 'forfeit' || action === 'timeout') {
@@ -732,6 +1021,58 @@ export const POST: RequestHandler = async ({ request }) => {
             }
 
             const nextState = applyForfeitOrTimeout(state, loserRole, action);
+            const wager = Number(row.wager || 0);
+            const winnerRole = otherDuelRole(loserRole);
+            const winnerId = winnerRole === 'host' ? String(row.host_id) : String(row.guest_id);
+            const loserId = loserRole === 'host' ? String(row.host_id) : String(row.guest_id);
+
+            // B8-sql: Single-transaction forfeit/timeout settlement + 2x pot payout
+            const { data: atomicFin, error: finRpcErr } = await timing.timeAsync(
+                'escrow',
+                async () =>
+                    await admin.rpc('dojo_finish_match_and_payout', {
+                        p_match_id: matchId,
+                        p_expected_version: Number(row.version || 0),
+                        p_shells: nextState.shells,
+                        p_state_json: sanitizeStateForStorage(nextState),
+                        p_winner_id: winnerId,
+                        p_loser_id: loserId,
+                        p_wager: wager
+                    })
+            );
+
+            if (!finRpcErr && atomicFin) {
+                const finRes = atomicFin as {
+                    ok?: boolean;
+                    winner_balance?: number;
+                    loser_balance?: number;
+                };
+                if (finRes.ok) {
+                    const myChips =
+                        userId === winnerId
+                            ? typeof finRes.winner_balance === 'number'
+                                ? Number(finRes.winner_balance)
+                                : undefined
+                            : typeof finRes.loser_balance === 'number'
+                              ? Number(finRes.loser_balance)
+                              : undefined;
+                    return timedJson(timing, {
+                        ok: true,
+                        view: toPublicView(nextState),
+                        event: nextState.lastEvent,
+                        myChips
+                    });
+                }
+                const myChips = await loadUserChipBalance(admin, userId);
+                return timedJson(timing, {
+                    ok: true,
+                    view: toPublicView(nextState),
+                    event: nextState.lastEvent,
+                    myChips
+                });
+            }
+
+            // Pre-migration fallback
             const { data: updated } = await admin
                 .from('dojo_matches')
                 .update({
@@ -748,10 +1089,6 @@ export const POST: RequestHandler = async ({ request }) => {
                 .maybeSingle();
 
             if (updated?.id) {
-                const wager = Number(row.wager || 0);
-                const winnerRole = otherDuelRole(loserRole);
-                const winnerId = winnerRole === 'host' ? String(row.host_id) : String(row.guest_id);
-                const loserId = loserRole === 'host' ? String(row.host_id) : String(row.guest_id);
                 await escrowTransfer(admin, winnerId, wager * 2);
                 await recordPvpStatsBestEffort(admin, winnerId, loserId, wager);
             }

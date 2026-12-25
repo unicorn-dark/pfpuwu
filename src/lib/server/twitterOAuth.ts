@@ -167,7 +167,8 @@ export async function persistOAuth1TokenSecret(
 }
 
 /**
- * Reads and deletes a single-use OAuth 1.0a request token secret from `oauth_pending_tokens`.
+ * Atomically deletes and returns a single-use OAuth 1.0a request token secret
+ * from `oauth_pending_tokens` in 1 RTT (`DELETE ... RETURNING`) to prevent replay races.
  */
 export async function consumeOAuth1TokenSecret(
     supabaseAdmin: any,
@@ -177,12 +178,10 @@ export async function consumeOAuth1TokenSecret(
     try {
         const { data, error } = await supabaseAdmin
             .from('oauth_pending_tokens')
-            .select('oauth_token_secret, expires_at')
+            .delete()
             .eq('oauth_token', oauthToken)
+            .select('oauth_token_secret, expires_at')
             .maybeSingle();
-
-        // Always delete on read so tokens are strictly single-use
-        await supabaseAdmin.from('oauth_pending_tokens').delete().eq('oauth_token', oauthToken);
 
         if (error || !data?.oauth_token_secret) return null;
         if (data.expires_at && Date.parse(data.expires_at) <= Date.now()) return null;

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import {
 		PIXEL_GRID_SIZE,
 		PIXEL_STAMPS,
@@ -41,6 +41,28 @@
 	let isPointerDown = false;
 	let lineStart: { x: number; y: number } | null = null;
 	let hoverCell: { x: number; y: number } | null = null;
+	let cachedCanvasRect: DOMRect | null = null;
+	let lastPaintKey = '';
+	let redrawRafId: number | null = null;
+
+	function scheduleRedraw() {
+		if (typeof requestAnimationFrame === 'undefined') {
+			redraw();
+			return;
+		}
+		if (redrawRafId !== null) return;
+		redrawRafId = requestAnimationFrame(() => {
+			redrawRafId = null;
+			redraw();
+		});
+	}
+
+	onDestroy(() => {
+		if (redrawRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+			cancelAnimationFrame(redrawRafId);
+			redrawRafId = null;
+		}
+	});
 
 	function syncHistoryFlags() {
 		canUndo = history.length > 0;
@@ -106,7 +128,8 @@
 
 	function cellFromEvent(e: PointerEvent): { x: number; y: number } | null {
 		if (!canvasEl) return null;
-		const rect = canvasEl.getBoundingClientRect();
+		const rect = cachedCanvasRect ?? canvasEl.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return null;
 		const x = Math.floor(((e.clientX - rect.left) / rect.width) * PIXEL_GRID_SIZE);
 		const y = Math.floor(((e.clientY - rect.top) / rect.height) * PIXEL_GRID_SIZE);
 		if (x < 0 || x >= PIXEL_GRID_SIZE || y < 0 || y >= PIXEL_GRID_SIZE) return null;
@@ -114,6 +137,8 @@
 	}
 
 	function handlePointerDown(e: PointerEvent) {
+		cachedCanvasRect = canvasEl?.getBoundingClientRect() ?? null;
+		lastPaintKey = '';
 		const cell = cellFromEvent(e);
 		if (!cell) return;
 		hoverCell = cell;
@@ -124,7 +149,7 @@
 			if (picked) color = picked;
 			tool = 'pencil';
 			isPointerDown = false;
-			redraw();
+			scheduleRedraw();
 			return;
 		}
 		if (tool === 'fill') {
@@ -132,7 +157,7 @@
 			grid = floodFillPixels(grid, cell.x, cell.y, color);
 			isPointerDown = false;
 			onChange?.();
-			redraw();
+			scheduleRedraw();
 			return;
 		}
 		if (tool === 'stamp') {
@@ -140,28 +165,44 @@
 			grid = applyPixelStamp(grid, selectedStamp, cell.x, cell.y, mirrorX);
 			isPointerDown = false;
 			onChange?.();
-			redraw();
+			scheduleRedraw();
 			return;
 		}
 		if (tool === 'line') {
 			lineStart = cell;
-			redraw();
+			scheduleRedraw();
 			return;
 		}
 		pushHistory();
-		grid = paintPixelCell(grid, cell.x, cell.y, tool === 'eraser' ? null : color, brushSize, mirrorX);
+		const targetColor = tool === 'eraser' ? null : color;
+		lastPaintKey = `${cell.x},${cell.y}:${targetColor ?? ''}:${brushSize}:${mirrorX ? 1 : 0}`;
+		grid = paintPixelCell(grid, cell.x, cell.y, targetColor, brushSize, mirrorX);
 		onChange?.();
-		redraw();
+		scheduleRedraw();
 	}
 
 	function handlePointerMove(e: PointerEvent) {
 		const cell = cellFromEvent(e);
+		const hoverChanged =
+			(cell === null) !== (hoverCell === null) ||
+			(cell !== null && hoverCell !== null && (cell.x !== hoverCell.x || cell.y !== hoverCell.y));
 		hoverCell = cell;
+
+		let painted = false;
 		if (cell && isPointerDown && (tool === 'pencil' || tool === 'eraser')) {
-			grid = paintPixelCell(grid, cell.x, cell.y, tool === 'eraser' ? null : color, brushSize, mirrorX);
-			onChange?.();
+			const targetColor = tool === 'eraser' ? null : color;
+			const key = `${cell.x},${cell.y}:${targetColor ?? ''}:${brushSize}:${mirrorX ? 1 : 0}`;
+			if (key !== lastPaintKey) {
+				lastPaintKey = key;
+				grid = paintPixelCell(grid, cell.x, cell.y, targetColor, brushSize, mirrorX);
+				onChange?.();
+				painted = true;
+			}
 		}
-		redraw();
+		// R7: Skip full 1,024-cell + 62-line redraw when cursor remains in the same cell
+		if (hoverChanged || painted) {
+			scheduleRedraw();
+		}
 	}
 
 	function handlePointerUp() {
@@ -174,7 +215,9 @@
 		}
 		isPointerDown = false;
 		lineStart = null;
-		redraw();
+		cachedCanvasRect = null;
+		lastPaintKey = '';
+		scheduleRedraw();
 	}
 
 	function undo() {

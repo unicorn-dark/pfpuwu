@@ -39,6 +39,8 @@
 
     const TTL_24H_MS = 24 * 60 * 60 * 1000;
     const LOCAL_CHAT_KEY = "pfpuwu_global_chat_24h_v1";
+    const MAX_CHAT_MESSAGES = 150;
+    const CHAT_SAVE_DEBOUNCE_MS = 500;
 
     const EMOJI_PALETTE = [
         "🦄", "✨", "🔥", "💎", "🚀", "👾", "💻", "💿",
@@ -64,11 +66,16 @@
     let presenceChannel: any = null;
     let hasSubscribedRealtime = false;
     let purgeInterval: ReturnType<typeof setInterval>;
+    let saveMessagesTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasPendingMessageSave = false;
 
     function ensureRealtimeSubscribed() {
         if (hasSubscribedRealtime) return;
         hasSubscribedRealtime = true;
-        fetchMessages();
+        // Keep collapsed presence + live unread badges intact; defer 45-row DB fetch until drawer opens!
+        if ($isChatDrawerOpen) {
+            fetchMessages();
+        }
         subscribeRealtime();
         subscribePresence();
     }
@@ -76,6 +83,11 @@
     function filterLast24Hours(list: ChatMessage[]): ChatMessage[] {
         const cutoff = Date.now() - TTL_24H_MS;
         return list.filter((m) => new Date(m.created_at).getTime() > cutoff);
+    }
+
+    function boundChatMessages(list: ChatMessage[]): ChatMessage[] {
+        const fresh = filterLast24Hours(list);
+        return fresh.length > MAX_CHAT_MESSAGES ? fresh.slice(-MAX_CHAT_MESSAGES) : fresh;
     }
 
     function normalizeCompactMessage(m: ChatMessage): ChatMessage {
@@ -94,7 +106,7 @@
             if (!raw) return [];
             const parsed = JSON.parse(raw) as ChatMessage[];
             if (!Array.isArray(parsed)) return [];
-            return filterLast24Hours(parsed)
+            return boundChatMessages(parsed)
                 .filter((m) => !String(m.id).startsWith("local-"))
                 .map(normalizeCompactMessage);
         } catch {
@@ -102,15 +114,30 @@
         }
     }
 
-    function saveLocalMessages(list: ChatMessage[]) {
-        if (typeof window === "undefined") return;
+    function flushLocalMessagesNow() {
+        if (saveMessagesTimer !== null) {
+            clearTimeout(saveMessagesTimer);
+            saveMessagesTimer = null;
+        }
+        if (!hasPendingMessageSave || typeof window === "undefined") return;
+        hasPendingMessageSave = false;
         try {
-            const fresh = filterLast24Hours(list)
+            const toPersist = messages
                 .filter((m) => !String(m.id).startsWith("local-"))
-                .slice(-150)
+                .slice(-MAX_CHAT_MESSAGES)
                 .map(normalizeCompactMessage);
-            localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(fresh));
+            localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(toPersist));
         } catch {}
+    }
+
+    function scheduleSaveLocalMessages() {
+        if (typeof window === "undefined") return;
+        hasPendingMessageSave = true;
+        if (saveMessagesTimer !== null) return;
+        saveMessagesTimer = setTimeout(() => {
+            saveMessagesTimer = null;
+            flushLocalMessagesNow();
+        }, CHAT_SAVE_DEBOUNCE_MS);
     }
 
     async function scrollToBottom() {
@@ -139,13 +166,13 @@
         if (matchingOptimisticIdx !== -1) {
             const updated = [...messages];
             updated[matchingOptimisticIdx] = incoming;
-            messages = filterLast24Hours(updated);
-            saveLocalMessages(messages);
+            messages = boundChatMessages(updated);
+            scheduleSaveLocalMessages();
             return;
         }
 
-        messages = [...filterLast24Hours(messages), incoming];
-        saveLocalMessages(messages);
+        messages = boundChatMessages([...messages, incoming]);
+        scheduleSaveLocalMessages();
         if (!$isChatDrawerOpen) {
             unreadCount += 1;
         } else {
@@ -167,9 +194,9 @@
                 .limit(45);
 
             if (!error && Array.isArray(data)) {
-                const fresh = filterLast24Hours([...(data as ChatMessage[])].reverse());
+                const fresh = boundChatMessages([...(data as ChatMessage[])].reverse());
                 messages = fresh;
-                saveLocalMessages(fresh);
+                scheduleSaveLocalMessages();
             } else {
                 messages = loadLocalMessages();
             }
@@ -183,10 +210,10 @@
 
     function subscribeRealtime() {
         try {
+            // chat_messages is published on supabase_realtime (20261203 migration);
+            // postgres_changes alone delivers persisted messages without duplicate spoofable chat_msg broadcasts!
             realtimeChannel = supabase
-                .channel("global-chat-24h", {
-                    config: { broadcast: { ack: false, self: false } }
-                })
+                .channel("global-chat-24h")
                 .on(
                     "postgres_changes",
                     { event: "INSERT", schema: "public", table: "chat_messages" },
@@ -194,11 +221,6 @@
                         mergeIncomingMessage(payload.new as ChatMessage);
                     }
                 )
-                .on("broadcast", { event: "chat_msg" }, ({ payload }) => {
-                    if (payload) {
-                        mergeIncomingMessage(payload as ChatMessage);
-                    }
-                })
                 .subscribe();
         } catch {}
     }
@@ -338,7 +360,7 @@
             created_at: new Date(now).toISOString()
         };
 
-        messages = [...filterLast24Hours(messages), newMsg];
+        messages = boundChatMessages([...messages, newMsg]);
         messageInput = "";
         showEmojiTray = false;
         scrollToBottom();
@@ -385,14 +407,7 @@
                 } else {
                     messages = messages.map((m) => (m.id === optimisticId ? confirmed : m));
                 }
-                saveLocalMessages(messages);
-                try {
-                    await realtimeChannel?.send({
-                        type: "broadcast",
-                        event: "chat_msg",
-                        payload: confirmed
-                    });
-                } catch {}
+                scheduleSaveLocalMessages();
             }
         } catch (err: any) {
             messages = messages.filter((m) => m.id !== optimisticId);
@@ -436,8 +451,15 @@
         messages = loadLocalMessages();
         isLoading = false;
         purgeInterval = setInterval(() => {
-            messages = filterLast24Hours(messages);
+            const next = filterLast24Hours(messages);
+            if (next.length !== messages.length) {
+                messages = next;
+                scheduleSaveLocalMessages();
+            }
         }, 30000);
+        if (typeof window !== "undefined") {
+            window.addEventListener("pagehide", flushLocalMessagesNow);
+        }
     });
 
     $effect(() => {
@@ -447,6 +469,10 @@
     });
 
     onDestroy(() => {
+        flushLocalMessagesNow();
+        if (typeof window !== "undefined") {
+            window.removeEventListener("pagehide", flushLocalMessagesNow);
+        }
         if (realtimeChannel) {
             try {
                 supabase.removeChannel(realtimeChannel);

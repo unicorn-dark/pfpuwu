@@ -109,19 +109,52 @@ export class GrooveboxLibrary {
 		s.setItem(LIBRARY_INDEX_KEY, JSON.stringify(list));
 	}
 
-	public getUsage(): LibraryUsage {
-		const list = this.listTracks();
+	/** Single-pass index + usage summary (1 getItem + 1 JSON.parse instead of 3 + 2). */
+	public getSummary(): { tracks: LibraryTrackMeta[]; usage: LibraryUsage } {
 		const s = this.store();
-		const idxBytes = s ? utf16ByteLen(s.getItem(LIBRARY_INDEX_KEY) || '') : 0;
-		const entriesBytes = list.reduce((sum, m) => sum + (m.utf16Bytes || 0), 0);
+		if (!s) {
+			return {
+				tracks: [],
+				usage: {
+					trackCount: 0,
+					maxTracks: MAX_LIBRARY_TRACKS,
+					utf16Bytes: 0,
+					maxUtf16Bytes: MAX_LIBRARY_UTF16_BYTES,
+					pct: 0
+				}
+			};
+		}
+		const raw = s.getItem(LIBRARY_INDEX_KEY) || '';
+		let tracks: LibraryTrackMeta[] = [];
+		if (raw) {
+			try {
+				const parsed = JSON.parse(raw);
+				if (Array.isArray(parsed)) {
+					tracks = parsed
+						.filter((m: any) => m && typeof m.id === 'string')
+						.sort((a: LibraryTrackMeta, b: LibraryTrackMeta) => (b.updatedAt || 0) - (a.updatedAt || 0));
+				}
+			} catch {
+				tracks = [];
+			}
+		}
+		const idxBytes = utf16ByteLen(raw);
+		const entriesBytes = tracks.reduce((sum, m) => sum + (m.utf16Bytes || 0), 0);
 		const total = idxBytes + entriesBytes;
 		return {
-			trackCount: list.length,
-			maxTracks: MAX_LIBRARY_TRACKS,
-			utf16Bytes: total,
-			maxUtf16Bytes: MAX_LIBRARY_UTF16_BYTES,
-			pct: Math.min(100, Math.round((total / MAX_LIBRARY_UTF16_BYTES) * 100))
+			tracks,
+			usage: {
+				trackCount: tracks.length,
+				maxTracks: MAX_LIBRARY_TRACKS,
+				utf16Bytes: total,
+				maxUtf16Bytes: MAX_LIBRARY_UTF16_BYTES,
+				pct: Math.min(100, Math.round((total / MAX_LIBRARY_UTF16_BYTES) * 100))
+			}
 		};
+	}
+
+	public getUsage(): LibraryUsage {
+		return this.getSummary().usage;
 	}
 
 	public loadTrack(id: string): GrooveboxProjectV2 | null {

@@ -145,4 +145,28 @@ describe('WorldNetworkManager', () => {
         );
         mgr.destroy();
     });
+
+    it('[N3 strict] broadcastGraffitiPixels batches multi-pixel strokes into 1 graffiti_pixels message and ignores empty batches', () => {
+        const { mgr, send } = createManager();
+
+        mgr.broadcastGraffitiPixels([]);
+        expect(send).not.toHaveBeenCalled();
+
+        mgr.broadcastGraffitiPixels([
+            { x: 4, y: 8, color: '#00ffff', brush: 1 },
+            { x: 5, y: 8, color: '#ff00aa', brush: 2 }
+        ]);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith({
+            type: 'broadcast',
+            event: 'graffiti_pixels',
+            payload: {
+                pixels: [
+                    { x: 4, y: 8, color: '#00ffff', brush: 1 },
+                    { x: 5, y: 8, color: '#ff00aa', brush: 2 }
+                ]
+            }
+        });
+        mgr.destroy();
+    });
 });

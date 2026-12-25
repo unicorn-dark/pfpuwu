@@ -248,19 +248,22 @@ export async function loadOrInitPlayerStats(
                     .eq('user_id', userId);
             }
         } else if (!error && !existing) {
-            await supabase.from('uwu_world_players').upsert({
-                user_id: stats.user_id,
-                x_username: stats.x_username,
-                display_name: stats.display_name,
-                avatar_url: compactAvatar,
-                chips: stats.chips,
-                wins: stats.wins,
-                losses: stats.losses,
-                net_profit: stats.net_profit,
-                high_score: stats.high_score,
-                last_daily_claim: stats.last_daily_claim,
-                updated_at: nowIso
-            });
+            await supabase.from('uwu_world_players').upsert(
+                {
+                    user_id: stats.user_id,
+                    x_username: stats.x_username,
+                    display_name: stats.display_name,
+                    avatar_url: compactAvatar,
+                    chips: stats.chips,
+                    wins: stats.wins,
+                    losses: stats.losses,
+                    net_profit: stats.net_profit,
+                    high_score: stats.high_score,
+                    last_daily_claim: stats.last_daily_claim,
+                    updated_at: nowIso
+                },
+                { onConflict: 'user_id', ignoreDuplicates: true }
+            );
         }
     } catch {}
 
@@ -277,6 +280,79 @@ export function saveLocalPlayerStats(stats: PlayerEconomyStats) {
         upsertPlayerInLocalLeaderboardCache(stats);
         window.dispatchEvent(new CustomEvent('uwu-stats-updated', { detail: stats }));
     } catch {}
+}
+
+function isMissingFunctionRpcError(
+    error: { code?: string; message?: string } | null | undefined,
+    fnName: string
+): boolean {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '').toLowerCase();
+    return (
+        code === '42883' ||
+        code === 'PGRST202' ||
+        msg.includes('could not find the function') ||
+        msg.includes(fnName.toLowerCase())
+    );
+}
+
+/**
+ * B6-sql: Atomic solo outcome delta via `record_solo_delta` RPC (clamped [-50000, 1250000] with `p_outcome`).
+ * Never clobbers concurrent P2P transfers or Dojo escrow payouts; falls back to legacy upsert ONLY if RPC is not yet migrated.
+ */
+export async function recordSoloOutcomeRpc(
+    localSnap: PlayerEconomyStats,
+    chipDelta: number,
+    outcome: 'win' | 'loss' | 'neutral',
+    highScore = 0
+): Promise<{ ok: boolean; stats: PlayerEconomyStats; usedFallback?: boolean }> {
+    if (!isAuthenticatedWorldUser(localSnap.user_id, localSnap.x_username)) {
+        return { ok: false, stats: localSnap };
+    }
+    saveLocalPlayerStats(localSnap);
+
+    try {
+        const { data, error } = await supabase.rpc('record_solo_delta', {
+            p_delta: Math.round(chipDelta),
+            p_is_win: outcome === 'win' ? true : outcome === 'loss' ? false : null,
+            p_high_score: Math.max(0, Math.round(highScore)),
+            p_outcome: outcome
+        });
+
+        if (!error && data && (data as any).ok === true) {
+            const res = data as {
+                new_balance?: number;
+                wins?: number;
+                losses?: number;
+                net_profit?: number;
+                high_score?: number;
+            };
+            const synced: PlayerEconomyStats = {
+                ...localSnap,
+                chips:
+                    typeof res.new_balance === 'number'
+                        ? Math.max(0, Math.round(res.new_balance))
+                        : localSnap.chips,
+                wins: typeof res.wins === 'number' ? res.wins : localSnap.wins,
+                losses: typeof res.losses === 'number' ? res.losses : localSnap.losses,
+                net_profit:
+                    typeof res.net_profit === 'number' ? res.net_profit : localSnap.net_profit,
+                high_score:
+                    typeof res.high_score === 'number' ? res.high_score : localSnap.high_score,
+                updated_at: new Date().toISOString()
+            };
+            saveLocalPlayerStats(synced);
+            return { ok: true, stats: synced, usedFallback: false };
+        }
+
+        if (isMissingFunctionRpcError(error, 'record_solo_delta')) {
+            await syncPlayerStatsToSupabase(localSnap);
+            return { ok: true, stats: localSnap, usedFallback: true };
+        }
+    } catch {}
+
+    return { ok: false, stats: localSnap };
 }
 
 export async function syncPlayerStatsToSupabase(stats: PlayerEconomyStats): Promise<void> {
@@ -302,27 +378,93 @@ export async function syncPlayerStatsToSupabase(stats: PlayerEconomyStats): Prom
     } catch {}
 }
 
-export function upsertPlayerInLocalLeaderboardCache(entry: PlayerEconomyStats) {
-    if (typeof window === 'undefined') return;
-    if (!isAuthenticatedWorldUser(entry.user_id, entry.x_username)) return;
+const MAX_LEADERBOARD_CACHE_ENTRIES = 100;
+const LEADERBOARD_FLUSH_MS = 3_000;
+const pendingLeaderboardDeltas = new Map<string, PlayerEconomyStats>();
+let leaderboardFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let leaderboardPagehideBound = false;
+
+function pruneLeaderboardMap(
+    map: Record<string, PlayerEconomyStats>,
+    onlineUsernames?: Set<string>
+): Record<string, PlayerEconomyStats> {
+    const entries = Object.entries(map).filter(([, p]) =>
+        Boolean(p && isAuthenticatedWorldUser(p.user_id, p.x_username))
+    );
+    if (entries.length <= MAX_LEADERBOARD_CACHE_ENTRIES) {
+        return Object.fromEntries(entries);
+    }
+    // Keep online peers + top entries by chips DESC so offline top-60 leaders are never evicted by casual visitors
+    entries.sort(([ka, a], [kb, b]) => {
+        const aOnline = onlineUsernames?.has(ka) ? 1 : 0;
+        const bOnline = onlineUsernames?.has(kb) ? 1 : 0;
+        if (aOnline !== bOnline) return bOnline - aOnline;
+        return Number(b.chips ?? 0) - Number(a.chips ?? 0);
+    });
+    return Object.fromEntries(entries.slice(0, MAX_LEADERBOARD_CACHE_ENTRIES));
+}
+
+export function flushPendingLeaderboardCacheNow(onlineUsernames?: Set<string>): void {
+    if (leaderboardFlushTimer !== null) {
+        clearTimeout(leaderboardFlushTimer);
+        leaderboardFlushTimer = null;
+    }
+    if (typeof window === 'undefined' || pendingLeaderboardDeltas.size === 0) return;
     try {
         const raw = localStorage.getItem(LOCAL_LEADERBOARD_CACHE_KEY);
         const map: Record<string, PlayerEconomyStats> = raw ? JSON.parse(raw) : {};
-        const key = entry.x_username.replace(/^@/, '').toLowerCase();
-        map[key] = {
-            ...map[key],
-            ...entry,
-            x_username: key,
-            updated_at: new Date().toISOString()
-        };
-        localStorage.setItem(LOCAL_LEADERBOARD_CACHE_KEY, JSON.stringify(map));
-    } catch {}
+        for (const [key, entry] of pendingLeaderboardDeltas.entries()) {
+            map[key] = {
+                ...map[key],
+                ...entry,
+                x_username: key,
+                updated_at: entry.updated_at || new Date().toISOString()
+            };
+        }
+        pendingLeaderboardDeltas.clear();
+        const pruned = pruneLeaderboardMap(map, onlineUsernames);
+        localStorage.setItem(LOCAL_LEADERBOARD_CACHE_KEY, JSON.stringify(pruned));
+    } catch {
+        pendingLeaderboardDeltas.clear();
+    }
+}
+
+export function upsertPlayerInLocalLeaderboardCache(entry: PlayerEconomyStats) {
+    if (typeof window === 'undefined') return;
+    if (!isAuthenticatedWorldUser(entry.user_id, entry.x_username)) return;
+    const key = entry.x_username.replace(/^@/, '').toLowerCase();
+    pendingLeaderboardDeltas.set(key, {
+        ...entry,
+        x_username: key,
+        updated_at: new Date().toISOString()
+    });
+    if (!leaderboardPagehideBound) {
+        leaderboardPagehideBound = true;
+        window.addEventListener('pagehide', () => flushPendingLeaderboardCacheNow());
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) flushPendingLeaderboardCacheNow();
+        });
+    }
+    if (leaderboardFlushTimer === null) {
+        leaderboardFlushTimer = setTimeout(() => {
+            leaderboardFlushTimer = null;
+            flushPendingLeaderboardCacheNow();
+        }, LEADERBOARD_FLUSH_MS);
+    }
 }
 
 export async function fetchLeaderboard(
     localStats: PlayerEconomyStats,
     onlinePeers: PlayerEconomyStats[]
 ): Promise<PlayerEconomyStats[]> {
+    const onlineSet = new Set(
+        onlinePeers
+            .map((p) => (p.x_username || '').replace(/^@/, '').toLowerCase())
+            .filter(Boolean)
+    );
+    // Flush any buffered deltas BEFORE reading so fetchLeaderboard never sees 3s stale data!
+    flushPendingLeaderboardCacheNow(onlineSet);
+
     const merged = new Map<string, PlayerEconomyStats>();
 
     if (typeof window !== 'undefined') {
@@ -339,68 +481,105 @@ export async function fetchLeaderboard(
         } catch {}
     }
 
+    // B6-sql: Prefer single-RTT LEFT JOIN RPC (`get_world_leaderboard`) over 2 sequential queries
+    let loadedViaRpc = false;
     try {
-        const { data, error } = await supabase
-            .from('uwu_world_players')
-            .select('user_id, x_username, display_name, avatar_url, chips, wins, losses, net_profit, high_score, last_daily_claim, updated_at')
-            .order('chips', { ascending: false })
-            .limit(60);
-
-        if (!error && Array.isArray(data)) {
-            for (const row of data) {
-                const key = (row.x_username || '').replace(/^@/, '').toLowerCase();
-                if (!isAuthenticatedWorldUser(row.user_id, key)) continue;
+        const { data: rpcRows, error: rpcErr } = await supabase.rpc('get_world_leaderboard', {
+            p_limit: 60
+        });
+        if (!rpcErr && Array.isArray(rpcRows)) {
+            loadedViaRpc = true;
+            for (const row of rpcRows as Array<Record<string, unknown>>) {
+                const key = String(row.x_username || '').replace(/^@/, '').toLowerCase();
+                const uid = String(row.user_id || '');
+                if (!isAuthenticatedWorldUser(uid, key)) continue;
+                const profAvatar = toCompactAvatarUrl(
+                    row.profile_avatar_url as string | null | undefined,
+                    row.profile_avatar_traits as Record<string, number> | null | undefined
+                );
+                const fallbackAvatar = toCompactAvatarUrl(row.avatar_url as string | null | undefined);
                 merged.set(key, {
-                    user_id: row.user_id,
+                    user_id: uid,
                     x_username: key,
-                    display_name: row.display_name || key,
-                    avatar_url: toCompactAvatarUrl(row.avatar_url),
+                    display_name: String(row.display_name || key),
+                    avatar_url: profAvatar !== '/unicorn.png' ? profAvatar : fallbackAvatar,
                     chips: Number(row.chips ?? 0),
                     wins: Number(row.wins ?? 0),
                     losses: Number(row.losses ?? 0),
                     net_profit: Number(row.net_profit ?? 0),
                     high_score: Number(row.high_score ?? 0),
-                    last_daily_claim: row.last_daily_claim || null,
-                    updated_at: row.updated_at || new Date().toISOString(),
+                    last_daily_claim: (row.last_daily_claim as string | null) || null,
+                    updated_at: String(row.updated_at || new Date().toISOString()),
                     isOnline: false
                 });
             }
         }
     } catch {}
 
-    try {
-        const { data: profiles } = await supabase
-            .from('profiles')
-            .select('id, x_username, x_display_name, avatar_url, avatar_traits')
-            .limit(30);
+    if (!loadedViaRpc) {
+        try {
+            const { data, error } = await supabase
+                .from('uwu_world_players')
+                .select('user_id, x_username, display_name, avatar_url, chips, wins, losses, net_profit, high_score, last_daily_claim, updated_at')
+                .order('chips', { ascending: false })
+                .limit(60);
 
-        if (Array.isArray(profiles)) {
-            for (const prof of profiles) {
-                const key = (prof.x_username || '').replace(/^@/, '').toLowerCase();
-                if (!isAuthenticatedWorldUser(prof.id, key)) continue;
-                const compactProfAvatar = toCompactAvatarUrl(prof.avatar_url, prof.avatar_traits);
-                const existing = merged.get(key);
-                if (!existing) {
+            if (!error && Array.isArray(data)) {
+                for (const row of data) {
+                    const key = (row.x_username || '').replace(/^@/, '').toLowerCase();
+                    if (!isAuthenticatedWorldUser(row.user_id, key)) continue;
                     merged.set(key, {
-                        user_id: prof.id,
+                        user_id: row.user_id,
                         x_username: key,
-                        display_name: prof.x_display_name || key,
-                        avatar_url: compactProfAvatar,
-                        chips: 2500,
-                        wins: 0,
-                        losses: 0,
-                        net_profit: 0,
-                        high_score: 0,
-                        last_daily_claim: null,
-                        updated_at: new Date().toISOString(),
+                        display_name: row.display_name || key,
+                        avatar_url: toCompactAvatarUrl(row.avatar_url),
+                        chips: Number(row.chips ?? 0),
+                        wins: Number(row.wins ?? 0),
+                        losses: Number(row.losses ?? 0),
+                        net_profit: Number(row.net_profit ?? 0),
+                        high_score: Number(row.high_score ?? 0),
+                        last_daily_claim: row.last_daily_claim || null,
+                        updated_at: row.updated_at || new Date().toISOString(),
                         isOnline: false
                     });
-                } else if (compactProfAvatar !== '/unicorn.png') {
-                    existing.avatar_url = compactProfAvatar;
                 }
             }
-        }
-    } catch {}
+        } catch {}
+
+        try {
+            const { data: profiles } = await supabase
+                .from('profiles')
+                .select('id, x_username, x_display_name, avatar_url, avatar_traits')
+                .limit(30);
+
+            if (Array.isArray(profiles)) {
+                for (const prof of profiles) {
+                    const key = (prof.x_username || '').replace(/^@/, '').toLowerCase();
+                    if (!isAuthenticatedWorldUser(prof.id, key)) continue;
+                    const compactProfAvatar = toCompactAvatarUrl(prof.avatar_url, prof.avatar_traits);
+                    const existing = merged.get(key);
+                    if (!existing) {
+                        merged.set(key, {
+                            user_id: prof.id,
+                            x_username: key,
+                            display_name: prof.x_display_name || key,
+                            avatar_url: compactProfAvatar,
+                            chips: 2500,
+                            wins: 0,
+                            losses: 0,
+                            net_profit: 0,
+                            high_score: 0,
+                            last_daily_claim: null,
+                            updated_at: new Date().toISOString(),
+                            isOnline: false
+                        });
+                    } else if (compactProfAvatar !== '/unicorn.png') {
+                        existing.avatar_url = compactProfAvatar;
+                    }
+                }
+            }
+        } catch {}
+    }
 
     for (const peer of onlinePeers) {
         const key = (peer.x_username || '').replace(/^@/, '').toLowerCase();
@@ -689,6 +868,26 @@ export async function loadActiveWishLanterns(): Promise<WishLanternRecord[]> {
 export async function saveNewWishLantern(
     lantern: WishLanternRecord
 ): Promise<WishLanternRecord[]> {
+    // B6-sql: Prefer 1-RTT atomic FOR UPDATE RPC
+    try {
+        const { data, error } = await supabase.rpc('park_mutate_lantern', {
+            p_op: 'add',
+            p_payload: lantern
+        });
+        if (!error && data && (data as any).ok && Array.isArray((data as any).lanterns)) {
+            const clean = filterActiveLanterns((data as any).lanterns);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_LANTERNS_KEY, JSON.stringify(clean));
+                } catch {}
+            }
+            return clean;
+        }
+        if (error && !isMissingFunctionRpcError(error, 'park_mutate_lantern')) {
+            // Fall through to local + legacy only on missing RPC
+        }
+    } catch {}
+
     const current = await loadActiveWishLanterns();
     const merged = filterActiveLanterns([lantern, ...current]);
 
@@ -718,9 +917,26 @@ export async function toggleWishLanternGlow(
     username: string
 ): Promise<WishLanternRecord[]> {
     const cleanUser = username.trim().replace(/^@/, '').toLowerCase();
-    const current = await loadActiveWishLanterns();
-    if (!cleanUser) return current;
+    if (!cleanUser) return await loadActiveWishLanterns();
 
+    // B6-sql: Prefer 1-RTT atomic FOR UPDATE RPC
+    try {
+        const { data, error } = await supabase.rpc('park_mutate_lantern', {
+            p_op: 'toggle_glow',
+            p_payload: { lanternId }
+        });
+        if (!error && data && (data as any).ok && Array.isArray((data as any).lanterns)) {
+            const clean = filterActiveLanterns((data as any).lanterns);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_LANTERNS_KEY, JSON.stringify(clean));
+                } catch {}
+            }
+            return clean;
+        }
+    } catch {}
+
+    const current = await loadActiveWishLanterns();
     const updated = current.map((l) => {
         if (l.id !== lanternId) return l;
         const hasLiked = l.likes.includes(cleanUser);
@@ -1124,7 +1340,39 @@ function isMissingRpcError(error: { code?: string; message?: string } | null | u
     );
 }
 
-export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabinetBoards> {
+function parseCabinetBoardRows(
+    dailyPeriod: string,
+    rows: Array<Record<string, unknown>>
+): ArcadeCabinetBoards {
+    const remote = createEmptyCabinetBoards(dailyPeriod);
+    for (const row of rows) {
+        const gid = parseCabinetGameId(row.game_id);
+        if (!gid) continue;
+        const entry: ArcadeCabinetScoreEntry = {
+            user_id: String(row.user_id || row.x_username || ''),
+            username: String(row.x_username || '').replace(/^@/, '').toLowerCase(),
+            avatar_url: resolveCabinetAvatarUrl(
+                undefined,
+                row.ghost_json,
+                row.profile_avatar_url,
+                row.profile_avatar_traits
+            ),
+            score: Math.round(Number(row.score || 0)),
+            ghost_json: (row.ghost_json as Record<string, unknown> | null) ?? null,
+            updated_at: String(row.updated_at || new Date().toISOString())
+        };
+        if (row.period === dailyPeriod) remote.daily[gid].push(entry);
+        else if (row.period === 'alltime') remote.alltime[gid].push(entry);
+    }
+    return normalizeRemoteBoards(remote);
+}
+
+export async function loadCabinetBoards(
+    dailyPeriod: string,
+    limit = 10,
+    includeGhosts = true
+): Promise<ArcadeCabinetBoards> {
+    const safeLimit = Math.max(1, Math.min(20, Math.round(limit)));
     let local = createEmptyCabinetBoards(dailyPeriod);
     if (typeof window !== 'undefined') {
         try {
@@ -1158,35 +1406,32 @@ export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabi
 
     // 1. Primary path: single round-trip LATERAL RPC with live UUID-joined profile avatars
     try {
-        const { data: rpcData, error: rpcError } = await supabase.rpc('get_arcade_leaderboards', {
+        let { data: rpcData, error: rpcError } = await supabase.rpc('get_arcade_leaderboards', {
             p_daily_period: dailyPeriod,
             p_game_ids: ARCADE_CABINET_GAME_IDS,
-            p_limit: 10
+            p_limit: safeLimit,
+            p_include_ghosts: includeGhosts
         });
 
+        // Pre-Slice-3 backward compatibility if DB still has the 3-arg signature
+        if (rpcError && isMissingRpcError(rpcError)) {
+            const retry = await supabase.rpc('get_arcade_leaderboards', {
+                p_daily_period: dailyPeriod,
+                p_game_ids: ARCADE_CABINET_GAME_IDS,
+                p_limit: safeLimit
+            });
+            rpcData = retry.data;
+            rpcError = retry.error;
+        }
+
         if (!rpcError && Array.isArray(rpcData)) {
-            const remote = createEmptyCabinetBoards(dailyPeriod);
-            for (const row of rpcData as Array<Record<string, unknown>>) {
-                const gid = parseCabinetGameId(row.game_id);
-                if (!gid) continue;
-                const entry: ArcadeCabinetScoreEntry = {
-                    user_id: String(row.user_id || row.x_username || ''),
-                    username: String(row.x_username || '').replace(/^@/, '').toLowerCase(),
-                    avatar_url: resolveCabinetAvatarUrl(
-                        undefined,
-                        row.ghost_json,
-                        row.profile_avatar_url,
-                        row.profile_avatar_traits
-                    ),
-                    score: Math.round(Number(row.score || 0)),
-                    ghost_json: (row.ghost_json as Record<string, unknown> | null) ?? null,
-                    updated_at: String(row.updated_at || new Date().toISOString())
-                };
-                if (row.period === dailyPeriod) remote.daily[gid].push(entry);
-                else if (row.period === 'alltime') remote.alltime[gid].push(entry);
+            const normalized = parseCabinetBoardRows(
+                dailyPeriod,
+                rpcData as Array<Record<string, unknown>>
+            );
+            if (safeLimit >= 10 && includeGhosts) {
+                saveLocalCabinetBoards(normalized);
             }
-            const normalized = normalizeRemoteBoards(remote);
-            saveLocalCabinetBoards(normalized);
             return normalized;
         }
 
@@ -1206,7 +1451,7 @@ export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabi
                         .eq('game_id', gid)
                         .eq('period', per.value)
                         .order('score', { ascending: false })
-                        .limit(10)
+                        .limit(safeLimit)
                         .then((res) => ({ gid, periodKey: per.key, res }))
                 )
             );
@@ -1236,7 +1481,9 @@ export async function loadCabinetBoards(dailyPeriod: string): Promise<ArcadeCabi
                     }
                 }
                 const normalized = normalizeRemoteBoards(remote);
-                saveLocalCabinetBoards(normalized);
+                if (safeLimit >= 10) {
+                    saveLocalCabinetBoards(normalized);
+                }
                 return normalized;
             }
         }
@@ -1332,27 +1579,20 @@ export async function submitCabinetScore(params: {
 
     if (isAuthenticatedWorldUser(params.userId, cleanUser)) {
         try {
-            const [r1, r2] = await Promise.all([
-                supabase.rpc('upsert_arcade_score', {
-                    p_game_id: params.gameId,
-                    p_period: params.dailyPeriod,
-                    p_score: roundedScore,
-                    p_ghost_json: safeGhost
-                }),
-                supabase.rpc('upsert_arcade_score', {
-                    p_game_id: params.gameId,
-                    p_period: 'alltime',
-                    p_score: roundedScore,
-                    p_ghost_json: safeGhost
-                })
-            ]);
-            const rpcOk =
-                !r1.error &&
-                !r2.error &&
-                (r1.data as { ok?: boolean } | null)?.ok !== false &&
-                (r2.data as { ok?: boolean } | null)?.ok !== false;
-            if (rpcOk) {
-                const fresh = await loadCabinetBoards(params.dailyPeriod);
+            // B6-sql: 1-RTT atomic submit_arcade_score (daily + alltime + fresh top-10 boards)
+            const { data: singleRes, error: singleErr } = await supabase.rpc('submit_arcade_score', {
+                p_game_id: params.gameId,
+                p_daily_period: params.dailyPeriod,
+                p_score: roundedScore,
+                p_ghost_json: safeGhost,
+                p_limit: 10
+            });
+            if (!singleErr && singleRes && (singleRes as any).ok === true && Array.isArray((singleRes as any).boards)) {
+                const fresh = parseCabinetBoardRows(
+                    params.dailyPeriod,
+                    (singleRes as any).boards as Array<Record<string, unknown>>
+                );
+                saveLocalCabinetBoards(fresh);
                 return {
                     boards: fresh,
                     isNewPersonalBest,
@@ -1360,6 +1600,38 @@ export async function submitCabinetScore(params: {
                     beatDailyChampion,
                     previousDailyChampScore: prevDailyChampScore
                 };
+            }
+
+            if (singleErr && isMissingFunctionRpcError(singleErr, 'submit_arcade_score')) {
+                const [r1, r2] = await Promise.all([
+                    supabase.rpc('upsert_arcade_score', {
+                        p_game_id: params.gameId,
+                        p_period: params.dailyPeriod,
+                        p_score: roundedScore,
+                        p_ghost_json: safeGhost
+                    }),
+                    supabase.rpc('upsert_arcade_score', {
+                        p_game_id: params.gameId,
+                        p_period: 'alltime',
+                        p_score: roundedScore,
+                        p_ghost_json: safeGhost
+                    })
+                ]);
+                const rpcOk =
+                    !r1.error &&
+                    !r2.error &&
+                    (r1.data as { ok?: boolean } | null)?.ok !== false &&
+                    (r2.data as { ok?: boolean } | null)?.ok !== false;
+                if (rpcOk) {
+                    const fresh = await loadCabinetBoards(params.dailyPeriod);
+                    return {
+                        boards: fresh,
+                        isNewPersonalBest,
+                        isNewDailyRecord,
+                        beatDailyChampion,
+                        previousDailyChampScore: prevDailyChampScore
+                    };
+                }
             }
         } catch {}
     }
@@ -1384,9 +1656,28 @@ export async function recordWishLanternTip(
     tipperUsername: string
 ): Promise<WishLanternRecord[]> {
     const cleanTipper = tipperUsername.replace(/^@/, '').toLowerCase() || 'anon';
+    const cleanAmount = Math.max(0, Math.round(amount));
+
+    // B6-sql: Prefer 1-RTT atomic FOR UPDATE RPC
+    try {
+        const { data, error } = await supabase.rpc('park_mutate_lantern', {
+            p_op: 'tip',
+            p_payload: { lanternId, amount: cleanAmount }
+        });
+        if (!error && data && (data as any).ok && Array.isArray((data as any).lanterns)) {
+            const clean = filterActiveLanterns((data as any).lanterns);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_LANTERNS_KEY, JSON.stringify(clean));
+                } catch {}
+            }
+            return clean;
+        }
+    } catch {}
+
     const current = await loadActiveWishLanterns();
     const updated = current.map((l) =>
-        l.id === lanternId ? { ...l, tips_total: (l.tips_total || 0) + Math.max(0, Math.round(amount)) } : l
+        l.id === lanternId ? { ...l, tips_total: (l.tips_total || 0) + cleanAmount } : l
     );
 
     if (typeof window !== 'undefined') {
@@ -1597,7 +1888,31 @@ export async function loadActiveBonfireDebates(): Promise<BonfireDebateRecord[]>
     return starters;
 }
 
+async function mutateDebateViaRpc(
+    op: 'create' | 'vote_stake' | 'reply' | 'react',
+    payload: Record<string, unknown>
+): Promise<BonfireDebateRecord[] | null> {
+    try {
+        const { data, error } = await supabase.rpc('park_mutate_debate', {
+            p_op: op,
+            p_payload: payload
+        });
+        if (!error && data && (data as any).ok && Array.isArray((data as any).debates)) {
+            const clean = filterActiveDebates((data as any).debates);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_DEBATES_KEY, JSON.stringify(clean));
+                } catch {}
+            }
+            return clean;
+        }
+    } catch {}
+    return null;
+}
+
 export async function saveNewBonfireDebate(debate: BonfireDebateRecord): Promise<BonfireDebateRecord[]> {
+    const viaRpc = await mutateDebateViaRpc('create', debate as unknown as Record<string, unknown>);
+    if (viaRpc) return viaRpc;
     const current = await loadActiveBonfireDebates();
     return persistDebates([debate, ...current], debate.author);
 }
@@ -1609,9 +1924,15 @@ export async function voteOrStakeBonfireDebate(
     stakeAmount = 0
 ): Promise<BonfireDebateRecord[]> {
     const cleanUser = username.replace(/^@/, '').toLowerCase();
-    const current = await loadActiveBonfireDebates();
-    if (!cleanUser) return current;
+    if (!cleanUser) return await loadActiveBonfireDebates();
+    const viaRpc = await mutateDebateViaRpc('vote_stake', {
+        debateId,
+        side,
+        stakeAmount: Math.max(0, Math.round(stakeAmount))
+    });
+    if (viaRpc) return viaRpc;
 
+    const current = await loadActiveBonfireDebates();
     const updated = current.map((d) => {
         if (d.id !== debateId) return d;
         const votesA = side === 'A' ? Array.from(new Set([...d.votesA, cleanUser])) : d.votesA.filter((u) => u !== cleanUser);
@@ -1632,6 +1953,15 @@ export async function addBonfireDebateReply(
     debateId: string,
     reply: DebateReply
 ): Promise<BonfireDebateRecord[]> {
+    const viaRpc = await mutateDebateViaRpc('reply', {
+        debateId,
+        id: reply.id,
+        side: reply.side,
+        text: reply.text,
+        created_at: reply.created_at
+    });
+    if (viaRpc) return viaRpc;
+
     const current = await loadActiveBonfireDebates();
     const updated = current.map((d) =>
         d.id === debateId ? { ...d, replies: [reply, ...d.replies].slice(0, 25) } : d
@@ -1646,9 +1976,11 @@ export async function toggleDebateReplyReaction(
     kind: 'based' | 'ratio'
 ): Promise<BonfireDebateRecord[]> {
     const cleanUser = username.replace(/^@/, '').toLowerCase();
-    const current = await loadActiveBonfireDebates();
-    if (!cleanUser) return current;
+    if (!cleanUser) return await loadActiveBonfireDebates();
+    const viaRpc = await mutateDebateViaRpc('react', { debateId, replyId, kind });
+    if (viaRpc) return viaRpc;
 
+    const current = await loadActiveBonfireDebates();
     const updated = current.map((d) => {
         if (d.id !== debateId) return d;
         return {
@@ -1741,9 +2073,27 @@ export async function recordDojoVictory(
     netWon: number
 ): Promise<DojoLeaderboardEntry[]> {
     const cleanUser = username.replace(/^@/, '').toLowerCase();
-    const current = await loadDojoLeaderboard();
-    if (!cleanUser) return current;
+    if (!cleanUser) return await loadDojoLeaderboard();
 
+    // B6-sql: Prefer 1-RTT atomic FOR UPDATE RPC
+    try {
+        const { data, error } = await supabase.rpc('park_record_dojo_victory', {
+            p_game: game,
+            p_streak: Math.max(1, Math.round(currentStreak)),
+            p_net_won: Math.max(0, Math.round(netWon))
+        });
+        if (!error && data && (data as any).ok && Array.isArray((data as any).entries)) {
+            const clean = normalizeDojoBoard((data as any).entries);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_DOJO_LB_KEY, JSON.stringify(clean));
+                } catch {}
+            }
+            return clean;
+        }
+    } catch {}
+
+    const current = await loadDojoLeaderboard();
     const existing = current.find((e) => e.username === cleanUser);
     const updatedEntry: DojoLeaderboardEntry = {
         username: cleanUser,
@@ -1837,6 +2187,22 @@ export async function loadKoiDerbyRecords(): Promise<KoiDerbyRecord[]> {
 }
 
 export async function saveKoiDerbyRecord(rec: KoiDerbyRecord): Promise<KoiDerbyRecord[]> {
+    // B6-sql: Prefer 1-RTT atomic FOR UPDATE RPC
+    try {
+        const { data, error } = await supabase.rpc('park_record_derby_win', {
+            p_record: rec
+        });
+        if (!error && data && (data as any).ok && Array.isArray((data as any).records)) {
+            const clean = normalizeDerbyRecords((data as any).records);
+            if (typeof window !== 'undefined') {
+                try {
+                    localStorage.setItem(LOCAL_DERBY_REC_KEY, JSON.stringify(clean));
+                } catch {}
+            }
+            return clean;
+        }
+    } catch {}
+
     const current = await loadKoiDerbyRecords();
     const next = normalizeDerbyRecords([rec, ...current]);
     if (typeof window !== 'undefined') {
@@ -1856,4 +2222,129 @@ export async function saveKoiDerbyRecord(rec: KoiDerbyRecord): Promise<KoiDerbyR
         );
     } catch {}
     return next;
+}
+
+export interface BatchedParkData {
+    wishLanterns: WishLanternRecord[];
+    sakuraDebates: BonfireDebateRecord[];
+    dojoLeaderboard: DojoLeaderboardEntry[];
+    derbyRecords: KoiDerbyRecord[];
+}
+
+/**
+ * Fetches all 4 Sakura Park state blobs in a single PostgREST `.in('id', ...)` round trip
+ * instead of 4 separate HTTP queries on boot or zone entry.
+ */
+export async function loadAllParkDataBatched(): Promise<BatchedParkData> {
+    let localLanterns: WishLanternRecord[] = [];
+    let localDebates: BonfireDebateRecord[] = [];
+    let localDojo: DojoLeaderboardEntry[] = [];
+    let localDerby: KoiDerbyRecord[] = [];
+
+    if (typeof window !== 'undefined') {
+        try {
+            const rawL = localStorage.getItem(LOCAL_LANTERNS_KEY);
+            if (rawL) {
+                const p = JSON.parse(rawL);
+                if (Array.isArray(p)) localLanterns = filterActiveLanterns(p);
+            }
+        } catch {}
+        try {
+            const rawD = localStorage.getItem(LOCAL_DEBATES_KEY);
+            if (rawD) {
+                const p = JSON.parse(rawD);
+                if (Array.isArray(p)) localDebates = filterActiveDebates(p);
+            }
+        } catch {}
+        try {
+            const rawJ = localStorage.getItem(LOCAL_DOJO_LB_KEY);
+            if (rawJ) {
+                const p = JSON.parse(rawJ);
+                if (Array.isArray(p)) localDojo = normalizeDojoBoard(p);
+            }
+        } catch {}
+        try {
+            const rawR = localStorage.getItem(LOCAL_DERBY_REC_KEY);
+            if (rawR) {
+                const p = JSON.parse(rawR);
+                if (Array.isArray(p)) localDerby = normalizeDerbyRecords(p);
+            }
+        } catch {}
+    }
+
+    let wishLanterns = localLanterns;
+    let sakuraDebates = localDebates;
+    let dojoLeaderboard = localDojo;
+    let derbyRecords = localDerby;
+
+    try {
+        const { data, error } = await supabase
+            .from('uwu_graffiti_wall')
+            .select('id, pixels')
+            .in('id', [
+                SUPABASE_LANTERNS_ROW_ID,
+                SUPABASE_DEBATES_ROW_ID,
+                SUPABASE_DOJO_LB_ROW_ID,
+                SUPABASE_DERBY_REC_ROW_ID
+            ]);
+
+        if (!error && Array.isArray(data)) {
+            for (const row of data as Array<{ id: string; pixels: any }>) {
+                const p = row?.pixels;
+                if (!p) continue;
+                if (row.id === SUPABASE_LANTERNS_ROW_ID) {
+                    const remoteArr = Array.isArray(p?.lanterns) ? p.lanterns : Array.isArray(p) ? p : [];
+                    wishLanterns = filterActiveLanterns([...remoteArr, ...localLanterns]);
+                    if (typeof window !== 'undefined') {
+                        try {
+                            localStorage.setItem(LOCAL_LANTERNS_KEY, JSON.stringify(wishLanterns));
+                        } catch {}
+                    }
+                } else if (row.id === SUPABASE_DEBATES_ROW_ID) {
+                    const remoteArr = Array.isArray(p?.debates) ? p.debates : [];
+                    const merged = filterActiveDebates([...remoteArr, ...localDebates]);
+                    if (merged.length > 0) {
+                        sakuraDebates = merged;
+                        if (typeof window !== 'undefined') {
+                            try {
+                                localStorage.setItem(LOCAL_DEBATES_KEY, JSON.stringify(sakuraDebates));
+                            } catch {}
+                        }
+                    }
+                } else if (row.id === SUPABASE_DOJO_LB_ROW_ID) {
+                    const remoteArr = Array.isArray(p?.entries) ? p.entries : [];
+                    dojoLeaderboard = normalizeDojoBoard([...remoteArr, ...localDojo]);
+                    if (typeof window !== 'undefined') {
+                        try {
+                            localStorage.setItem(LOCAL_DOJO_LB_KEY, JSON.stringify(dojoLeaderboard));
+                        } catch {}
+                    }
+                } else if (row.id === SUPABASE_DERBY_REC_ROW_ID) {
+                    const remoteArr = Array.isArray(p?.records) ? p.records : [];
+                    derbyRecords = normalizeDerbyRecords([...remoteArr, ...localDerby]);
+                    if (typeof window !== 'undefined') {
+                        try {
+                            localStorage.setItem(LOCAL_DERBY_REC_KEY, JSON.stringify(derbyRecords));
+                        } catch {}
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    if (sakuraDebates.length === 0) {
+        sakuraDebates = buildStarterDebates();
+        if (typeof window !== 'undefined') {
+            try {
+                localStorage.setItem(LOCAL_DEBATES_KEY, JSON.stringify(sakuraDebates));
+            } catch {}
+        }
+    }
+
+    return {
+        wishLanterns,
+        sakuraDebates,
+        dojoLeaderboard,
+        derbyRecords
+    };
 }

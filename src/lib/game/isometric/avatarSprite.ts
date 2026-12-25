@@ -314,6 +314,25 @@ export async function getTransparentAvatarDataUrl(url?: string | null): Promise<
     return work;
 }
 
+// R5: Pure-JS text width & speech-bubble wrap caches (0 B VRAM; avoids ~6,900 measureText/s at N=40)
+const MAX_TAG_WIDTH_CACHE = 256;
+const MAX_BUBBLE_LAYOUT_CACHE = 128;
+const nameTagWidthCache = new Map<string, number>();
+const speechBubbleLayoutCache = new Map<string, { lines: string[]; bubbleW: number; bubbleH: number }>();
+
+function getCachedTextWidth(ctx: CanvasRenderingContext2D, font: string, text: string): number {
+    const key = `${font}\0${text}`;
+    const hit = nameTagWidthCache.get(key);
+    if (hit !== undefined) return hit;
+    const w = ctx.measureText(text).width;
+    if (nameTagWidthCache.size >= MAX_TAG_WIDTH_CACHE) {
+        const oldest = nameTagWidthCache.keys().next().value;
+        if (oldest !== undefined) nameTagWidthCache.delete(oldest);
+    }
+    nameTagWidthCache.set(key, w);
+    return w;
+}
+
 export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImageElement | null {
     if (typeof window === 'undefined') return null;
 
@@ -324,20 +343,6 @@ export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImage
         return null;
     }
 
-    // Check if URL is a compact 28-byte trait URL (`/unicorn.png?t=0.1.2.1.0.1.1`)
-    const decodedTraits = decodeAvatarTraitsUrl(url);
-    if (decodedTraits) {
-        const cached = avatarDrawableCache.get(url);
-        if (cached) return cached;
-        const layerPaths = getTraitLayerPaths(decodedTraits);
-        if (layerPaths.length > 0) {
-            buildTransparentCompositeCanvas(layerPaths, url, false);
-        } else {
-            buildTransparentCompositeCanvas(DEFAULT_UNICORN_TRAIT_LAYERS, url, false);
-        }
-        return avatarDrawableCache.get('default_unicorn') || null;
-    }
-
     // Never render external X/Twitter PFPs (which have rings/backgrounds) or raw /unicorn.png
     if (!url || url === '/unicorn.png' || url.includes('twimg.com')) {
         const cached = avatarDrawableCache.get('default_unicorn');
@@ -346,8 +351,21 @@ export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImage
         return null;
     }
 
-    const existing = avatarDrawableCache.get(url);
-    if (existing) return existing;
+    // R5: Check cache FIRST before running decodeAvatarTraitsUrl (saves ~2,580 obj + 5,160 arr allocs/sec at N=40!)
+    const cachedHit = avatarDrawableCache.get(url);
+    if (cachedHit) return cachedHit;
+
+    // Check if URL is a compact 28-byte trait URL (`/unicorn.png?t=0.1.2.1.0.1.1`)
+    const decodedTraits = decodeAvatarTraitsUrl(url);
+    if (decodedTraits) {
+        const layerPaths = getTraitLayerPaths(decodedTraits);
+        if (layerPaths.length > 0) {
+            buildTransparentCompositeCanvas(layerPaths, url, false);
+        } else {
+            buildTransparentCompositeCanvas(DEFAULT_UNICORN_TRAIT_LAYERS, url, false);
+        }
+        return avatarDrawableCache.get('default_unicorn') || null;
+    }
 
     if (!loadingUrls.has(url)) {
         loadingUrls.add(url);
@@ -452,6 +470,8 @@ export function renderPlayerAvatar(
     } else {
         bobY = Math.sin(performance.now() / 500 + (player.id.charCodeAt(0) || 0)) * 1.2;
     }
+    // R5: Snap bobY to physical pixel grid so name tags never thrash subpixel glyph caches
+    bobY = snapPx(bobY, dpr);
 
     // 3. Speaking Audio Pulse Rings
     if (player.isSpeaking) {
@@ -526,11 +546,11 @@ export function renderPlayerAvatar(
             ? rawUser
             : '@' + rawUser);
 
-    ctx.font = compactTag
+    const tagFont = compactTag
         ? 'bold 9.5px "MS Sans Serif", Tahoma, Arial, sans-serif'
         : 'bold 11px "MS Sans Serif", Tahoma, Arial, sans-serif';
-    const textMetrics = ctx.measureText(tagText);
-    const tagW = textMetrics.width + (compactTag ? 10 : 14);
+    ctx.font = tagFont;
+    const tagW = getCachedTextWidth(ctx, tagFont, tagText) + (compactTag ? 10 : 14);
     const tagH = compactTag ? 13 : 17;
 
     if (compactTag) ctx.globalAlpha = 0.68;
@@ -583,32 +603,44 @@ function renderSpeechBubble(
     anchorY: number
 ) {
     ctx.save();
-    ctx.font = 'bold 11px "MS Sans Serif", Tahoma, Arial, sans-serif';
-
-    const maxWidth = 165;
-    const words = text.split(' ');
-    const lines: string[] = [];
-    let currentLine = words[0] || '';
-
-    for (let i = 1; i < words.length; i++) {
-        const testLine = currentLine + ' ' + words[i];
-        if (ctx.measureText(testLine).width < maxWidth) {
-            currentLine = testLine;
-        } else {
-            lines.push(currentLine);
-            currentLine = words[i];
-        }
-    }
-    lines.push(currentLine);
+    const bubbleFont = 'bold 11px "MS Sans Serif", Tahoma, Arial, sans-serif';
+    ctx.font = bubbleFont;
 
     const lineHeight = 14;
     const padding = 7;
-    let bubbleW = 0;
-    for (const line of lines) {
-        bubbleW = Math.max(bubbleW, ctx.measureText(line).width);
+    let layout = speechBubbleLayoutCache.get(text);
+    if (!layout) {
+        const maxWidth = 165;
+        const words = text.split(' ');
+        const lines: string[] = [];
+        let currentLine = words[0] || '';
+
+        for (let i = 1; i < words.length; i++) {
+            const testLine = currentLine + ' ' + words[i];
+            if (ctx.measureText(testLine).width < maxWidth) {
+                currentLine = testLine;
+            } else {
+                lines.push(currentLine);
+                currentLine = words[i];
+            }
+        }
+        lines.push(currentLine);
+
+        let bubbleW = 0;
+        for (const line of lines) {
+            bubbleW = Math.max(bubbleW, ctx.measureText(line).width);
+        }
+        bubbleW += padding * 2;
+        const bubbleH = lines.length * lineHeight + padding * 2;
+        layout = { lines, bubbleW, bubbleH };
+        if (speechBubbleLayoutCache.size >= MAX_BUBBLE_LAYOUT_CACHE) {
+            const oldest = speechBubbleLayoutCache.keys().next().value;
+            if (oldest !== undefined) speechBubbleLayoutCache.delete(oldest);
+        }
+        speechBubbleLayoutCache.set(text, layout);
     }
-    bubbleW += padding * 2;
-    const bubbleH = lines.length * lineHeight + padding * 2;
+
+    const { lines, bubbleW, bubbleH } = layout;
 
     const bx = anchorX - bubbleW / 2;
     const by = anchorY - bubbleH - 8;

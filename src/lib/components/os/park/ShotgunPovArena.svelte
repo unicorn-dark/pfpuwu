@@ -221,15 +221,15 @@
 					: 'even'
 	);
 
-	// Merge authoritative DB lobbies with instant Realtime lobby events
+	// Merge authoritative DB lobbies with instant Realtime lobby events (unified 90s TTL!)
 	const mergedLobbies = $derived.by(() => {
 		const byId = new Map<string, DojoPvPLobby>();
 		const now = Date.now();
 		for (const l of serverLobbies) {
-			if (now - l.ts < 95_000) byId.set(l.matchId, l);
+			if (now - l.ts < 90_000) byId.set(l.matchId, l);
 		}
 		for (const l of openPvpTables) {
-			if (now - l.ts < 95_000 && !byId.has(l.matchId)) byId.set(l.matchId, l);
+			if (now - l.ts < 90_000 && !byId.has(l.matchId)) byId.set(l.matchId, l);
 		}
 		return Array.from(byId.values())
 			.filter((l) => l.hostId !== myId && (!l.targetUserId || l.targetUserId === myId))
@@ -713,7 +713,28 @@
 				pvpSettledMatchId = nextView.matchId;
 				const iWon = nextView.winnerRole === myRole;
 				if (iWon) {
-					onSettlePvPWin(nextView.pot, nextView.wager, oppName, lastPvpChips);
+					if (fromLocalAction) {
+						onSettlePvPWin(nextView.pot, nextView.wager, oppName, lastPvpChips);
+					} else {
+						// Opponent made the losing/self-blast move: fetch authoritative post-payout
+						// myChips from server so we never overwrite the winner's HUD with stale pre-payout chips!
+						const finishedMatchId = nextView.matchId;
+						const finishedPot = nextView.pot;
+						const finishedWager = nextView.wager;
+						const finishedOpp = oppName;
+						void (async () => {
+							const res = await callDojoApi(
+								'GET',
+								undefined,
+								`?matchId=${encodeURIComponent(finishedMatchId)}`
+							);
+							const authoritativeChips =
+								res.ok && typeof res.data?.myChips === 'number'
+									? res.data.myChips
+									: undefined;
+							onSettlePvPWin(finishedPot, finishedWager, finishedOpp, authoritativeChips);
+						})();
+					}
 				} else {
 					onSettleLoss(true);
 				}
@@ -740,6 +761,55 @@
 		}
 	}
 
+	let pendingWakeupRefresh = false;
+	let lastWakeupFetchMs = 0;
+	let wakeupDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+	async function fetchAuthoritativeMatchUpdate(force = false) {
+		const targetMatchId = activeMatchId || hostingLobby?.matchId;
+		if (!targetMatchId || arenaMode !== 'pvp') return;
+		if (apiBusy) {
+			pendingWakeupRefresh = true;
+			return;
+		}
+		const now = Date.now();
+		const elapsed = now - lastWakeupFetchMs;
+		if (!force && elapsed < 400) {
+			if (wakeupDebounceTimer === null) {
+				wakeupDebounceTimer = setTimeout(() => {
+					wakeupDebounceTimer = null;
+					void fetchAuthoritativeMatchUpdate(true);
+				}, 400 - elapsed);
+			}
+			return;
+		}
+		lastWakeupFetchMs = now;
+		const qs =
+			phase === 'playing' && lastAppliedVersion >= 0
+				? `?matchId=${encodeURIComponent(targetMatchId)}&sinceVersion=${lastAppliedVersion}`
+				: `?matchId=${encodeURIComponent(targetMatchId)}`;
+		const res = await callDojoApi('GET', undefined, qs);
+		if (!res.ok) return;
+		if (res.data?.unchanged) {
+			lastServerSyncAt = Date.now();
+			return;
+		}
+		if (res.data?.view) {
+			applyServerView(res.data.view, res.data.view.lastEvent, false);
+		} else if (phase === 'hosting' && res.data?.status === 'cancelled') {
+			hostingLobby = null;
+			activeMatchId = null;
+			phase = 'idle';
+			statusBanner = 'Open table expired & wager was refunded.';
+		}
+	}
+
+	function flushPendingWakeupIfNeeded() {
+		if (!pendingWakeupRefresh) return;
+		pendingWakeupRefresh = false;
+		void fetchAuthoritativeMatchUpdate(false);
+	}
+
 	function startPvpIntervals() {
 		clearIntervals();
 		countdownInterval = window.setInterval(() => {
@@ -757,25 +827,15 @@
 			}
 		}, 250);
 
+		// Widened 6s safety fallback poll (Realtime pvp_server_sync wakes immediate rate-limited GET!)
 		pollInterval = window.setInterval(async () => {
 			if (arenaMode !== 'pvp' || apiBusy) return;
 			if (phase === 'hosting' && activeMatchId) {
-				const res = await callDojoApi('GET', undefined, `?matchId=${encodeURIComponent(activeMatchId)}`);
-				if (res.ok && res.data?.view) {
-					applyServerView(res.data.view, res.data.view.lastEvent, false);
-				} else if (res.ok && res.data?.status === 'cancelled') {
-					hostingLobby = null;
-					activeMatchId = null;
-					phase = 'idle';
-					statusBanner = 'Open table expired & wager was refunded.';
-				}
-			} else if (phase === 'playing' && activeMatchId && Date.now() - lastServerSyncAt >= 2400) {
-				const res = await callDojoApi('GET', undefined, `?matchId=${encodeURIComponent(activeMatchId)}`);
-				if (res.ok && res.data?.view) {
-					applyServerView(res.data.view, res.data.view.lastEvent, false);
-				}
+				await fetchAuthoritativeMatchUpdate(true);
+			} else if (phase === 'playing' && activeMatchId && Date.now() - lastServerSyncAt >= 5500) {
+				await fetchAuthoritativeMatchUpdate(true);
 			}
-		}, 2500);
+		}, 6000);
 	}
 
 	async function claimPvpTimeout() {
@@ -944,16 +1004,21 @@
 		}
 
 		apiBusy = true;
-		const res = await callDojoApi('POST', {
-			action: 'act',
-			matchId: activeMatchId,
-			move: action
-		});
-		apiBusy = false;
+		let res: { ok: boolean; status: number; data: any };
+		try {
+			res = await callDojoApi('POST', {
+				action: 'act',
+				matchId: activeMatchId,
+				move: action
+			});
+		} finally {
+			apiBusy = false;
+		}
 
 		if (!res.ok) {
 			statusBanner = res.data?.error || 'Action failed.';
 			if (res.data?.view) applyServerView(res.data.view, res.data.view.lastEvent, false);
+			flushPendingWakeupIfNeeded();
 			return;
 		}
 
@@ -969,6 +1034,7 @@
 			event: res.data.event,
 			senderId: myId
 		});
+		flushPendingWakeupIfNeeded();
 	}
 
 	async function forfeitActiveMatch(keepalive = false) {
@@ -1060,22 +1126,32 @@
 		}
 	}
 
-	// Listen to Realtime PvP events
+	// Listen to Realtime PvP events (treat pvp_server_sync as untrusted rate-limited wake-up!)
 	$effect(() => {
 		if (!incomingPvpEvent || incomingPvpEvent.seq <= lastHandledPvpSeq) return;
 		lastHandledPvpSeq = incomingPvpEvent.seq;
 		const ev = incomingPvpEvent.event;
 		if (ev.kind === 'pvp_aim') {
-			if (ev.matchId === activeMatchId && ev.shooterId !== myId) {
+			if (
+				activeMatchId &&
+				ev.matchId === activeMatchId &&
+				ev.shooterId !== myId &&
+				(!view || ev.shooterId === view.host.id || ev.shooterId === view.guest?.id)
+			) {
 				remoteAim = ev.aim;
 			}
 		} else if (ev.kind === 'pvp_server_sync') {
-			if (
-				ev.senderId !== myId &&
-				(ev.matchId === activeMatchId || ev.matchId === hostingLobby?.matchId)
-			) {
+			const expectedMatchId = activeMatchId || hostingLobby?.matchId;
+			const isParticipant =
+				!view ||
+				ev.senderId === view.host.id ||
+				ev.senderId === view.guest?.id ||
+				phase === 'hosting';
+			if (expectedMatchId && ev.senderId !== myId && ev.matchId === expectedMatchId && isParticipant) {
 				remoteAim = 'none';
-				applyServerView(ev.view, ev.event, false);
+				// Never trust client-relayed version/view directly (prevents version:999999 DoS);
+				// trigger rate-limited authoritative GET ?sinceVersion instead!
+				void fetchAuthoritativeMatchUpdate(false);
 			}
 			// Remove started lobbies immediately from local serverLobbies cache
 			if (ev.view?.status === 'active' || ev.view?.status === 'finished') {
@@ -1116,6 +1192,10 @@
 
 	onDestroy(() => {
 		destroyed = true;
+		if (wakeupDebounceTimer !== null) {
+			clearTimeout(wakeupDebounceTimer);
+			wakeupDebounceTimer = null;
+		}
 		clearAllTimeouts();
 		clearIntervals();
 		// Auto-bank unbanked Solo victory so chips are never lost on close

@@ -119,7 +119,7 @@
         "boss music playing",
     ];
 
-    // === Bulk Export (Optimized 6-Worker Sliding Concurrency) ===
+    // === Bulk Export (Keyset Cursor + Streaming FSA + Promise.race Sliding Concurrency) ===
     async function triggerBulkExport() {
         if (isExporting) return;
 
@@ -128,38 +128,97 @@
         exportStatusText = "Fetching list...";
         totalExportCount = 0;
 
+        let fileWritable: WritableStream | null = null;
         try {
+            const filename = `uwu_${filterType}_archive.zip`;
+            const supportsFsa =
+                typeof window !== "undefined" &&
+                typeof (window as any).showSaveFilePicker === "function";
+
+            // Prompt save picker up front (requires active user gesture!) so we stream straight to disk with constant RAM
+            if (supportsFsa) {
+                try {
+                    const handle = await (window as any).showSaveFilePicker({
+                        suggestedName: filename,
+                        types: [
+                            {
+                                description: "ZIP Archive",
+                                accept: { "application/zip": [".zip"] },
+                            },
+                        ],
+                    });
+                    fileWritable = await handle.createWritable();
+                } catch (pickerErr: any) {
+                    if (pickerErr?.name === "AbortError") {
+                        return;
+                    }
+                    fileWritable = null;
+                }
+            }
+
             const { downloadZip } = await import("client-zip");
 
             const allMemes: Meme[] = [];
-            let offset = 0;
-            const batchSize = 1000;
+            const seenIds = new Set<string>();
+            let afterId = "";
+            const batchSize = 100;
+            const MAX_EXPORT_PAGES = 500;
+            // On browsers without File System Access API (Safari/Firefox), cap in-RAM Blob export
+            // so the tab never OOM-crashes trying to hold 0.8–6.5 GB in memory.
+            const maxNonFsaItems = filterType === "photo" ? 400 : 60;
 
-            while (true) {
-                const url = `/api/memes?type=${filterType}&limit=${batchSize}&offset=${offset}`;
+            for (let page = 0; page < MAX_EXPORT_PAGES; page++) {
+                const cursorQs = afterId
+                    ? `&afterId=${encodeURIComponent(afterId)}`
+                    : "";
+                const url = `/api/memes?type=${filterType}&sort=id_asc&limit=${batchSize}${cursorQs}`;
                 const res = await fetch(url);
                 if (!res.ok)
                     throw new Error(
-                        `Failed to fetch batch at offset ${offset}`,
+                        `Failed to fetch batch at page ${page + 1}`,
                     );
 
                 const batch: Meme[] = await res.json();
-                if (batch.length === 0) break;
+                if (!Array.isArray(batch) || batch.length === 0) break;
 
-                allMemes.push(...batch);
-                offset += batch.length;
+                let added = 0;
+                for (const item of batch) {
+                    const idStr = String(item.id);
+                    if (!seenIds.has(idStr)) {
+                        seenIds.add(idStr);
+                        allMemes.push(item);
+                        added++;
+                    }
+                }
+                if (added === 0) break;
+
+                afterId = String(batch[batch.length - 1].id);
                 exportStatusText = `Listing files (${allMemes.length})...`;
+
+                if (!fileWritable && allMemes.length >= maxNonFsaItems) {
+                    allMemes.length = maxNonFsaItems;
+                    break;
+                }
+                if (batch.length < batchSize) break;
             }
 
             totalExportCount = allMemes.length;
             if (totalExportCount === 0) {
+                if (fileWritable) await fileWritable.abort();
                 alert("No files to export.");
                 return;
             }
 
+            if (!fileWritable && !supportsFsa && totalExportCount >= maxNonFsaItems) {
+                const proceed = confirm(
+                    `Your browser does not support streaming disk downloads. Exporting the first ${maxNonFsaItems} ${filterType}s to avoid a browser out-of-memory crash. Use Chrome/Edge for full archive streaming. Continue?`,
+                );
+                if (!proceed) return;
+            }
+
             exportStatusText = `Archiving 0/${totalExportCount}...`;
 
-            // Sliding window concurrent downloader (concurrency: 6)
+            // Non-HoL-blocking concurrent downloader (concurrency: 6 via Promise.race)
             async function* getConcurrentFiles(items: Meme[], concurrency = 6) {
                 let nextIdx = 0;
                 let completed = 0;
@@ -180,22 +239,26 @@
                     };
                 }
 
-                const executing = new Map<number, Promise<any>>();
+                const executing = new Map<
+                    number,
+                    Promise<{ idx: number; result: { name: string; input: Response } | null }>
+                >();
 
                 while (nextIdx < items.length || executing.size > 0) {
                     while (executing.size < concurrency && nextIdx < items.length) {
                         const current = nextIdx++;
                         const meme = items[current];
-                        const p = fetchItem(meme).catch((err) => {
-                            console.warn("Skipped:", meme.url, err);
-                            return null;
-                        });
+                        const p = fetchItem(meme)
+                            .then((result) => ({ idx: current, result }))
+                            .catch((err) => {
+                                console.warn("Skipped:", meme.url, err);
+                                return { idx: current, result: null };
+                            });
                         executing.set(current, p);
                     }
 
-                    const oldestIdx = Math.min(...executing.keys());
-                    const result = await executing.get(oldestIdx)!;
-                    executing.delete(oldestIdx);
+                    const settled = await Promise.race(executing.values());
+                    executing.delete(settled.idx);
 
                     completed++;
                     exportProgress = Math.round(
@@ -203,28 +266,39 @@
                     );
                     exportStatusText = `Downloading ${completed}/${totalExportCount}`;
 
-                    if (result) {
-                        yield result;
+                    if (settled.result) {
+                        yield settled.result;
                     }
                 }
             }
 
             exportStatusText = "Zipping files...";
             const zipResponse = downloadZip(getConcurrentFiles(allMemes, 6));
-            const blob = await zipResponse.blob();
 
-            const link = document.createElement("a");
-            link.href = URL.createObjectURL(blob);
-            link.download = `uwu_${filterType}_archive.zip`;
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            URL.revokeObjectURL(link.href);
+            if (fileWritable && zipResponse.body) {
+                await zipResponse.body.pipeTo(fileWritable);
+                fileWritable = null;
+            } else {
+                const blob = await zipResponse.blob();
+                const link = document.createElement("a");
+                const objUrl = URL.createObjectURL(blob);
+                link.href = objUrl;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+            }
 
             exportStatusText = "Done!";
             exportProgress = 100;
             await new Promise((r) => setTimeout(r, 1200));
         } catch (err) {
+            if (fileWritable) {
+                try {
+                    await fileWritable.abort();
+                } catch {}
+            }
             console.error("Export failed:", err);
             alert("Export failed. Check console.");
         } finally {
@@ -681,7 +755,7 @@
         const randomOffset = Math.floor(Math.random() * total);
 
         try {
-            const url = `/api/memes?type=${filterType}&limit=1&offset=${randomOffset}`;
+            const url = `/api/memes?type=${filterType}&sort=newest&limit=1&offset=${randomOffset}`;
             const res = await fetch(url);
             const [randomMeme] = await res.json();
             if (randomMeme) {

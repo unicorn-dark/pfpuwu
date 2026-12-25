@@ -1,6 +1,6 @@
 <!-- src/lib/components/os/UwUWorldApp.svelte -->
 <script lang="ts">
-    import { onMount, onDestroy } from "svelte";
+    import { onMount, onDestroy, tick } from "svelte";
     import {
         userProfile,
         authLoading,
@@ -10,7 +10,8 @@
         type UserProfile
     } from "$lib/stores/auth";
     import { toCompactAvatarUrl } from "$lib/utils/avatar";
-    import { openChatDrawer } from "$lib/stores/os";
+    import { getPerfProbe } from "$lib/utils/perfProbe";
+    import { openChatDrawer, isDraggingAnyWindow } from "$lib/stores/os";
     import {
         gridToScreen,
         screenToGrid,
@@ -76,30 +77,12 @@
     import { playPaperFlick, playPop } from "$lib/utils/audio";
     import {
         MUSEUM_GALLERY_FEE,
-        MUSEUM_PEDESTAL_LOCATIONS,
         isMuseumCuratorAdmin,
         createEmptyMuseumState,
-        loadMuseumState,
-        applyMuseumDeltaEvent,
-        syncArtworkRowToNormalizedTable,
-        saveArtworkToPersonalVault,
-        exhibitArtworkOnSpot,
-        submitArtworkToCuratorQueue,
-        curatorApproveSubmissionToSpot,
-        removeArtworkFromCuratorQueue,
-        vacateMuseumSpot,
-        deleteArtworkFromPersonalVault,
-        toggleMuseumArtworkLike,
-        mergeMuseumSnapshots,
-        compactMuseumSnapshotForNetwork,
-        loadLocalPersonalVault,
-        getCachedPedestalArtworkCanvas,
-        clearPedestalCanvasCache,
-        findPlayerActiveSpot,
         isValidArtworkItem,
         type ArtworkItem,
         type MuseumStateSnapshot
-    } from "$lib/game/activities/museumArt";
+    } from "$lib/game/activities/museumLite";
     import { findPath } from "$lib/game/isometric/pathfinding";
     import { preloadIsoAssets } from "$lib/game/isometric/isoAssetLoader";
     import {
@@ -117,15 +100,15 @@
     } from "$lib/game/isometric/avatarSprite";
     import { WorldNetworkManager, type DojoPvPEvent, type DojoPvPLobby } from "$lib/game/network/worldNetwork";
     import { ProximityVoiceManager } from "$lib/game/audio/proximityVoice";
-    import { casinoAudio } from "$lib/game/audio/casinoAudio";
+    import { lazyCasinoAudio as casinoAudio } from "$lib/game/audio/lazyCasinoAudio";
     import { audioHub } from "$lib/game/audio/audioHub";
     import { clubAudio } from "$lib/game/audio/clubAudioEngine";
-    import { pocketGroovebox } from "$lib/game/audio/pocketGroovebox";
+    import { lazyPocketGroovebox } from "$lib/game/audio/lazyPocketGroovebox";
     import {
         ClubMusicController,
         type ClubControllerView
     } from "$lib/game/audio/clubMusicController";
-    import { SynthStudioController } from "$lib/game/audio/synthStudioController";
+    import type { SynthStudioController } from "$lib/game/audio/synthStudioController";
     import { upgradeV1ToV2 } from "$lib/game/activities/grooveboxProjectV2";
     import {
         CLUB_HYPE_EMOJIS,
@@ -139,16 +122,13 @@
         isPointOnDancefloor,
         type ClubPadId
     } from "$lib/game/activities/clubNeon";
-    import ClubDeckModal from "./ClubDeckModal.svelte";
-    import PocketSynthDock from "./PocketSynthDock.svelte";
-    import ArcadeCabinetsModal from "./ArcadeCabinetsModal.svelte";
     import {
         ARCADE_CHAMPION_BONUS,
         ARCADE_TARGET_PAYOUT,
         ARCADE_TOKEN_COST,
         getDailyPeriodKey,
         type ArcadeCabinetId
-    } from "$lib/game/activities/arcadeEngine";
+    } from "$lib/game/activities/arcadeMeta";
     import type { CasinoGameId } from "./casino/casinoTypes";
     import {
         RetroSynthesizer,
@@ -170,6 +150,7 @@
         loadOrInitPlayerStats,
         saveLocalPlayerStats,
         syncPlayerStatsToSupabase,
+        recordSoloOutcomeRpc,
         upsertPlayerInLocalLeaderboardCache,
         fetchLeaderboard,
         executeUwuTransfer,
@@ -189,6 +170,7 @@
         recordDojoVictory,
         loadKoiDerbyRecords,
         saveKoiDerbyRecord,
+        loadAllParkDataBatched,
         formatLanternTimeRemaining,
         WISH_LANTERN_TTL_MS,
         loadArcadeLeaderboards,
@@ -241,38 +223,64 @@
         const isCoarseOnly =
             typeof window.matchMedia === "function" &&
             window.matchMedia("(pointer: coarse) and (hover: none)").matches;
-        return canvasWidth <= 768 || isIos || isCoarseOnly;
+        // Capability-only DPR detection: never flip floorCacheDpr on desktop window drag across 768px!
+        return isIos || isCoarseOnly;
     }
 
     const musicController = new ClubMusicController({
         clubAudio,
-        groovebox: pocketGroovebox,
+        groovebox: lazyPocketGroovebox,
         audioHub
     });
-    const studioController = new SynthStudioController();
-    musicController.setLiveSnap2Provider((bar, step) => studioController.getCurrentSnap2(bar, step));
-    studioController.setSyncCallback((v1, snap2, kind) => {
-        pocketGroovebox.setV2Project(studioController.getProject());
-        musicController.updatePattern(v1, kind);
-        if (musicController.getView().cueMode === "live" && musicController.amILeaseHolder()) {
-            musicController.sendSnap2Now(snap2);
-        }
+
+    // S7: Lazy-instantiated SynthStudioController (saves 18.4 KB GrooveboxLibrary/Tools on World entry)
+    let studioController = $state<SynthStudioController | null>(null);
+    musicController.setLiveSnap2Provider((bar, step) => {
+        if (!studioController) return null;
+        const ph = lazyPocketGroovebox.getPlayheadState();
+        return studioController.getCurrentSnap2(bar, ph.playing ? ph.step : step);
     });
 
     let SynthStudioModalComp = $state<any>(null);
     let isLoadingSynthStudio = $state(false);
     let synthStudioLoadFailed = $state(false);
     let synthStudioLoadGen = 0;
+    let hasOpenedSynthStudio = false;
+
     async function ensureSynthStudioLoaded() {
-        if (SynthStudioModalComp || isLoadingSynthStudio) return;
+        if (SynthStudioModalComp && studioController) return;
+        if (isLoadingSynthStudio) return;
         const myGen = ++synthStudioLoadGen;
         isLoadingSynthStudio = true;
         synthStudioLoadFailed = false;
         try {
-            const mod = await import("./SynthStudioModal.svelte");
-            if (myGen === synthStudioLoadGen) {
-                SynthStudioModalComp = mod.default;
+            const [modalMod, ctrlMod] = await Promise.all([
+                import("./SynthStudioModal.svelte"),
+                import("$lib/game/audio/synthStudioController"),
+                lazyPocketGroovebox.preload()
+            ]);
+            if (myGen !== synthStudioLoadGen) return;
+            if (!studioController) {
+                const ctrl = new ctrlMod.SynthStudioController({
+                    getPlayhead: () => lazyPocketGroovebox.getPlayheadState()
+                });
+                ctrl.setSyncCallback((_v1, _snap2, kind) => {
+                    // Unified V2 pipeline: updates pocketGroovebox V2 directly and throttles gb_snap2 (never downgrading to V1!)
+                    musicController.updateV2Project(
+                        ctrl.getProject(),
+                        ctrl.getPlayingPatternIdx(),
+                        kind
+                    );
+                });
+                const curView = musicController.getView();
+                // Seed Studio from V1 Dock cue on very first open if user edited Dock cue
+                if (!hasOpenedSynthStudio && curView.localCueDirty && curView.localCuePattern) {
+                    ctrl.loadProject(upgradeV1ToV2(curView.localCuePattern, ctrl.getProject().id), false);
+                }
+                studioController = ctrl;
             }
+            hasOpenedSynthStudio = true;
+            SynthStudioModalComp = modalMod.default;
         } catch {
             if (myGen === synthStudioLoadGen) {
                 synthStudioLoadFailed = true;
@@ -287,21 +295,28 @@
 
     function openSynthStudio() {
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
-        const curView = musicController.getView();
-        // Seed Studio from live groovebox or current Dock pattern only when clean
-        if (!studioController.getView().dirty && curView.localCuePattern) {
-            studioController.loadProject(upgradeV1ToV2(curView.localCuePattern, studioController.getProject().id), false);
+        if (studioController) {
+            const curView = musicController.getView();
+            if (!hasOpenedSynthStudio && !studioController.getView().dirty && curView.localCueDirty && curView.localCuePattern) {
+                studioController.loadProject(
+                    upgradeV1ToV2(curView.localCuePattern, studioController.getProject().id),
+                    false
+                );
+            }
+            hasOpenedSynthStudio = true;
         }
         musicController.openSynthStudio();
         void ensureSynthStudioLoaded();
     }
 
     function handleStudioTogglePlay(songMode: boolean) {
+        if (!studioController) return;
+        const ctrl = studioController;
         audioHub.unlock();
         musicController.toggleStudioPlay(() => {
-            pocketGroovebox.startV2(
-                studioController.getProject(),
-                studioController.getView().playingPatternIdx,
+            lazyPocketGroovebox.startV2(
+                ctrl.getProject(),
+                ctrl.getView().playingPatternIdx,
                 songMode
             );
         });
@@ -338,20 +353,86 @@
     const ZOOM_PRESETS = [0.75, 1.0, 1.25, 1.5] as const;
 
     // Lazy-loaded Museum Studio Modal (3,657 lines split out until needed)
+    // S7: Dynamic-imported 96 KB Museum engine (loaded only on Museum zone entry or Studio open)
+    type MuseumArtModule = typeof import("$lib/game/activities/museumArt");
+    let museumArtMod: MuseumArtModule | null = null;
+    let museumArtModPromise: Promise<MuseumArtModule> | null = null;
+    function loadMuseumArtMod(): Promise<MuseumArtModule> {
+        if (museumArtMod) return Promise.resolve(museumArtMod);
+        if (!museumArtModPromise) {
+            museumArtModPromise = import("$lib/game/activities/museumArt")
+                .then((mod) => {
+                    museumArtMod = mod;
+                    return mod;
+                })
+                .catch((err) => {
+                    museumArtModPromise = null;
+                    throw err;
+                });
+        }
+        return museumArtModPromise;
+    }
+
+    // S7: Lazy-loaded modal components (Arcade, Club Deck, shared PocketSynthDock for mini + dock)
+    let ArcadeCabinetsModalComp = $state<typeof import("./ArcadeCabinetsModal.svelte").default | null>(null);
+    let isLoadingArcadeModal = false;
+    async function ensureArcadeModalLoaded() {
+        if (ArcadeCabinetsModalComp || isLoadingArcadeModal) return;
+        isLoadingArcadeModal = true;
+        try {
+            const mod = await import("./ArcadeCabinetsModal.svelte");
+            ArcadeCabinetsModalComp = mod.default;
+        } finally {
+            isLoadingArcadeModal = false;
+        }
+    }
+
+    let ClubDeckModalComp = $state<typeof import("./ClubDeckModal.svelte").default | null>(null);
+    let isLoadingClubDeckModal = false;
+    async function ensureClubDeckModalLoaded() {
+        if (ClubDeckModalComp || isLoadingClubDeckModal) return;
+        isLoadingClubDeckModal = true;
+        try {
+            const mod = await import("./ClubDeckModal.svelte");
+            ClubDeckModalComp = mod.default;
+        } finally {
+            isLoadingClubDeckModal = false;
+        }
+    }
+
+    let PocketSynthDockComp = $state<typeof import("./PocketSynthDock.svelte").default | null>(null);
+    let isLoadingPocketSynthDock = false;
+    async function ensurePocketSynthDockLoaded() {
+        if (PocketSynthDockComp || isLoadingPocketSynthDock) return;
+        isLoadingPocketSynthDock = true;
+        try {
+            const [mod] = await Promise.all([
+                import("./PocketSynthDock.svelte"),
+                lazyPocketGroovebox.preload()
+            ]);
+            PocketSynthDockComp = mod.default;
+        } finally {
+            isLoadingPocketSynthDock = false;
+        }
+    }
+
     let MuseumStudioModalComp = $state<any>(null);
     let isLoadingMuseumModal = $state(false);
     async function ensureMuseumModalLoaded() {
         if (MuseumStudioModalComp || isLoadingMuseumModal) return;
         isLoadingMuseumModal = true;
         try {
-            const mod = await import("./MuseumStudioModal.svelte");
+            const [mod] = await Promise.all([
+                import("./MuseumStudioModal.svelte"),
+                loadMuseumArtMod()
+            ]);
             MuseumStudioModalComp = mod.default;
         } finally {
             isLoadingMuseumModal = false;
         }
     }
 
-    // Lazy-loaded First-Person Casino Suite Modal & 6 Game Stages
+    // S7: Per-stage lazy-loaded First-Person Casino Suite Modal & 6 Game Stages
     let CasinoStageModalComp = $state<any>(null);
     let RocketCrashStageComp = $state<any>(null);
     let GoldenSlotsStageComp = $state<any>(null);
@@ -359,62 +440,146 @@
     let BlackjackStageComp = $state<any>(null);
     let CyberMinesStageComp = $state<any>(null);
     let CrapsDuelStageComp = $state<any>(null);
-    let isLoadingCasinoSuite = $state(false);
+    const loadingCasinoStages = new Set<string>();
 
-    async function ensureCasinoSuiteLoaded() {
-        if (CasinoStageModalComp || isLoadingCasinoSuite) return;
-        isLoadingCasinoSuite = true;
-        try {
-            const [modalMod, crashMod, slotsMod, rouletteMod, bjMod, minesMod, crapsMod] =
-                await Promise.all([
-                    import("./casino/CasinoStageModal.svelte"),
-                    import("./casino/RocketCrashStage.svelte"),
-                    import("./casino/GoldenSlotsStage.svelte"),
-                    import("./casino/MemeRouletteStage.svelte"),
-                    import("./casino/BlackjackStage.svelte"),
-                    import("./casino/CyberMinesStage.svelte"),
-                    import("./casino/CrapsDuelStage.svelte")
-                ]);
-            CasinoStageModalComp = modalMod.default;
-            RocketCrashStageComp = crashMod.default;
-            GoldenSlotsStageComp = slotsMod.default;
-            MemeRouletteStageComp = rouletteMod.default;
-            BlackjackStageComp = bjMod.default;
-            CyberMinesStageComp = minesMod.default;
-            CrapsDuelStageComp = crapsMod.default;
-        } finally {
-            isLoadingCasinoSuite = false;
+    async function ensureCasinoStageLoaded(game: CasinoGameId) {
+        const tasks: Promise<void>[] = [];
+        if (!CasinoStageModalComp && !loadingCasinoStages.has("modal")) {
+            loadingCasinoStages.add("modal");
+            tasks.push(
+                import("./casino/CasinoStageModal.svelte")
+                    .then((m) => {
+                        CasinoStageModalComp = m.default;
+                    })
+                    .finally(() => loadingCasinoStages.delete("modal"))
+            );
         }
+        if (!loadingCasinoStages.has(game)) {
+            if (game === "crash" && !RocketCrashStageComp) {
+                loadingCasinoStages.add(game);
+                tasks.push(
+                    import("./casino/RocketCrashStage.svelte")
+                        .then((m) => {
+                            RocketCrashStageComp = m.default;
+                        })
+                        .finally(() => loadingCasinoStages.delete(game))
+                );
+            } else if (game === "slots" && !GoldenSlotsStageComp) {
+                loadingCasinoStages.add(game);
+                tasks.push(
+                    import("./casino/GoldenSlotsStage.svelte")
+                        .then((m) => {
+                            GoldenSlotsStageComp = m.default;
+                        })
+                        .finally(() => loadingCasinoStages.delete(game))
+                );
+            } else if (game === "roulette" && !MemeRouletteStageComp) {
+                loadingCasinoStages.add(game);
+                tasks.push(
+                    import("./casino/MemeRouletteStage.svelte")
+                        .then((m) => {
+                            MemeRouletteStageComp = m.default;
+                        })
+                        .finally(() => loadingCasinoStages.delete(game))
+                );
+            } else if (game === "blackjack" && !BlackjackStageComp) {
+                loadingCasinoStages.add(game);
+                tasks.push(
+                    import("./casino/BlackjackStage.svelte")
+                        .then((m) => {
+                            BlackjackStageComp = m.default;
+                        })
+                        .finally(() => loadingCasinoStages.delete(game))
+                );
+            } else if (game === "mines" && !CyberMinesStageComp) {
+                loadingCasinoStages.add(game);
+                tasks.push(
+                    import("./casino/CyberMinesStage.svelte")
+                        .then((m) => {
+                            CyberMinesStageComp = m.default;
+                        })
+                        .finally(() => loadingCasinoStages.delete(game))
+                );
+            } else if (game === "dice" && !CrapsDuelStageComp) {
+                loadingCasinoStages.add(game);
+                tasks.push(
+                    import("./casino/CrapsDuelStage.svelte")
+                        .then((m) => {
+                            CrapsDuelStageComp = m.default;
+                        })
+                        .finally(() => loadingCasinoStages.delete(game))
+                );
+            }
+        }
+        if (tasks.length > 0) await Promise.all(tasks);
     }
 
-    // Lazy-loaded Sakura Park Stage Suite Modal & 4 Adult-Arcade Stations
+    // S7: Per-stage lazy-loaded Sakura Park Stage Modal & 4 Stations (never pulls 70KB Dojo on Wish Shrine!)
     let ParkStageModalComp = $state<any>(null);
     let WishShrineStageComp = $state<any>(null);
     let BonfireDebatesStageComp = $state<any>(null);
     let SakuraDojoStageComp = $state<any>(null);
     let KoiDerbyStageComp = $state<any>(null);
-    let isLoadingParkSuite = $state(false);
+    const loadingParkStages = new Set<string>();
 
-    async function ensureParkSuiteLoaded() {
-        if (ParkStageModalComp || isLoadingParkSuite) return;
-        isLoadingParkSuite = true;
-        try {
-            const [modalMod, wishesMod, debatesMod, dojoMod, derbyMod] = await Promise.all([
-                import("./park/ParkStageModal.svelte"),
-                import("./park/WishShrineStage.svelte"),
-                import("./park/BonfireDebatesStage.svelte"),
-                import("./park/SakuraDojoStage.svelte"),
-                import("./park/KoiDerbyStage.svelte")
-            ]);
-            ParkStageModalComp = modalMod.default;
-            WishShrineStageComp = wishesMod.default;
-            BonfireDebatesStageComp = debatesMod.default;
-            SakuraDojoStageComp = dojoMod.default;
-            KoiDerbyStageComp = derbyMod.default;
-        } finally {
-            isLoadingParkSuite = false;
+    async function ensureParkStageLoaded(station: ParkStationId) {
+        const tasks: Promise<void>[] = [];
+        if (!ParkStageModalComp && !loadingParkStages.has("modal")) {
+            loadingParkStages.add("modal");
+            tasks.push(
+                import("./park/ParkStageModal.svelte")
+                    .then((m) => {
+                        ParkStageModalComp = m.default;
+                    })
+                    .finally(() => loadingParkStages.delete("modal"))
+            );
         }
+        if (!loadingParkStages.has(station)) {
+            if (station === "wishes" && !WishShrineStageComp) {
+                loadingParkStages.add(station);
+                tasks.push(
+                    import("./park/WishShrineStage.svelte")
+                        .then((m) => {
+                            WishShrineStageComp = m.default;
+                        })
+                        .finally(() => loadingParkStages.delete(station))
+                );
+            } else if (station === "debates" && !BonfireDebatesStageComp) {
+                loadingParkStages.add(station);
+                tasks.push(
+                    import("./park/BonfireDebatesStage.svelte")
+                        .then((m) => {
+                            BonfireDebatesStageComp = m.default;
+                        })
+                        .finally(() => loadingParkStages.delete(station))
+                );
+            } else if (station === "dojo" && !SakuraDojoStageComp) {
+                loadingParkStages.add(station);
+                tasks.push(
+                    import("./park/SakuraDojoStage.svelte")
+                        .then((m) => {
+                            SakuraDojoStageComp = m.default;
+                        })
+                        .finally(() => loadingParkStages.delete(station))
+                );
+            } else if (station === "derby" && !KoiDerbyStageComp) {
+                loadingParkStages.add(station);
+                tasks.push(
+                    import("./park/KoiDerbyStage.svelte")
+                        .then((m) => {
+                            KoiDerbyStageComp = m.default;
+                        })
+                        .finally(() => loadingParkStages.delete(station))
+                );
+            }
+        }
+        if (tasks.length > 0) await Promise.all(tasks);
     }
+
+    // R5: Memoized compact avatar URL so 60Hz renderScene & diceManager never re-encode traits every frame
+    const localCompactAvatarUrl = $derived(
+        toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits)
+    );
 
     // Activity, Floor Cache & Sound Managers
     let networkManager = $state<WorldNetworkManager | null>(null);
@@ -565,6 +730,16 @@
     let persistentGraffitiCtx: CanvasRenderingContext2D | null = null;
     let defaultGraffitiDataUrl = "";
     let isGraffitiReady = false;
+    let hasLiveGraffitiState = false;
+    let graffitiSnapshotSeq = 0;
+    let isApplyingGraffitiSnapshot = false;
+    let pendingGraffitiPixelsDuringDecode: Array<{ x: number; y: number; color: string; brush: number }> = [];
+    let graffitiReplyTimer: number | null = null;
+    let lastLocalGraffitiPaintMs = 0;
+    let graffitiCachedRect: DOMRect | null = null;
+    let lastPaintedGraffitiKey = "";
+    let graffitiBatchQueue: Array<{ x: number; y: number; color: string; brush: number }> = [];
+    let graffitiBatchTimer: number | null = null;
     let graffitiCanvas: HTMLCanvasElement | null = $state(null);
     let graffitiCtx: CanvasRenderingContext2D | null = null;
     let selectedGraffitiColor = $state("#00ffff");
@@ -681,7 +856,7 @@
         if (!requireXAuth("Sign in with 𝕏 to sit at Casino tables and wager $UWU.")) return;
         autoMinimizeSynthIfOpen();
         if (!dealerAvatarSrc) dealerAvatarSrc = getTransparentDealerDataUrl();
-        ensureCasinoSuiteLoaded();
+        void ensureCasinoStageLoaded(game);
         openCasinoTable = game;
         sim.clearWaypoints();
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
@@ -746,20 +921,25 @@
     function openParkSeat(station: ParkStationId) {
         if (!requireXAuth("Sign in with 𝕏 to join Sakura Park stations & duels.")) return;
         autoMinimizeSynthIfOpen();
-        ensureParkSuiteLoaded();
+        void ensureParkStageLoaded(station);
         openParkStation = station;
         sim.clearWaypoints();
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
         casinoAudio.playChipClack(1);
-        if (station === "wishes") {
+        if (station === "dojo") {
+            refreshOnlineWorldPlayers();
+            const cutoff = Date.now() - 90000;
+            openDojoPvpTables = openDojoPvpTables.filter((t) => t.ts >= cutoff);
+        }
+        if (zoneLoadState.park === "idle") {
+            if (station === "wishes") parkClockNowMs = Date.now();
+            ensureParkDataLoaded();
+        } else if (station === "wishes") {
             parkClockNowMs = Date.now();
             loadActiveWishLanterns().then((l) => (wishLanterns = l));
         } else if (station === "debates") {
             loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
         } else if (station === "dojo") {
-            refreshOnlineWorldPlayers();
-            const cutoff = Date.now() - 18000;
-            openDojoPvpTables = openDojoPvpTables.filter((t) => t.ts >= cutoff);
             if (dojoBoardDirty || dojoLeaderboard.length === 0) {
                 dojoBoardDirty = false;
                 loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
@@ -982,6 +1162,11 @@
             }
             showDJModal = view.uiMode === "deck";
             isMusicPlaying = !view.isMusicMuted;
+            if (view.uiMode === "deck") {
+                void ensureClubDeckModalLoaded();
+            } else if (view.uiMode === "synth_mini" || view.uiMode === "synth_dock") {
+                void ensurePocketSynthDockLoaded();
+            }
         });
         clubAudio.onBarCompleted = () => {
             musicController.handleBarCompleted();
@@ -1020,8 +1205,10 @@
 
     function openDjOrSynthUi(preferSynth = false) {
         if (preferSynth) {
+            void ensurePocketSynthDockLoaded();
             musicController.openSynthDock();
         } else {
+            void ensureClubDeckModalLoaded();
             musicController.openDeck();
         }
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
@@ -1088,7 +1275,14 @@
 
     function handleSynthGoLive() {
         if (!requireXAuth("Sign in with 𝕏 to broadcast PO-98 live to Club Neon.")) return;
-        const res = musicController.goLive();
+        const res =
+            musicView.uiMode === "synth_studio" && studioController
+                ? musicController.goLiveV2(
+                      studioController.getProject(),
+                      studioController.getPlayingPatternIdx(),
+                      false
+                  )
+                : musicController.goLive();
         if (!res.ok) {
             if (res.reason === "wrong_zone") {
                 showToast("🪩 Head inside the Casino / Club Neon to broadcast live!", 3200);
@@ -1174,7 +1368,7 @@
             user_id: myId,
             x_username: myUsername.replace(/^@/, "").toLowerCase(),
             display_name: $userProfile?.x_display_name || myUsername,
-            avatar_url: toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits),
+            avatar_url: localCompactAvatarUrl,
             chips,
             wins: myWins,
             losses: myLosses,
@@ -1185,6 +1379,8 @@
             isOnline: true
         };
     }
+
+    let soloOutcomeSeq = 0;
 
     function recordGameOutcome(chipDelta: number, outcome: "win" | "loss" | "neutral", scoreEarned = 0) {
         chips = Math.max(0, Math.round(chips + chipDelta));
@@ -1199,8 +1395,16 @@
             myHighScore = Math.round(bestCandidate);
         }
         const snap = buildMyEconomySnapshot();
-        syncPlayerStatsToSupabase(snap);
+        const seq = ++soloOutcomeSeq;
         networkManager?.broadcastStats(snap);
+        recordSoloOutcomeRpc(snap, chipDelta, outcome, bestCandidate).then((res) => {
+            if (!res?.ok || res.usedFallback || seq !== soloOutcomeSeq) return;
+            chips = res.stats.chips;
+            myWins = res.stats.wins;
+            myLosses = res.stats.losses;
+            myNetProfit = res.stats.net_profit;
+            myHighScore = res.stats.high_score;
+        });
     }
 
     function refreshDailyRewardStatus() {
@@ -1285,7 +1489,8 @@
 
         chips = res.newBalance;
         const updatedSnap = buildMyEconomySnapshot();
-        syncPlayerStatsToSupabase(updatedSnap);
+        // transfer_uwu_chips already updated Postgres atomically; never clobber concurrent incoming transfers with a full-row UPSERT!
+        saveLocalPlayerStats(updatedSnap);
         networkManager?.broadcastStats(updatedSnap);
         networkManager?.broadcastUwuTransfer(res.record);
 
@@ -1333,13 +1538,144 @@
     }
 
     let hasLoadedInitialWorldData = false;
+    const zoneLoadState: { park: "idle" | "loading" | "loaded"; museum: "idle" | "loading" | "loaded" } = {
+        park: "idle",
+        museum: "idle"
+    };
+    let pendingParkEvents: any[] = [];
+    let pendingMuseumEvents: any[] = [];
+    let museumLoadedForUser = "";
+
+    function applyParkForestEvent(payload: any) {
+        if (!payload) return;
+        if (payload.kind === "firefly_wish") {
+            if (payload.lantern) {
+                const exists = wishLanterns.some((l) => l.id === payload.lantern.id);
+                if (!exists) {
+                    wishLanterns = [payload.lantern, ...wishLanterns].slice(0, 50);
+                }
+            }
+        } else if (payload.kind === "lantern_glow") {
+            if (payload.lanternId && payload.user) {
+                const u = String(payload.user).replace(/^@/, "").toLowerCase();
+                wishLanterns = wishLanterns.map((l) => {
+                    if (l.id !== payload.lanternId) return l;
+                    const has = l.likes.includes(u);
+                    return {
+                        ...l,
+                        likes: has ? l.likes.filter((x) => x !== u) : [...l.likes, u]
+                    };
+                });
+            }
+        } else if (payload.kind === "lantern_tip") {
+            if (payload.lanternId && payload.amount) {
+                wishLanterns = wishLanterns.map((l) =>
+                    l.id === payload.lanternId
+                        ? { ...l, tips_total: (l.tips_total || 0) + Number(payload.amount || 0) }
+                        : l
+                );
+            }
+        } else if (payload.kind === "debate_update") {
+            if (Array.isArray(payload.debates)) {
+                sakuraDebates = payload.debates;
+            } else if (payload.debate?.id) {
+                const idx = sakuraDebates.findIndex((d) => d.id === payload.debate.id);
+                sakuraDebates =
+                    idx === -1
+                        ? [payload.debate, ...sakuraDebates]
+                        : sakuraDebates.map((d, i) => (i === idx ? payload.debate : d));
+            } else {
+                loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
+            }
+        } else if (payload.kind === "dojo_win") {
+            dojoBoardDirty = true;
+        } else if (payload.kind === "koi_derby_win") {
+            derbyRecordsDirty = true;
+        }
+    }
+
+    function ensureParkDataLoaded() {
+        if (zoneLoadState.park !== "idle") return;
+        zoneLoadState.park = "loading";
+        loadAllParkDataBatched()
+            .then((park) => {
+                wishLanterns = park.wishLanterns;
+                sakuraDebates = park.sakuraDebates;
+                dojoLeaderboard = park.dojoLeaderboard;
+                derbyRecords = park.derbyRecords;
+                dojoBoardDirty = false;
+                derbyRecordsDirty = false;
+                zoneLoadState.park = "loaded";
+                if (pendingParkEvents.length > 0) {
+                    const queued = pendingParkEvents.splice(0, pendingParkEvents.length);
+                    for (const ev of queued) {
+                        applyParkForestEvent(ev);
+                    }
+                }
+            })
+            .catch(() => {
+                zoneLoadState.park = "idle";
+                pendingParkEvents = [];
+            });
+    }
+
+    function ensureMuseumDataLoaded(username = myUsername, forceRefresh = false) {
+        if (zoneLoadState.museum === "loading") return;
+        if (!forceRefresh && zoneLoadState.museum === "loaded") {
+            if (username && museumLoadedForUser !== username && museumArtMod) {
+                museumLoadedForUser = username;
+                const personalVault = museumArtMod.loadLocalPersonalVault(username);
+                if (Object.keys(personalVault).length > 0) {
+                    museumState = museumArtMod.mergeMuseumSnapshots(museumState, {
+                        spots: {},
+                        pendingQueue: [],
+                        artworksById: personalVault
+                    });
+                }
+            }
+            return;
+        }
+        zoneLoadState.museum = "loading";
+        const requestedUser = username || myUsername || "";
+        loadMuseumArtMod()
+            .then(async (m) => {
+                const mState = await m.loadMuseumState(requestedUser);
+                let nextState = mState;
+                // Guard against auth-session race: merge authenticated personal vault if auth completed while loading
+                const activeUser = myUsername || requestedUser;
+                if (activeUser && activeUser !== requestedUser) {
+                    const personalVault = m.loadLocalPersonalVault(activeUser);
+                    if (Object.keys(personalVault).length > 0) {
+                        nextState = m.mergeMuseumSnapshots(nextState, {
+                            spots: {},
+                            pendingQueue: [],
+                            artworksById: personalVault
+                        });
+                    }
+                }
+                museumLoadedForUser = activeUser;
+                museumState = nextState;
+                zoneLoadState.museum = "loaded";
+                if (pendingMuseumEvents.length > 0) {
+                    const queued = pendingMuseumEvents.splice(0, pendingMuseumEvents.length);
+                    for (const ev of queued) {
+                        museumState = m.applyMuseumDeltaEvent(museumState, ev);
+                    }
+                }
+            })
+            .catch(() => {
+                zoneLoadState.museum = "idle";
+                pendingMuseumEvents = [];
+            });
+    }
 
     function ensureInitialWorldDataLoaded(username = "") {
         if (hasLoadedInitialWorldData) {
-            if (username) {
-                const personalVault = loadLocalPersonalVault(username);
+            if (username && zoneLoadState.museum === "loaded" && museumLoadedForUser !== username && museumArtMod) {
+                museumLoadedForUser = username;
+                const personalVault = museumArtMod.loadLocalPersonalVault(username);
                 if (Object.keys(personalVault).length > 0) {
-                    museumState = mergeMuseumSnapshots(museumState, {
+                    museumState = museumArtMod.mergeMuseumSnapshots(museumState, {
                         spots: {},
                         pendingQueue: [],
                         artworksById: personalVault
@@ -1350,29 +1686,21 @@
         }
         hasLoadedInitialWorldData = true;
 
+        // B4 + B6-sql: 2-query Casino boot ONLY (graffiti + top-1 arcade champions without 1.5KB ghost payloads)
         loadSavedGraffitiWall().then((savedDataUrl) => {
             if (savedDataUrl) {
-                applyGraffitiDataUrl(savedDataUrl);
+                applyGraffitiDataUrl(savedDataUrl, true);
             }
         });
-        loadActiveWishLanterns().then((lanterns) => {
-            wishLanterns = lanterns;
-        });
-        loadActiveBonfireDebates().then((debates) => {
-            sakuraDebates = debates;
-        });
-        loadDojoLeaderboard().then((board) => {
-            dojoLeaderboard = board;
-        });
-        loadKoiDerbyRecords().then((recs) => {
-            derbyRecords = recs;
-        });
-        loadMuseumState(username).then((mState) => {
-            museumState = mState;
-        });
-        loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+        loadCabinetBoards(getDailyPeriodKey(), 1, false).then((boards) => {
             arcadeBoards = boards;
         });
+
+        if (currentZone === "forest") {
+            ensureParkDataLoaded();
+        } else if (currentZone === "museum") {
+            ensureMuseumDataLoaded(username);
+        }
     }
 
     function startAuthenticatedWorldSession(profile: UserProfile) {
@@ -1448,10 +1776,20 @@
             }
         };
         networkManager.onGraffitiSyncRequested = () => {
+            if (!isGraffitiReady || !persistentGraffitiCanvas) return;
             const now = Date.now();
             if (now - lastGraffitiSyncReplyMs < 2500) return;
-            lastGraffitiSyncReplyMs = now;
-            broadcastAuthoritativeGraffitiIfReady();
+            if (graffitiReplyTimer !== null) return;
+            // Jittered cancellable responder: bias 50-120 ms if local user painted recently, else 100-450 ms
+            const paintedRecently = now - lastLocalGraffitiPaintMs < 60_000;
+            const delayMs = paintedRecently
+                ? 50 + Math.floor(Math.random() * 70)
+                : 100 + Math.floor(Math.random() * 350);
+            graffitiReplyTimer = window.setTimeout(() => {
+                graffitiReplyTimer = null;
+                lastGraffitiSyncReplyMs = Date.now();
+                broadcastAuthoritativeGraffitiIfReady();
+            }, delayMs);
         };
         networkManager.onPeerLeft = (peerId) => {
             musicController.handlePeerLeft(peerId);
@@ -1466,6 +1804,12 @@
         networkManager.onPeerZoneChanged = (peerId, prevZone, nextZone) => {
             musicController.handlePeerZoneChanged(peerId, prevZone, nextZone);
             refreshZoneCounts();
+            if (voiceManager && networkManager) {
+                voiceManager.reconcileProximityPeers(
+                    { x: sim.x, y: sim.y },
+                    networkManager.getRemotePositions(sim.zone)
+                );
+            }
         };
         networkManager.onChatReceived = (_senderId, senderName, text) => {
             recentChatLog = [...recentChatLog.slice(-14), { user: senderName, text, ts: Date.now() }];
@@ -1513,55 +1857,7 @@
         };
         networkManager.onForestEventReceived = (payload) => {
             if (!payload) return;
-            if (payload.kind === "firefly_wish") {
-                if (payload.lantern) {
-                    const exists = wishLanterns.some((l) => l.id === payload.lantern.id);
-                    if (!exists) {
-                        wishLanterns = [payload.lantern, ...wishLanterns].slice(0, 50);
-                    }
-                }
-                const tier = payload.lantern?.tier || "paper";
-                if (tier === "aurora") {
-                    showToast(`🌌 AURORA WISH by @${payload.user}: "${payload.wish}" ✨`, 6500);
-                } else {
-                    showToast(`🏮 @${payload.user} released a 24h Sky Wish Lantern at the Shrine!`, 4500);
-                }
-            } else if (payload.kind === "lantern_glow") {
-                if (payload.lanternId && payload.user) {
-                    const u = String(payload.user).replace(/^@/, "").toLowerCase();
-                    wishLanterns = wishLanterns.map((l) => {
-                        if (l.id !== payload.lanternId) return l;
-                        const has = l.likes.includes(u);
-                        return {
-                            ...l,
-                            likes: has ? l.likes.filter((x) => x !== u) : [...l.likes, u]
-                        };
-                    });
-                }
-            } else if (payload.kind === "lantern_tip") {
-                if (payload.lanternId && payload.amount) {
-                    wishLanterns = wishLanterns.map((l) =>
-                        l.id === payload.lanternId
-                            ? { ...l, tips_total: (l.tips_total || 0) + Number(payload.amount || 0) }
-                            : l
-                    );
-                }
-            } else if (payload.kind === "debate_update") {
-                if (Array.isArray(payload.debates)) {
-                    sakuraDebates = payload.debates;
-                } else {
-                    loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
-                }
-                if (payload.notice) showToast(payload.notice, 4200);
-            } else if (payload.kind === "dojo_win") {
-                dojoBoardDirty = true;
-                if (payload.headline) {
-                    showToast(`⚔️ SAKURA DOJO: @${payload.user} — ${payload.headline}!`, 4500);
-                }
-            } else if (payload.kind === "koi_derby_win") {
-                derbyRecordsDirty = true;
-                showToast(`🏁 KOI DERBY: @${payload.user} cashed ${Number(payload.payout || 0).toLocaleString()} $UWU on ${payload.koiName}!`, 4500);
-            } else if (payload.kind === "arcade_highscore") {
+            if (payload.kind === "arcade_highscore") {
                 if (payload.gameId && payload.entry) {
                     const gId = payload.gameId as ArcadeCabinetId;
                     if (gId === "snake" || gId === "breaker" || gId === "coin") {
@@ -1571,12 +1867,13 @@
                         patchBoards.alltime[gId] = [payload.entry];
                         arcadeBoards = mergeCabinetBoards(arcadeBoards, patchBoards);
                     }
-                    if (currentZone === "casino") {
+                    if (currentZone === "casino" && showArcadeModal) {
                         if (arcadeReloadTimer !== null) clearTimeout(arcadeReloadTimer);
                         const delayMs = 600 + Math.floor(Math.random() * 1000);
                         arcadeReloadTimer = window.setTimeout(() => {
                             arcadeReloadTimer = null;
-                            loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+                            if (!showArcadeModal) return;
+                            loadCabinetBoards(getDailyPeriodKey(), 10).then((boards) => {
                                 arcadeBoards = boards;
                             });
                         }, delayMs);
@@ -1588,7 +1885,36 @@
                         );
                     }
                 }
+                return;
             }
+
+            // Global toasts always show immediately regardless of Park lazy-load state
+            if (payload.kind === "firefly_wish") {
+                const tier = payload.lantern?.tier || "paper";
+                if (tier === "aurora") {
+                    showToast(`🌌 AURORA WISH by @${payload.user}: "${payload.wish}" ✨`, 6500);
+                } else {
+                    showToast(`🏮 @${payload.user} released a 24h Sky Wish Lantern at the Shrine!`, 4500);
+                }
+            } else if (payload.kind === "debate_update") {
+                if (payload.notice) showToast(payload.notice, 4200);
+            } else if (payload.kind === "dojo_win") {
+                if (payload.headline) {
+                    showToast(`⚔️ SAKURA DOJO: @${payload.user} — ${payload.headline}!`, 4500);
+                }
+            } else if (payload.kind === "koi_derby_win") {
+                showToast(`🏁 KOI DERBY: @${payload.user} cashed ${Number(payload.payout || 0).toLocaleString()} $UWU on ${payload.koiName}!`, 4500);
+            }
+
+            // Arrival-ordered state-machine buffer: skip unloaded mutations; buffer during DB SELECT; replay after
+            if (zoneLoadState.park === "idle") return;
+            if (zoneLoadState.park === "loading") {
+                if (pendingParkEvents.length < 64) {
+                    pendingParkEvents.push(payload);
+                }
+                return;
+            }
+            applyParkForestEvent(payload);
         };
         networkManager.onDojoPvPReceived = (payload) => {
             if (!payload) return;
@@ -1596,7 +1922,7 @@
             if (payload.kind === "pvp_lobby_open") {
                 const alreadyKnown = openDojoPvpTables.some((t) => t.matchId === payload.matchId);
                 const fresh = openDojoPvpTables.filter(
-                    (t) => t.matchId !== payload.matchId && now - t.ts < 18000
+                    (t) => t.matchId !== payload.matchId && now - t.ts < 90000
                 );
                 openDojoPvpTables = [
                     {
@@ -1634,7 +1960,6 @@
         };
         networkManager.onMuseumEventReceived = (payload) => {
             if (!payload) return;
-            museumState = applyMuseumDeltaEvent(museumState, payload);
             if (payload.kind === "exhibit_published" && payload.user) {
                 showToast(
                     `🏛️ @${payload.user} exhibited "${payload.title || "Artwork"}" on Spot #${payload.spotNumber}!`,
@@ -1655,6 +1980,17 @@
                     `❤️ @${payload.user} applauded "${payload.title || "an artwork"}" in the Museum!`,
                     3500
                 );
+            }
+
+            if (zoneLoadState.museum === "idle") return;
+            if (zoneLoadState.museum === "loading") {
+                if (pendingMuseumEvents.length < 64) {
+                    pendingMuseumEvents.push(payload);
+                }
+                return;
+            }
+            if (museumArtMod) {
+                museumState = museumArtMod.applyMuseumDeltaEvent(museumState, payload);
             }
         };
         networkManager.onDJTrackChanged = (trackId, djUser, meta) => {
@@ -1688,10 +2024,22 @@
             }
         };
         networkManager.onGraffitiPixel = (x, y, color, brush = 1) => {
+            hasLiveGraffitiState = true;
+            if (isApplyingGraffitiSnapshot) {
+                if (pendingGraffitiPixelsDuringDecode.length < 512) {
+                    pendingGraffitiPixelsDuringDecode.push({ x, y, color, brush });
+                }
+                return;
+            }
             paintGraffitiPixelLocal(x, y, color, brush, false);
         };
         networkManager.onGraffitiSnapshot = (dataUrl) => {
-            applyGraffitiDataUrl(dataUrl);
+            if (graffitiReplyTimer !== null) {
+                clearTimeout(graffitiReplyTimer);
+                graffitiReplyTimer = null;
+            }
+            lastGraffitiSyncReplyMs = Date.now();
+            applyGraffitiDataUrl(dataUrl, false);
         };
         networkManager.onDiceStateSync = (snapshot) => {
             const { isNewRoll, justFinished } = diceManager.applySnapshot(snapshot);
@@ -1818,16 +2166,19 @@
             }
         };
 
-        // Preload isometric atlas, then build static floor cache once dimensions & DPR are known
+        // Preload isometric atlas; build static floor cache ONCE (terrainBaker never reads atlas.webp)
         updateCanvasDimensions();
         activeFloorCache.build(sim.zone, floorCacheDpr);
         lastBuiltFloorCacheDpr = floorCacheDpr;
-        preloadIsoAssets(() => {
-            activeFloorCache.build(sim.zone, floorCacheDpr);
-            lastBuiltFloorCacheDpr = floorCacheDpr;
-        });
+        preloadIsoAssets();
         initPersistentGraffitiCanvas();
         dealerAvatarSrc = getTransparentDealerDataUrl();
+
+        const perfProbe = getPerfProbe();
+        if (perfProbe.enabled) {
+            perfProbe.registerOffscreenCanvas("staticFloorCache", () => activeFloorCache.canvas);
+            perfProbe.registerOffscreenCanvas("persistentGraffiti", () => persistentGraffitiCanvas);
+        }
 
         // Load persistent world state once on mount (read-only preview data, zero WebSockets!)
         ensureInitialWorldDataLoaded(myUsername);
@@ -1849,10 +2200,13 @@
         refreshZoneCounts();
 
         if (typeof ResizeObserver !== "undefined" && canvasWrapperElement) {
-            resizeObserver = new ResizeObserver(() => updateCanvasDimensions());
+            resizeObserver = new ResizeObserver((entries) => {
+                const cr = entries[0]?.contentRect;
+                updateCanvasDimensions(cr ? { width: cr.width, height: cr.height } : undefined);
+            });
             resizeObserver.observe(canvasWrapperElement);
         }
-        window.addEventListener("resize", updateCanvasDimensions);
+        window.addEventListener("resize", handleWindowResize);
         window.addEventListener("keydown", handleKeyDown);
         window.addEventListener("keyup", handleKeyUp);
 
@@ -1941,8 +2295,13 @@
     });
 
     onDestroy(() => {
+        const perfProbe = getPerfProbe();
+        if (perfProbe.enabled) {
+            perfProbe.unregisterOffscreenCanvas("staticFloorCache");
+            perfProbe.unregisterOffscreenCanvas("persistentGraffiti");
+        }
         if (typeof window !== "undefined") {
-            window.removeEventListener("resize", updateCanvasDimensions);
+            window.removeEventListener("resize", handleWindowResize);
             window.removeEventListener("keydown", handleKeyDown);
             window.removeEventListener("keyup", handleKeyUp);
             cancelAnimationFrame(animationFrameId);
@@ -1956,17 +2315,28 @@
         for (const t of bjDealerTimers) clearTimeout(t);
         bjDealerTimers = [];
         if (graffitiSaveTimeout) clearTimeout(graffitiSaveTimeout);
+        if (graffitiReplyTimer !== null) clearTimeout(graffitiReplyTimer);
+        if (graffitiBatchTimer !== null) clearTimeout(graffitiBatchTimer);
+        if (persistentGraffitiCanvas) {
+            persistentGraffitiCanvas.width = 0;
+            persistentGraffitiCanvas.height = 0;
+        }
         if (floorResizeTimer) clearTimeout(floorResizeTimer);
         if (arcadeReloadTimer) clearTimeout(arcadeReloadTimer);
         stopFireflyCatcherTimers();
         clubAudio.onBarCompleted = null;
         clubAudio.stop();
+        studioController?.dispose();
         musicController.dispose();
-        pocketGroovebox.dispose();
+        lazyPocketGroovebox.dispose();
         synth.stop();
+        if (hoverPickRafId !== null) {
+            cancelAnimationFrame(hoverPickRafId);
+            hoverPickRafId = null;
+        }
         activeFloorCache.dispose();
         disposeBackdropCache();
-        clearPedestalCanvasCache();
+        museumArtMod?.clearPedestalCanvasCache();
         clearPropFadeCache();
         diceManager.destroy();
         rouletteManager.destroy();
@@ -1974,12 +2344,36 @@
         networkManager?.destroy();
     });
 
-    function updateCanvasDimensions() {
+    let pendingDeferredCanvasResize = false;
+
+    function handleWindowResize() {
+        updateCanvasDimensions();
+    }
+
+    $effect(() => {
+        if (!$isDraggingAnyWindow && pendingDeferredCanvasResize) {
+            pendingDeferredCanvasResize = false;
+            updateCanvasDimensions();
+        }
+    });
+
+    function updateCanvasDimensions(observedRect?: { width: number; height: number }) {
         const targetEl = canvasWrapperElement || containerElement;
         if (!targetEl || !canvasElement) return;
-        const rect = targetEl.getBoundingClientRect();
-        canvasWidth = Math.max(320, Math.floor(rect.width));
-        canvasHeight = Math.max(240, Math.floor(rect.height));
+        const rect = observedRect ?? targetEl.getBoundingClientRect();
+        const nextW = Math.max(320, Math.floor(rect.width));
+        const nextH = Math.max(240, Math.floor(rect.height));
+
+        // During active window drag/resize, CSS-scale smoothly and defer 10–30 MiB backing-store realloc to drag-end
+        if ($isDraggingAnyWindow && canvasElement.width > 0 && canvasElement.height > 0) {
+            canvasElement.style.width = `${nextW}px`;
+            canvasElement.style.height = `${nextH}px`;
+            pendingDeferredCanvasResize = true;
+            return;
+        }
+
+        canvasWidth = nextW;
+        canvasHeight = nextH;
 
         // Cap DPR (1.5x touch/iOS / 2x desktop) and share with floor cache + renderScene
         const rawDpr = window.devicePixelRatio || 1;
@@ -1987,9 +2381,16 @@
         floorCacheDpr = currentCanvasDpr;
         canvasElement.style.width = `${canvasWidth}px`;
         canvasElement.style.height = `${canvasHeight}px`;
-        canvasElement.width = Math.round(canvasWidth * currentCanvasDpr);
-        canvasElement.height = Math.round(canvasHeight * currentCanvasDpr);
-        cachedCtx = canvasElement.getContext("2d");
+
+        const targetBackingW = Math.round(canvasWidth * currentCanvasDpr);
+        const targetBackingH = Math.round(canvasHeight * currentCanvasDpr);
+        if (canvasElement.width !== targetBackingW || canvasElement.height !== targetBackingH) {
+            canvasElement.width = targetBackingW;
+            canvasElement.height = targetBackingH;
+            cachedCtx = canvasElement.getContext("2d");
+        } else if (!cachedCtx) {
+            cachedCtx = canvasElement.getContext("2d");
+        }
 
         if (lastBuiltFloorCacheDpr > 0 && Math.abs(floorCacheDpr - lastBuiltFloorCacheDpr) > 0.01) {
             if (floorResizeTimer !== null) clearTimeout(floorResizeTimer);
@@ -2259,7 +2660,7 @@
         // Single-active-zone eviction releases previous backing canvas immediately
         clearPropFadeCache();
         if (prevZone === "museum" && targetZone !== "museum") {
-            clearPedestalCanvasCache();
+            museumArtMod?.clearPedestalCanvasCache();
         }
         if (activeFloorCache.zone !== targetZone || Math.abs(lastBuiltFloorCacheDpr - floorCacheDpr) > 0.01) {
             activeFloorCache.build(targetZone, floorCacheDpr);
@@ -2267,12 +2668,11 @@
         }
 
         if (targetZone === "forest") {
+            ensureParkDataLoaded();
             showDistrictRibbon("🌸 Sakura Park");
             if (notice) showToast(notice, 3500);
         } else if (targetZone === "museum") {
-            loadMuseumState(myUsername).then((mState) => {
-                museumState = mState;
-            });
+            ensureMuseumDataLoaded(myUsername);
             showDistrictRibbon("🏛️ Grand Art Museum");
             if (notice) showToast(notice, 3500);
         } else {
@@ -2387,15 +2787,14 @@
         void ensureMuseumModalLoaded();
         showMuseumModal = true;
         synth.playNatureChimeSfx();
-        loadMuseumState(myUsername).then((mState) => {
-            museumState = mState;
-        });
+        ensureMuseumDataLoaded(myUsername, zoneLoadState.museum === "loaded");
     }
 
     async function handleSaveArtworkToVault(artwork: ArtworkItem) {
         if (!requireXAuth("Sign in with 𝕏 to save artwork to your Personal Vault.")) return;
         if (!myUsername) return;
-        const res = await saveArtworkToPersonalVault(artwork, museumState);
+        const m = await loadMuseumArtMod();
+        const res = await m.saveArtworkToPersonalVault(artwork, museumState);
         museumState = res.snapshot;
         synth.playNatureChimeSfx();
         showToast(`💾 Saved "${artwork.title}" to your permanent Personal Art Vault!`, 4000);
@@ -2404,15 +2803,16 @@
     async function handleExhibitArtworkOnSpot(artwork: ArtworkItem, spotNumber: number) {
         if (!requireXAuth("Sign in with 𝕏 to exhibit artwork on a Museum pedestal.")) return;
         if (!myUsername) return;
+        const m = await loadMuseumArtMod();
         const isCurator = isMuseumCuratorAdmin(myUsername);
-        const currentMySpot = findPlayerActiveSpot(myUsername, museumState);
+        const currentMySpot = m.findPlayerActiveSpot(myUsername, museumState);
         const needsFee = !isCurator && currentMySpot === null;
 
         if (needsFee && !ensureEnoughChips(MUSEUM_GALLERY_FEE)) {
             return;
         }
 
-        const res = await exhibitArtworkOnSpot(artwork, spotNumber, myUsername, museumState);
+        const res = await m.exhibitArtworkOnSpot(artwork, spotNumber, myUsername, museumState);
         if (!res.ok) {
             showToast(`⚠️ ${res.error || "Could not exhibit on this spot."}`, 4500);
             return;
@@ -2424,7 +2824,7 @@
 
         museumState = res.snapshot;
         const exhibitedArt = museumState.spots[spotNumber] || artwork;
-        void syncArtworkRowToNormalizedTable(exhibitedArt, "exhibited", spotNumber, myUsername);
+        void m.syncArtworkRowToNormalizedTable(exhibitedArt, "exhibited", spotNumber, myUsername);
         synth.playWinFanfare();
         triggerConfettiCelebration();
         networkManager?.broadcastMuseumEvent({
@@ -2443,8 +2843,9 @@
     async function handleSubmitArtworkToQueue(artwork: ArtworkItem) {
         if (!requireXAuth("Sign in with 𝕏 to submit artwork to the Curator Queue.")) return;
         if (!myUsername) return;
-        museumState = await submitArtworkToCuratorQueue(artwork, museumState);
-        void syncArtworkRowToNormalizedTable(artwork, "pending", null, myUsername);
+        const m = await loadMuseumArtMod();
+        museumState = await m.submitArtworkToCuratorQueue(artwork, museumState);
+        void m.syncArtworkRowToNormalizedTable(artwork, "pending", null, myUsername);
         synth.playNatureChimeSfx();
         networkManager?.broadcastMuseumEvent({
             kind: "queue_submitted",
@@ -2460,7 +2861,8 @@
 
     async function handleCuratorApproveToSpot(artworkId: string, spotNumber: number) {
         if (!myUsername) return;
-        const res = await curatorApproveSubmissionToSpot(
+        const m = await loadMuseumArtMod();
+        const res = await m.curatorApproveSubmissionToSpot(
             artworkId,
             spotNumber,
             myUsername,
@@ -2473,7 +2875,7 @@
         museumState = res.snapshot;
         const approvedArt = museumState.spots[spotNumber];
         if (approvedArt) {
-            void syncArtworkRowToNormalizedTable(approvedArt, "exhibited", spotNumber, myUsername);
+            void m.syncArtworkRowToNormalizedTable(approvedArt, "exhibited", spotNumber, myUsername);
         }
         synth.playWinFanfare();
         triggerConfettiCelebration();
@@ -2492,7 +2894,8 @@
 
     async function handleRemoveFromCuratorQueue(artworkId: string) {
         if (!myUsername) return;
-        museumState = await removeArtworkFromCuratorQueue(artworkId, myUsername, museumState);
+        const m = await loadMuseumArtMod();
+        museumState = await m.removeArtworkFromCuratorQueue(artworkId, myUsername, museumState);
         networkManager?.broadcastMuseumEvent({
             kind: "queue_updated",
             artworkId
@@ -2501,7 +2904,8 @@
 
     async function handleVacateMuseumSpot(spotNumber: number) {
         if (!myUsername) return;
-        museumState = await vacateMuseumSpot(spotNumber, myUsername, museumState);
+        const m = await loadMuseumArtMod();
+        museumState = await m.vacateMuseumSpot(spotNumber, myUsername, museumState);
         synth.playChipSfx();
         networkManager?.broadcastMuseumEvent({
             kind: "spot_vacated",
@@ -2515,7 +2919,8 @@
 
     async function handleDeleteArtworkFromVault(artworkId: string) {
         if (!myUsername) return;
-        museumState = await deleteArtworkFromPersonalVault(artworkId, myUsername, museumState);
+        const m = await loadMuseumArtMod();
+        museumState = await m.deleteArtworkFromPersonalVault(artworkId, myUsername, museumState);
         synth.playChipSfx();
         networkManager?.broadcastMuseumEvent({
             kind: "vault_updated",
@@ -2526,7 +2931,8 @@
     async function handleToggleMuseumLike(artworkId: string) {
         if (!requireXAuth("Sign in with 𝕏 to applaud Museum exhibits.")) return;
         if (!myUsername) return;
-        const res = await toggleMuseumArtworkLike(artworkId, myUsername, museumState);
+        const m = await loadMuseumArtMod();
+        const res = await m.toggleMuseumArtworkLike(artworkId, myUsername, museumState);
         museumState = res.snapshot;
         synth.playNatureChimeSfx();
         const art = museumState.artworksById[artworkId];
@@ -3135,9 +3541,10 @@
     function openArcadeModal(defaultCab?: ArcadeCabinetId) {
         if (!requireXAuth("Sign in with 𝕏 to play Retro Arcade & climb leaderboards.")) return;
         autoMinimizeSynthIfOpen();
+        void ensureArcadeModalLoaded();
         activeArcadeCabinet = defaultCab ?? findNearestArcadeCabinet(sim.x, sim.y);
         showArcadeModal = true;
-        loadCabinetBoards(getDailyPeriodKey()).then((boards) => {
+        loadCabinetBoards(getDailyPeriodKey(), 10).then((boards) => {
             arcadeBoards = boards;
         });
     }
@@ -3546,7 +3953,8 @@
 
         chips = res.newBalance;
         const updatedSnap = buildMyEconomySnapshot();
-        syncPlayerStatsToSupabase(updatedSnap);
+        // transfer_uwu_chips already committed atomically; avoid clobbering concurrent transfers via full-row UPSERT
+        saveLocalPlayerStats(updatedSnap);
         networkManager?.broadcastStats(updatedSnap);
         if (res.record) networkManager?.broadcastUwuTransfer(res.record);
 
@@ -3590,9 +3998,10 @@
         };
 
         sakuraDebates = await saveNewBonfireDebate(newDebate);
+        const createdDebate = sakuraDebates.find((d) => d.id === newDebate.id) || newDebate;
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
-            debates: sakuraDebates,
+            debate: createdDebate,
             notice: `🔥 @${myUsername} ignited a Bonfire Hot Take: "${newDebate.prompt}"`
         });
         showToast("🔥 Ignited new 24h Bonfire Hot Take!", 4000);
@@ -3610,9 +4019,10 @@
             casinoAudio.playChipClack(1);
         }
         sakuraDebates = await voteOrStakeBonfireDebate(debateId, myUsername, side, stakeAmount);
+        const updatedDebate = sakuraDebates.find((d) => d.id === debateId);
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
-            debates: sakuraDebates
+            ...(updatedDebate ? { debate: updatedDebate } : {})
         });
     }
 
@@ -3631,18 +4041,20 @@
         };
         sakuraDebates = await addBonfireDebateReply(debateId, reply);
         speechBubble = { text: `🔥 ${cleanText.slice(0, 80)}`, expiresAt: Date.now() + 6000 };
+        const updatedDebate = sakuraDebates.find((d) => d.id === debateId);
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
-            debates: sakuraDebates
+            ...(updatedDebate ? { debate: updatedDebate } : {})
         });
     }
 
     async function handleReactDebateReply(debateId: string, replyId: string, kind: "based" | "ratio") {
         casinoAudio.playChipClack(1);
         sakuraDebates = await toggleDebateReplyReaction(debateId, replyId, myUsername, kind);
+        const updatedDebate = sakuraDebates.find((d) => d.id === debateId);
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
-            debates: sakuraDebates
+            ...(updatedDebate ? { debate: updatedDebate } : {})
         });
     }
 
@@ -3679,7 +4091,9 @@
 
     function handleSyncChipsFromServer(nextChips: number) {
         if (!Number.isFinite(nextChips)) return;
-        chips = Math.max(0, Math.round(nextChips));
+        const rounded = Math.max(0, Math.round(nextChips));
+        if (rounded === chips) return;
+        chips = rounded;
         const snap = buildMyEconomySnapshot();
         saveLocalPlayerStats(snap);
         networkManager?.broadcastStats(snap);
@@ -3939,14 +4353,16 @@
         }
     }
 
-    // --- POINTER & PATHFINDING NAVIGATION ---
-    function handleCanvasPointerMove(e: MouseEvent) {
+    // --- POINTER & PATHFINDING NAVIGATION (R7: drag-safe offsetX/Y + rAF coalesced hover picking) ---
+    let hoverPickRafId: number | null = null;
+    let pendingHoverRawX = 0;
+    let pendingHoverRawY = 0;
+
+    function runPendingHoverPick() {
+        hoverPickRafId = null;
         if (!canvasElement) return;
-        const rect = canvasElement.getBoundingClientRect();
-        const rawX = e.clientX - rect.left;
-        const rawY = e.clientY - rect.top;
-        const screenX = (rawX - canvasWidth / 2) / cameraZoom + canvasWidth / 2;
-        const screenY = (rawY - canvasHeight / 2) / cameraZoom + canvasHeight / 2;
+        const screenX = (pendingHoverRawX - canvasWidth / 2) / cameraZoom + canvasWidth / 2;
+        const screenY = (pendingHoverRawY - canvasHeight / 2) / cameraZoom + canvasHeight / 2;
         const hitObj = pickInteractiveAtScreen(screenX, screenY);
         sim.hoveredObjectId = hitObj?.id ?? null;
 
@@ -3961,7 +4377,21 @@
         }
     }
 
+    function handleCanvasPointerMove(e: MouseEvent) {
+        if (!canvasElement || $isDraggingAnyWindow) return;
+        // e.offsetX/Y avoids synchronous getBoundingClientRect() reflow on every mousemove!
+        pendingHoverRawX = e.offsetX;
+        pendingHoverRawY = e.offsetY;
+        if (hoverPickRafId === null) {
+            hoverPickRafId = requestAnimationFrame(runPendingHoverPick);
+        }
+    }
+
     function handleCanvasPointerLeave() {
+        if (hoverPickRafId !== null) {
+            cancelAnimationFrame(hoverPickRafId);
+            hoverPickRafId = null;
+        }
         sim.hoveredTile = null;
         sim.hoveredObjectId = null;
     }
@@ -4124,21 +4554,53 @@
         isGraffitiReady = false;
     }
 
-    function applyGraffitiDataUrl(dataUrl: string) {
+    function applyGraffitiDataUrl(dataUrl: string, fromDbLoad = false) {
         if (!dataUrl || typeof window === "undefined") return;
+        if (fromDbLoad && hasLiveGraffitiState) return;
         // Ignore the untouched default procedural template so a newly joined peer can never reset the wall
         if (defaultGraffitiDataUrl && dataUrl === defaultGraffitiDataUrl) return;
+        const seq = ++graffitiSnapshotSeq;
+        isApplyingGraffitiSnapshot = true;
         const img = new Image();
         img.onload = () => {
+            if (seq !== graffitiSnapshotSeq) return;
             if (persistentGraffitiCtx) {
+                persistentGraffitiCtx.imageSmoothingEnabled = false;
                 persistentGraffitiCtx.clearRect(0, 0, 48, 32);
                 persistentGraffitiCtx.drawImage(img, 0, 0, 48, 32);
             }
             if (graffitiCtx && graffitiCanvas) {
                 graffitiCtx.imageSmoothingEnabled = false;
+                graffitiCtx.clearRect(0, 0, graffitiCanvas.width, graffitiCanvas.height);
                 graffitiCtx.drawImage(img, 0, 0, graffitiCanvas.width, graffitiCanvas.height);
             }
+            isApplyingGraffitiSnapshot = false;
             isGraffitiReady = true;
+            if (!fromDbLoad) {
+                hasLiveGraffitiState = true;
+            }
+            if (pendingGraffitiPixelsDuringDecode.length > 0) {
+                const queued = pendingGraffitiPixelsDuringDecode.splice(
+                    0,
+                    pendingGraffitiPixelsDuringDecode.length
+                );
+                for (const px of queued) {
+                    paintGraffitiPixelLocal(px.x, px.y, px.color, px.brush, false);
+                }
+            }
+        };
+        img.onerror = () => {
+            if (seq !== graffitiSnapshotSeq) return;
+            isApplyingGraffitiSnapshot = false;
+            if (pendingGraffitiPixelsDuringDecode.length > 0) {
+                const queued = pendingGraffitiPixelsDuringDecode.splice(
+                    0,
+                    pendingGraffitiPixelsDuringDecode.length
+                );
+                for (const px of queued) {
+                    paintGraffitiPixelLocal(px.x, px.y, px.color, px.brush, false);
+                }
+            }
         };
         img.src = dataUrl;
     }
@@ -4154,44 +4616,76 @@
         if (!$userProfile || !myUsername) return;
         if (graffitiSaveTimeout) clearTimeout(graffitiSaveTimeout);
         graffitiSaveTimeout = window.setTimeout(() => {
+            graffitiSaveTimeout = null;
             if (!persistentGraffitiCanvas || !isGraffitiReady) return;
             const dataUrl = persistentGraffitiCanvas.toDataURL("image/png");
             if (!dataUrl || (defaultGraffitiDataUrl && dataUrl === defaultGraffitiDataUrl)) return;
             saveGraffitiWallState(dataUrl, myUsername);
-            networkManager?.broadcastGraffitiSnapshot(dataUrl);
-        }, 450);
+        }, 600);
     }
 
-    function openGraffitiModal() {
+    function flushGraffitiPixelBatch() {
+        if (graffitiBatchTimer !== null) {
+            clearTimeout(graffitiBatchTimer);
+            graffitiBatchTimer = null;
+        }
+        if (graffitiBatchQueue.length === 0) return;
+        const batch = graffitiBatchQueue.splice(0, graffitiBatchQueue.length);
+        if (batch.length === 1) {
+            const p = batch[0];
+            networkManager?.broadcastGraffitiPixel(p.x, p.y, p.color, p.brush);
+        } else {
+            networkManager?.broadcastGraffitiPixels(batch);
+        }
+    }
+
+    async function openGraffitiModal() {
         if (!requireXAuth("Sign in with 𝕏 to paint on the Global Graffiti Wall.")) return;
         autoMinimizeSynthIfOpen();
         showGraffitiModal = true;
-        setTimeout(() => {
-            if (!graffitiCanvas || !persistentGraffitiCanvas) return;
-            graffitiCtx = graffitiCanvas.getContext("2d");
-            if (!graffitiCtx) return;
-            graffitiCtx.imageSmoothingEnabled = false;
-            graffitiCtx.drawImage(persistentGraffitiCanvas, 0, 0, 384, 256);
-        }, 30);
+        await tick();
+        if (!graffitiCanvas || !persistentGraffitiCanvas) return;
+        graffitiCtx = graffitiCanvas.getContext("2d");
+        if (!graffitiCtx) return;
+        graffitiCtx.imageSmoothingEnabled = false;
+        graffitiCtx.clearRect(0, 0, graffitiCanvas.width, graffitiCanvas.height);
+        graffitiCtx.drawImage(persistentGraffitiCanvas, 0, 0, graffitiCanvas.width, graffitiCanvas.height);
+        graffitiCachedRect = graffitiCanvas.getBoundingClientRect();
     }
 
     function clearGraffitiCanvas() {
         if (!$userProfile) return;
+        // Bump sequence to cancel any in-flight async snapshot decode
+        graffitiSnapshotSeq++;
+        isApplyingGraffitiSnapshot = false;
+        pendingGraffitiPixelsDuringDecode = [];
+        graffitiBatchQueue = [];
+        lastPaintedGraffitiKey = "";
+        if (graffitiBatchTimer !== null) {
+            clearTimeout(graffitiBatchTimer);
+            graffitiBatchTimer = null;
+        }
         if (persistentGraffitiCtx) {
             persistentGraffitiCtx.fillStyle = "#090418";
             persistentGraffitiCtx.fillRect(0, 0, 48, 32);
         }
-        if (graffitiCtx) {
+        if (graffitiCtx && graffitiCanvas) {
             graffitiCtx.fillStyle = "#090418";
-            graffitiCtx.fillRect(0, 0, 384, 256);
+            graffitiCtx.fillRect(0, 0, graffitiCanvas.width, graffitiCanvas.height);
         }
+        hasLiveGraffitiState = true;
         isGraffitiReady = true;
+        lastLocalGraffitiPaintMs = Date.now();
+        // Clear Wall still broadcasts a single authoritative snapshot immediately
+        broadcastAuthoritativeGraffitiIfReady();
         schedulePersistGraffiti();
     }
 
     function handleGraffitiPointerDown(e: MouseEvent | TouchEvent) {
         if (!$userProfile) return;
         isGraffitiPainting = true;
+        graffitiCachedRect = graffitiCanvas?.getBoundingClientRect() ?? null;
+        lastPaintedGraffitiKey = "";
         paintAtPointer(e);
     }
 
@@ -4203,13 +4697,17 @@
     function handleGraffitiPointerUp() {
         if (isGraffitiPainting) {
             isGraffitiPainting = false;
+            graffitiCachedRect = null;
+            lastPaintedGraffitiKey = "";
+            flushGraffitiPixelBatch();
             schedulePersistGraffiti();
         }
     }
 
     function paintAtPointer(e: MouseEvent | TouchEvent) {
         if (!graffitiCanvas || !$userProfile) return;
-        const rect = graffitiCanvas.getBoundingClientRect();
+        const rect = graffitiCachedRect ?? graffitiCanvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
         const clientX = "touches" in e ? e.touches[0].clientX : e.clientX;
         const clientY = "touches" in e ? e.touches[0].clientY : e.clientY;
 
@@ -4217,8 +4715,25 @@
         const y = Math.floor(((clientY - rect.top) / rect.height) * 32);
 
         if (x >= 0 && x < 48 && y >= 0 && y < 32) {
+            const paintKey = `${x},${y},${selectedGraffitiColor},${graffitiBrushSize}`;
+            if (paintKey === lastPaintedGraffitiKey) return;
+            lastPaintedGraffitiKey = paintKey;
+            hasLiveGraffitiState = true;
+            lastLocalGraffitiPaintMs = Date.now();
             paintGraffitiPixelLocal(x, y, selectedGraffitiColor, graffitiBrushSize, true);
-            networkManager?.broadcastGraffitiPixel(x, y, selectedGraffitiColor, graffitiBrushSize);
+            graffitiBatchQueue.push({
+                x,
+                y,
+                color: selectedGraffitiColor,
+                brush: graffitiBrushSize
+            });
+            if (graffitiBatchQueue.length >= 64) {
+                flushGraffitiPixelBatch();
+            } else if (graffitiBatchTimer === null) {
+                graffitiBatchTimer = window.setTimeout(() => {
+                    flushGraffitiPixelBatch();
+                }, 50);
+            }
         }
     }
 
@@ -4291,8 +4806,20 @@
             if (!throttleMobileSynth || now - lastMobileDockFrameMs >= 32) {
                 if (throttleMobileSynth) lastMobileDockFrameMs = now;
                 lastDeltaSec = deltaSec;
-                updatePhysics(deltaSec);
-                renderScene(now);
+                const perfProbe = getPerfProbe();
+                if (perfProbe.enabled) {
+                    const tFrame = performance.now();
+                    updatePhysics(deltaSec);
+                    const tRender = performance.now();
+                    perfProbe.recordPhase("update", tRender - tFrame);
+                    renderScene(now);
+                    const tEnd = performance.now();
+                    perfProbe.recordPhase("renderTotal", tEnd - tRender);
+                    perfProbe.recordPhase("frame", tEnd - tFrame);
+                } else {
+                    updatePhysics(deltaSec);
+                    renderScene(now);
+                }
             }
         }
 
@@ -4502,7 +5029,7 @@
                     {
                         id: myId,
                         username: myUsername,
-                        avatarUrl: toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits),
+                        avatarUrl: localCompactAvatarUrl,
                         x: sim.x,
                         y: sim.y
                     },
@@ -4564,8 +5091,13 @@
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+        const perfProbe = getPerfProbe();
+        const perfOn = perfProbe.enabled;
+        const tBackdrop = perfOn ? performance.now() : 0;
+
         // 1. Pre-rendered Zone Backdrop
         drawCachedBackdrop(ctx, zone, canvasWidth, canvasHeight);
+        if (perfOn) perfProbe.recordPhase("backdrop", performance.now() - tBackdrop);
 
         const halfW = canvasWidth / 2;
         const halfH = canvasHeight / 2;
@@ -4581,6 +5113,7 @@
         const viewTop = halfH - halfH / cameraZoom - TILE_HEIGHT * 4;
         const viewBottom = halfH + halfH / cameraZoom + TILE_HEIGHT * 3;
 
+        const tFloor = perfOn ? performance.now() : 0;
         // 2. Viewport-Clipped Single-Active-Zone HiDPI StaticFloorCache Blit (smooth 2x downscale!)
         if (activeFloorCache.zone !== zone || !activeFloorCache.canvas) {
             activeFloorCache.build(zone, floorCacheDpr);
@@ -4592,30 +5125,34 @@
             const drawX = snapPx(mapOriginScreenX - activeFloorCache.originX, effectiveScale);
             const drawY = snapPx(mapOriginScreenY - activeFloorCache.originY, effectiveScale);
 
-            const sx = Math.max(0, Math.floor(viewLeft - drawX));
-            const sy = Math.max(0, Math.floor(viewTop - drawY));
-            const sx2 = Math.min(activeFloorCache.width, Math.ceil(viewRight - drawX));
-            const sy2 = Math.min(activeFloorCache.height, Math.ceil(viewBottom - drawY));
-            const sw = sx2 - sx;
-            const sh = sy2 - sy;
+            const fs = activeFloorCache.scale || 1;
+            // R3: Integer source crop alignment in backing buffer prevents half-pixel .5 blits on dpr=1.5 mobile
+            const srcX = Math.max(0, Math.floor((viewLeft - drawX) * fs));
+            const srcY = Math.max(0, Math.floor((viewTop - drawY) * fs));
+            const srcX2 = Math.min(activeFloorCache.canvas.width, Math.ceil((viewRight - drawX) * fs));
+            const srcY2 = Math.min(activeFloorCache.canvas.height, Math.ceil((viewBottom - drawY) * fs));
+            const srcW = srcX2 - srcX;
+            const srcH = srcY2 - srcY;
 
-            if (sw > 0 && sh > 0) {
-                const fs = activeFloorCache.scale || 1;
+            if (srcW > 0 && srcH > 0) {
                 ctx.imageSmoothingEnabled = true;
                 ctx.imageSmoothingQuality = "high";
                 ctx.drawImage(
                     activeFloorCache.canvas,
-                    sx * fs,
-                    sy * fs,
-                    sw * fs,
-                    sh * fs,
-                    drawX + sx,
-                    drawY + sy,
-                    sw,
-                    sh
+                    srcX,
+                    srcY,
+                    srcW,
+                    srcH,
+                    drawX + srcX / fs,
+                    drawY + srcY / fs,
+                    srcW / fs,
+                    srcH / fs
                 );
             }
         }
+        if (perfOn) perfProbe.recordPhase("floorBlit", performance.now() - tFloor);
+
+        const tAnimTiles = perfOn ? performance.now() : 0;
 
         const musicBins = zone === "casino" ? audioHub.getMusicBins() : null;
         const musicBeatEnergy = zone === "casino" ? audioHub.getBeatEnergy() : 0;
@@ -4714,6 +5251,9 @@
             }
         }
 
+        if (perfOn) perfProbe.recordPhase("animTiles", performance.now() - tAnimTiles);
+        const tEntities = perfOn ? performance.now() : 0;
+
         // 3. Layer 0 floor props (walkable bridge decks, canoes, flat pond rocks) + Layer 1 standing entities
         renderEntities.length = 0;
         const objectsList =
@@ -4759,7 +5299,8 @@
             arcadeChampions,
             museumSpots: museumState.spots,
             isValidArtworkItem,
-            getCachedPedestalArtworkCanvas,
+            getCachedPedestalArtworkCanvas: (art: ArtworkItem) =>
+                museumArtMod ? museumArtMod.getCachedPedestalArtworkCanvas(art) : null,
             getCachedAvatarImage
         };
 
@@ -4831,7 +5372,11 @@
             });
         }
 
-        const remotes = networkManager?.getRemotePlayers(zone) || [];
+        const liveRemotes = networkManager?.getRemotePlayers(zone) || [];
+        const remotes =
+            perfOn && perfProbe.config.peerCount > 0
+                ? [...liveRemotes, ...perfProbe.getSyntheticPeers(zone, timeMs)]
+                : liveRemotes;
         for (let i = 0; i < remotes.length; i++) {
             const p = remotes[i];
             const pSc = gridToScreen(p.x, p.y, 0, camX, camY, canvasWidth, canvasHeight);
@@ -4859,6 +5404,7 @@
         renderEntities.sort((a, b) => a.depth - b.depth);
 
         const isGhost = !$userProfile;
+        let avatarsMs = 0;
         for (let i = 0; i < renderEntities.length; i++) {
             const ent = renderEntities[i];
             if (ent.type === "obj") {
@@ -4866,6 +5412,7 @@
             } else if ((ent.type as string) === "koi_post") {
                 drawKoiDockLanternPost(ctx, ent.payload, worldRenderCtx);
             } else if (ent.type === "remote") {
+                const tAv = perfOn ? performance.now() : 0;
                 const p = ent.payload;
                 let nearCount = 0;
                 if (!p.isHouseDealer && !p.isSpeaking) {
@@ -4877,13 +5424,15 @@
                     if (gridDistance(p.x, p.y, sim.x, sim.y) <= 2.2) nearCount++;
                 }
                 renderPlayerAvatar(ctx, p, camX, camY, canvasWidth, canvasHeight, false, zone, dpr, nearCount >= 3);
+                if (perfOn) avatarsMs += performance.now() - tAv;
             } else {
+                const tAv = perfOn ? performance.now() : 0;
                 renderPlayerAvatar(
                     ctx,
                     {
                         id: myId || "ghost_preview",
                         username: isGhost ? "👻 Preview" : myUsername,
-                        avatarUrl: toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits),
+                        avatarUrl: localCompactAvatarUrl,
                         x: sim.x,
                         y: sim.y,
                         dir: sim.dir,
@@ -4906,9 +5455,15 @@
                     dpr,
                     false
                 );
+                if (perfOn) avatarsMs += performance.now() - tAv;
             }
         }
+        if (perfOn) {
+            perfProbe.recordPhase("entities", performance.now() - tEntities);
+            perfProbe.recordPhase("avatars", avatarsMs);
+        }
 
+        const tLighting = perfOn ? performance.now() : 0;
         // Post-entity additive Club Neon Drop laser sweep
         drawClubNeonDropLasers(ctx, timeMs, worldRenderCtx);
 
@@ -5024,6 +5579,7 @@
 
         // Ambient Zone Lighting Beams & Dust/Petals
         drawZoneAtmosphere(ctx, zone, canvasWidth, canvasHeight, camX, camY, timeMs);
+        if (perfOn) perfProbe.recordPhase("lighting", performance.now() - tLighting);
 
         ctx.restore();
     }
@@ -5329,7 +5885,7 @@
             openDojoPvpCount={openDojoPvpTables.length}
             museumExhibitCount={Object.keys(museumState.spots).length}
             isAtlasOpen={showAtlasModal}
-            isSuspended={isMinimized || openCasinoTable !== null || openParkStation !== null || showMuseumModal || showArcadeModal || showDJModal || showGraffitiModal || musicView.uiMode === "synth_studio"}
+            isSuspended={isMinimized || openCasinoTable !== null || openParkStation !== null || showMuseumModal || showArcadeModal || showDJModal || showGraffitiModal || showFireflyCatcherModal || showAtlasModal || musicView.uiMode === "synth_studio"}
             onToggleAtlas={(open) => (showAtlasModal = open)}
             onSetZoom={setCameraZoom}
             onStepZoom={stepCameraZoom}
@@ -5620,8 +6176,8 @@
         {/if}
     </div>
 
-    {#if musicView.uiMode === "synth_mini"}
-        <PocketSynthDock
+    {#if musicView.uiMode === "synth_mini" && PocketSynthDockComp}
+        <PocketSynthDockComp
             mode="mini"
             pattern={musicView.cueMode === "live" && musicView.roomState.grooveboxPattern
                 ? musicView.roomState.grooveboxPattern
@@ -5641,7 +6197,7 @@
             onPunchFx={(fx) => musicController.setPunchFx(fx)}
             onGoLive={handleSynthGoLive}
             onStopLive={() => musicController.stopLive()}
-            onPreviewTrack={(tr, deg) => pocketGroovebox.previewTrack(tr, deg)}
+            onPreviewTrack={(tr, deg) => lazyPocketGroovebox.previewTrack(tr, deg)}
             onMinimize={() => musicController.minimizeSynth()}
             onExpand={() => musicController.expandSynth()}
             onOpenDeck={() => musicController.openDeck()}
@@ -6030,12 +6586,12 @@
     {/if}
 
     <!-- Modal 2: 🕹️ 3-CABINET ANTI-SATURATION CRT ARCADE -->
-    {#if showArcadeModal}
-        <ArcadeCabinetsModal
+    {#if showArcadeModal && ArcadeCabinetsModalComp}
+        <ArcadeCabinetsModalComp
             {chips}
             {myId}
             {myUsername}
-            myAvatarUrl={toCompactAvatarUrl($userProfile?.avatar_url, $userProfile?.avatar_traits)}
+            myAvatarUrl={localCompactAvatarUrl}
             initialCabinet={activeArcadeCabinet}
             boards={arcadeBoards}
             onClose={closeArcadeModal}
@@ -6101,8 +6657,8 @@
     {/if}
 
     <!-- Modal 4: 🪩 CLUB NEON LIVE DJ DECK -->
-    {#if showDJModal}
-        <ClubDeckModal
+    {#if showDJModal && ClubDeckModalComp}
+        <ClubDeckModalComp
             {currentTrackId}
             {isMusicPlaying}
             {activeDjUser}
@@ -6115,8 +6671,8 @@
             tempoRatio={djTempoRatio}
             isDancing={isDancingState}
             musicSource={musicView.sourceMode}
-            grooveboxTitle={musicView.roomState.grooveboxPattern?.name ?? "PO-98 Live"}
-            grooveboxBpm={musicView.roomState.grooveboxPattern?.bpm ?? 128}
+            grooveboxTitle={musicView.roomState.grooveboxSnap2?.name ?? musicView.roomState.grooveboxPattern?.name ?? "PO-98 Live"}
+            grooveboxBpm={musicView.roomState.grooveboxSnap2?.bpm ?? musicView.roomState.grooveboxPattern?.bpm ?? 128}
             isGuest={!$userProfile}
             onOpenSynth={() => musicController.openSynthDock()}
             onOpenStudio={openSynthStudio}
@@ -6144,8 +6700,8 @@
     {/if}
 
     <!-- Bottom-Docked PO-98 Pocket Synth / Drum Machine (Live Dancefloor Visible!) -->
-    {#if musicView.uiMode === "synth_dock"}
-        <PocketSynthDock
+    {#if musicView.uiMode === "synth_dock" && PocketSynthDockComp}
+        <PocketSynthDockComp
             mode="dock"
             pattern={musicView.cueMode === "live" && musicView.roomState.grooveboxPattern
                 ? musicView.roomState.grooveboxPattern
@@ -6165,7 +6721,7 @@
             onPunchFx={(fx) => musicController.setPunchFx(fx)}
             onGoLive={handleSynthGoLive}
             onStopLive={() => musicController.stopLive()}
-            onPreviewTrack={(tr, deg) => pocketGroovebox.previewTrack(tr, deg)}
+            onPreviewTrack={(tr, deg) => lazyPocketGroovebox.previewTrack(tr, deg)}
             onMinimize={() => musicController.minimizeSynth()}
             onExpand={() => musicController.expandSynth()}
             onOpenDeck={() => musicController.openDeck()}
@@ -6177,7 +6733,7 @@
 
     <!-- Lazy-Loaded 3-Tab PO-98 Synth Studio (Volca Rack) -->
     {#if musicView.uiMode === "synth_studio"}
-        {#if SynthStudioModalComp}
+        {#if SynthStudioModalComp && studioController}
             <SynthStudioModalComp
                 studio={studioController}
                 isPlaying={musicView.isGrooveboxPlaying}
@@ -6187,9 +6743,9 @@
                 bankQuantize={musicView.bankQuantize}
                 getPlayheadState={() => musicController.getPlayheadState()}
                 onTogglePlay={handleStudioTogglePlay}
-                onPlayPattern={(idx: number, q: 'bar' | 'step16') => pocketGroovebox.requestBankJump(idx, q)}
+                onPlayPattern={(idx: number, q: 'bar' | 'step16') => lazyPocketGroovebox.requestBankJump(idx, q)}
                 onQuantizeChange={(q: 'bar' | 'step16') => musicController.setBankQuantize(q)}
-                onPreviewTrack={(tr: any, deg?: number) => pocketGroovebox.previewTrack(tr, deg)}
+                onPreviewTrack={(tr: any, deg?: number) => lazyPocketGroovebox.previewTrack(tr, deg)}
                 onGoLive={handleSynthGoLive}
                 onStopLive={() => musicController.stopLive()}
                 onDock={() => musicController.expandSynth()}

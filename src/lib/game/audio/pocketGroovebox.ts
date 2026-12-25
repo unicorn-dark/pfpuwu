@@ -27,6 +27,7 @@ import {
 } from '$lib/game/activities/grooveboxProjectV2';
 import { audioHub } from './audioHub';
 import {
+	GB_OUT_TRIM,
 	applyGraphMixAndKnobs,
 	buildSharedSynthBuffers,
 	createGrooveboxGraph,
@@ -150,21 +151,72 @@ export class PocketGrooveboxEngine {
 		applyGraphMixAndKnobs(this.graph, ctx.currentTime, proj.bpm, proj.kit, proj.knobs, proj.mix);
 	}
 
+	private idleTeardownTimer: ReturnType<typeof setTimeout> | null = null;
+	private pendingDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+	private pendingDestroyGraph: GrooveboxGraphNodes | null = null;
+	private previewScratchPat: GrooveboxProjectV2['patterns'][number] | null = null;
+
+	private clearIdleAndDestroyTimers(destroyPendingImmediately = false): void {
+		if (this.idleTeardownTimer !== null) {
+			clearTimeout(this.idleTeardownTimer);
+			this.idleTeardownTimer = null;
+		}
+		if (this.pendingDestroyTimer !== null) {
+			clearTimeout(this.pendingDestroyTimer);
+			this.pendingDestroyTimer = null;
+			if (destroyPendingImmediately && this.pendingDestroyGraph) {
+				const g = this.pendingDestroyGraph;
+				this.pendingDestroyGraph = null;
+				destroyGrooveboxGraph(g);
+			}
+		}
+	}
+
+	private armIdleReaper(delayMs = 4_000): void {
+		if (this.playing) return;
+		if (this.idleTeardownTimer !== null) {
+			clearTimeout(this.idleTeardownTimer);
+		}
+		this.idleTeardownTimer = setTimeout(() => {
+			this.idleTeardownTimer = null;
+			if (!this.playing && this.graph) {
+				this.teardownBus(true);
+			}
+		}, delayMs);
+	}
+
+	/** Click-free teardown for stopped preview graphs (leaves active playback untouched). */
+	public teardownIfIdle(delayMs = 150): void {
+		if (this.playing || !this.graph) return;
+		this.armIdleReaper(delayMs);
+	}
+
 	private teardownBus(gracefulFade = false): void {
+		this.clearIdleAndDestroyTimers(true);
 		const g = this.graph;
 		if (!g) return;
 		this.graph = null;
 		this.lastAppliedKey = '';
 		this.schedState = createStepSchedulerState();
 
-		const destroy = () => destroyGrooveboxGraph(g);
+		const destroy = () => {
+			if (this.pendingDestroyGraph === g) {
+				this.pendingDestroyGraph = null;
+			}
+			destroyGrooveboxGraph(g);
+		};
 		if (gracefulFade && this.ctx && (this.ctx.state as string) === 'running') {
 			const now = this.ctx.currentTime;
 			try {
 				g.gbOutTrim.gain.cancelScheduledValues(now);
-				g.gbOutTrim.gain.setTargetAtTime(0.0001, now, 0.002);
+				g.gbOutTrim.gain.setValueAtTime(g.gbOutTrim.gain.value, now);
+				g.gbOutTrim.gain.linearRampToValueAtTime(0.0001, now + 0.02);
 			} catch {}
-			setTimeout(destroy, 12);
+			this.pendingDestroyGraph = g;
+			this.pendingDestroyTimer = setTimeout(() => {
+				this.pendingDestroyTimer = null;
+				destroy();
+			}, 25);
 		} else {
 			destroy();
 		}
@@ -264,10 +316,18 @@ export class PocketGrooveboxEngine {
 
 	private startInternal(startSlot: number): void {
 		if (typeof window === 'undefined') return;
+		// Cancel idle reaper & immediately destroy any fading old graph so live node count stays <= 80
+		this.clearIdleAndDestroyTimers(true);
 		const ctx = this.ensureContext();
 		if (!ctx) return;
 		audioHub.unlock();
-		if (!this.ensureBus(ctx)) return;
+		const graph = this.ensureBus(ctx);
+		if (!graph) return;
+		try {
+			const now = ctx.currentTime;
+			graph.gbOutTrim.gain.cancelScheduledValues(now);
+			graph.gbOutTrim.gain.setValueAtTime(GB_OUT_TRIM, now);
+		} catch {}
 
 		this.stopScheduler();
 		this.clearPlayheadRing();
@@ -590,36 +650,75 @@ export class PocketGrooveboxEngine {
 	}
 
 	public previewTrack(trackId: GrooveboxTrackId | GrooveboxV2TrackId, degree = 0): void {
+		// Cancel idle reaper & flush any fading destroy so rapid pad taps never stack 43+43 nodes (>80 cap)
+		this.clearIdleAndDestroyTimers(true);
 		const ctx = this.ensureContext();
 		if (!ctx) return;
 		audioHub.unlock();
 		const graph = this.ensureBus(ctx);
 		if (!graph || !this.buffers) return;
+		try {
+			const now = ctx.currentTime;
+			graph.gbOutTrim.gain.cancelScheduledValues(now);
+			graph.gbOutTrim.gain.setValueAtTime(GB_OUT_TRIM, now);
+		} catch {}
+
 		const proj = this.getActiveProject();
 		const stepDur = 60 / Math.max(60, proj.bpm) / 4;
-		const tempPat = {
-			...proj.patterns[0],
-			drums: {
-				bd: proj.patterns[0].drums.bd.map(() => ({ v: 0 as 0 | 1 | 2, vel: 112, prob: 100, ratchet: 1 as 1 | 2 | 3 | 4 })),
-				sd: proj.patterns[0].drums.sd.map(() => ({ v: 0 as 0 | 1 | 2, vel: 112, prob: 100, ratchet: 1 as 1 | 2 | 3 | 4 })),
-				hh: proj.patterns[0].drums.hh.map(() => ({ v: 0 as 0 | 1 | 2, vel: 112, prob: 100, ratchet: 1 as 1 | 2 | 3 | 4 })),
-				cp: proj.patterns[0].drums.cp.map(() => ({ v: 0 as 0 | 1 | 2, vel: 112, prob: 100, ratchet: 1 as 1 | 2 | 3 | 4 }))
-			},
-			bass: proj.patterns[0].bass.map(() => ({ on: false, degree: 0, accent: false, slide: false, vel: 112, prob: 100, ratchet: 1 as const, gate: 2 })),
-			lead: proj.patterns[0].lead.map(() => ({ on: false, degree: 0, accent: false, slide: false, vel: 112, prob: 100, ratchet: 1 as const, gate: 2 })),
-			chord: proj.patterns[0].chord.map(() => ({ on: false, degree: 0, accent: false, slide: false, vel: 104, prob: 100, ratchet: 1 as const, gate: 3 }))
-		};
+
+		if (!this.previewScratchPat) {
+			const mkDrum = () =>
+				Array.from({ length: GROOVEBOX_V2_STEPS }, () => ({
+					v: 0 as 0 | 1 | 2,
+					vel: 112,
+					prob: 100,
+					ratchet: 1 as 1 | 2 | 3 | 4
+				}));
+			const mkMel = (gate: number, vel = 112) =>
+				Array.from({ length: GROOVEBOX_V2_STEPS }, () => ({
+					on: false,
+					degree: 0,
+					accent: false,
+					slide: false,
+					vel,
+					prob: 100,
+					ratchet: 1 as 1 | 2 | 3 | 4,
+					gate
+				}));
+			this.previewScratchPat = {
+				id: 'preview_scratch',
+				name: 'Preview',
+				octaveOffset: 0,
+				drums: { bd: mkDrum(), sd: mkDrum(), hh: mkDrum(), cp: mkDrum() },
+				bass: mkMel(2),
+				lead: mkMel(2),
+				chord: mkMel(3, 104)
+			};
+		}
+		const scratch = this.previewScratchPat;
+		scratch.octaveOffset = proj.patterns[0]?.octaveOffset ?? 0;
+		scratch.drums.bd[0].v = 0;
+		scratch.drums.sd[0].v = 0;
+		scratch.drums.hh[0].v = 0;
+		scratch.drums.cp[0].v = 0;
+		scratch.bass[0].on = false;
+		scratch.lead[0].on = false;
+		scratch.chord[0].on = false;
+
 		if (trackId === 'bd' || trackId === 'sd' || trackId === 'hh' || trackId === 'cp') {
-			tempPat.drums[trackId][0].v = trackId === 'hh' ? 1 : 2;
+			scratch.drums[trackId][0].v = trackId === 'hh' ? 1 : 2;
 		} else {
-			tempPat[trackId][0] = { on: true, degree, accent: true, slide: false, vel: 112, prob: 100, ratchet: 1, gate: trackId === 'chord' ? 3 : 2 };
+			scratch[trackId][0].on = true;
+			scratch[trackId][0].degree = degree;
+			scratch[trackId][0].accent = true;
+			scratch[trackId][0].gate = trackId === 'chord' ? 3 : 2;
 		}
 		scheduleV2Step(
 			ctx,
 			graph,
 			this.buffers,
 			this.schedState,
-			tempPat,
+			scratch,
 			proj.mix,
 			proj.knobs,
 			proj.kit,
@@ -632,6 +731,9 @@ export class PocketGrooveboxEngine {
 			ctx.currentTime + 0.005,
 			stepDur
 		);
+		if (!this.playing) {
+			this.armIdleReaper(4_000);
+		}
 	}
 }
 

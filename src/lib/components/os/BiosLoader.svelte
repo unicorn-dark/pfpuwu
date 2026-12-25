@@ -137,59 +137,36 @@
         return newHtml;
     };
 
-    import { getCachedTraitImage } from "$lib/utils/traits";
-
-    let displayHtml = $state(generateFrame(false));
-    let glitchInterval: any;
+    const staticAsciiHtml = generateFrame(false);
+    let bootTimer: ReturnType<typeof setTimeout> | null = null;
     let bootCompleted = false;
-
-    const CORE_BOOT_TRAITS = [
-        "/traits/body/classic.png",
-        "/traits/eyes/classic.png",
-        "/traits/head/classic.png",
-        "/traits/horn/classic.png"
-    ];
 
     function finishBoot() {
         if (bootCompleted) return;
         bootCompleted = true;
-        if (glitchInterval) {
-            clearInterval(glitchInterval);
-            glitchInterval = null;
+        if (bootTimer) {
+            clearTimeout(bootTimer);
+            bootTimer = null;
         }
         isBooting.set(false);
     }
 
-    onMount(async () => {
-        // 1. Lightweight 10 FPS visual glitch
-        glitchInterval = setInterval(() => {
-            displayHtml = generateFrame(true);
-        }, 100);
-
-        // 2. Crisp BIOS boot text
+    onMount(() => {
+        // Desktop mounts in parallel underneath this overlay so auth + /api/memes load immediately.
+        // No 10Hz DOM rebuild or unused classic.webp preload waterfall!
         lines = [
             "Unicorn Mememtic Warfare LLC 2026.",
             "SVELTEKIT OS ACPI BIOS Revision 3105",
             "Mounting Virtual File System...",
-            "Loading core graphics & ASMR audio engine..."
-        ];
-
-        // 3. Only await the 4 core default unicorn traits (capped at 550ms) so boot is instant
-        const corePreload = Promise.all(CORE_BOOT_TRAITS.map((src) => getCachedTraitImage(src)));
-        await Promise.race([corePreload, new Promise((r) => setTimeout(r, 550))]);
-
-        lines = [
-            ...lines,
-            `[OK] Core subsystems online (on-demand 256px traits ready).`,
+            "[OK] Core subsystems online (on-demand 256px traits ready).",
             "Starting Desktop Environment..."
         ];
 
-        await new Promise((r) => setTimeout(r, 180));
-        finishBoot();
+        bootTimer = setTimeout(finishBoot, 380);
     });
 
     onDestroy(() => {
-        if (glitchInterval) clearInterval(glitchInterval);
+        if (bootTimer) clearTimeout(bootTimer);
     });
 </script>
 
@@ -203,7 +180,7 @@
 >
     <div class="bios-header">
         <div class="logo-container">
-            <pre class="ascii-unicorn">{@html displayHtml}</pre>
+            <pre class="ascii-unicorn">{@html staticAsciiHtml}</pre>
         </div>
         <div class="title-container">
             <h1 class="megatrends-title">Unicorn</h1>
@@ -221,6 +198,9 @@
 
 <style>
     .bios-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
         width: 100vw;
         height: 100vh;
         background-color: #111;
@@ -253,6 +233,13 @@
         line-height: 5px;
         letter-spacing: 0;
         margin: 0;
+        animation: biosPhosphorFlicker 0.24s steps(2, end) infinite;
+    }
+
+    @keyframes biosPhosphorFlicker {
+        0% { opacity: 1; }
+        50% { opacity: 0.92; }
+        100% { opacity: 1; }
     }
 
     .title-container {

@@ -41,14 +41,11 @@
         if (loadedAsyncApps[key] || pendingAppLoads.has(key)) return;
         pendingAppLoads.add(key);
         try {
-            let mod: any;
-            if (key === "uwu-world") mod = await import("./UwUWorldApp.svelte");
-            else if (key === "namecard") mod = await import("./DesktopNamecard.svelte");
-            else if (key === "roadmap") mod = await import("./Roadmap.svelte");
-            else if (key === "minesweeper") mod = await import("./MinesweeperApp.svelte");
-            else if (key === "privateers-blog") mod = await import("./PrivateersApp.svelte");
-            if (mod?.default) {
-                loadedAsyncApps = { ...loadedAsyncApps, [key]: mod.default };
+            // Depth-2 dynamic loader prevents SvelteKit from hoisting lazy app CSS into `/` index.html
+            const { loadAsyncApp } = await import("./asyncApps");
+            const comp = await loadAsyncApp(key);
+            if (comp) {
+                loadedAsyncApps = { ...loadedAsyncApps, [key]: comp };
             }
         } finally {
             pendingAppLoads.delete(key);

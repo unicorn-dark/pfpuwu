@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onDestroy } from "svelte";
     import {
         closeWindow,
         focusWindow,
@@ -63,12 +64,15 @@
         }
     }
 
-    // --- DRAG LOGIC ---
+    // --- DRAG LOGIC (rAF-coalesced) ---
     let isDragging = false;
     let dragStartX: number,
         dragStartY: number,
         initialLeft: number,
         initialTop: number;
+    let dragRafId: number | null = null;
+    let pendingDragX = 0;
+    let pendingDragY = 0;
 
     function onDragStart(e: MouseEvent) {
         if (e.button !== 0 || isMaximized || window.innerWidth <= 768) return;
@@ -88,22 +92,36 @@
 
     function onDrag(e: MouseEvent) {
         if (!isDragging) return;
-        left = initialLeft + (e.clientX - dragStartX);
-        top = Math.max(0, initialTop + (e.clientY - dragStartY));
+        pendingDragX = e.clientX;
+        pendingDragY = e.clientY;
+        if (dragRafId !== null) return;
+        dragRafId = requestAnimationFrame(() => {
+            dragRafId = null;
+            if (!isDragging) return;
+            left = initialLeft + (pendingDragX - dragStartX);
+            top = Math.max(0, initialTop + (pendingDragY - dragStartY));
+        });
     }
 
     function onDragEnd() {
         isDragging = false;
+        if (dragRafId !== null) {
+            cancelAnimationFrame(dragRafId);
+            dragRafId = null;
+        }
         isDraggingAnyWindow.set(false);
         window.removeEventListener("mousemove", onDrag);
         window.removeEventListener("mouseup", onDragEnd);
     }
 
-    // --- OMNI-RESIZE LOGIC ---
+    // --- OMNI-RESIZE LOGIC (rAF-coalesced) ---
     let isResizing = false;
     let activeHandle = "";
     let resizeStartW: number, resizeStartH: number;
     let resizeStartLeft: number, resizeStartTop: number;
+    let resizeRafId: number | null = null;
+    let pendingResizeX = 0;
+    let pendingResizeY = 0;
 
     function onResizeStart(e: MouseEvent, handle: string) {
         e.stopPropagation();
@@ -126,11 +144,9 @@
         window.addEventListener("mouseup", onResizeEnd);
     }
 
-    function onResize(e: MouseEvent) {
-        if (!isResizing) return;
-
-        const deltaX = e.clientX - dragStartX;
-        const deltaY = e.clientY - dragStartY;
+    function applyPendingResize() {
+        const deltaX = pendingResizeX - dragStartX;
+        const deltaY = pendingResizeY - dragStartY;
 
         if (activeHandle.includes("e")) {
             width = Math.max(minWidth, resizeStartW + deltaX);
@@ -160,13 +176,35 @@
         }
     }
 
+    function onResize(e: MouseEvent) {
+        if (!isResizing) return;
+        pendingResizeX = e.clientX;
+        pendingResizeY = e.clientY;
+        if (resizeRafId !== null) return;
+        resizeRafId = requestAnimationFrame(() => {
+            resizeRafId = null;
+            if (!isResizing) return;
+            applyPendingResize();
+        });
+    }
+
     function onResizeEnd() {
+        if (resizeRafId !== null) {
+            cancelAnimationFrame(resizeRafId);
+            resizeRafId = null;
+            if (isResizing) applyPendingResize();
+        }
         isResizing = false;
         isDraggingAnyWindow.set(false);
         activeHandle = "";
         window.removeEventListener("mousemove", onResize);
         window.removeEventListener("mouseup", onResizeEnd);
     }
+
+    onDestroy(() => {
+        if (isDragging) onDragEnd();
+        if (isResizing) onResizeEnd();
+    });
 
     const isFocused = $derived(zIndex === $highestZIndex);
 </script>

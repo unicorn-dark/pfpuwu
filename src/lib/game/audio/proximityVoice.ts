@@ -4,17 +4,21 @@
  * Engineered for macOS, iPadOS, and iOS Safari + Chrome compatibility:
  * - Uses real <audio autoplay playsinline> elements for remote stream output (avoiding WebKit silent MediaStreamAudioSourceNode bug).
  * - Pre-allocates 'sendrecv' audio transceivers so WebRTC handshakes complete immediately on room join.
- * - Seamlessly binds microphone track via RTCRtpSender.replaceTrack() + renegotiation when PTT is pressed later.
- * - Queues early ICE candidates until remoteDescription is set.
+ * - Dual hysteresis (14/16 tile distance + 1.5-tile / 3s rank dwell) prevents boundary PC churn.
+ * - Lazy non-initiator PCs, guarded inbound offers, serialized per-peer signalChain w/ polite rollback,
+ *   2 STUN servers, and full MediaStreamAudioSourceNode/AnalyserNode teardown.
  */
 
 import { gridDistance } from '../isometric/isoMath';
 import { audioHub } from './audioHub';
 
+export type VoiceSignalType = 'offer' | 'answer' | 'ice' | 'busy';
+
 export interface PeerAudioNode {
     userId: string;
     connection: RTCPeerConnection;
     audioEl?: HTMLAudioElement;
+    sourceNode?: MediaStreamAudioSourceNode;
     gainNode?: GainNode;
     pannerNode?: StereoPannerNode;
     analyser?: AnalyserNode;
@@ -23,26 +27,36 @@ export interface PeerAudioNode {
     isSpeaking: boolean;
     pendingCandidates: RTCIceCandidateInit[];
     makingOffer: boolean;
+    connectedAtMs: number;
+    signalChain: Promise<void>;
+    disconnectedTimer?: ReturnType<typeof setTimeout> | null;
 }
 
 const RTC_CONFIG: RTCConfiguration = {
     iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' }
+        { urls: 'stun:stun1.l.google.com:19302' }
     ]
 };
 
 export const MAX_VOICE_DISTANCE = 12; // Grid tiles radius for proximity voice
-export const VOICE_CONNECT_RADIUS = MAX_VOICE_DISTANCE + 2; // 14 tiles hysteresis connect radius
+export const VOICE_CONNECT_RADIUS = MAX_VOICE_DISTANCE + 2; // 14 tiles connect radius
+export const VOICE_DISCONNECT_RADIUS = VOICE_CONNECT_RADIUS + 2; // 16 tiles disconnect hysteresis
+export const RANK_HYSTERESIS_TILES = 1.5; // Candidate must be strictly closer by >= 1.5 tiles to evict incumbent
+export const MIN_INCUMBENT_DWELL_MS = 3_000; // Incumbent dwells at least 3s before rank eviction
 export const MAX_VOICE_PEERS = 6; // Hard cap on active WebRTC peer connections
+const MAX_PENDING_CANDIDATES = 32;
+const DISCONNECTED_GRACE_MS = 4_000;
+const BUSY_BACKOFF_STEPS_MS = [10_000, 20_000, 30_000];
 
 export class ProximityVoiceManager {
     private audioCtx: AudioContext | null = null;
     private localStream: MediaStream | null = null;
+    private localSourceNode: MediaStreamAudioSourceNode | null = null;
     private localAnalyser: AnalyserNode | null = null;
     private localFreqData: Uint8Array<ArrayBuffer> | null = null;
     public peers = new Map<string, PeerAudioNode>();
+    public desiredPeerIds = new Set<string>();
 
     public isPttActive = false;
     public isMicInitialized = false;
@@ -52,16 +66,22 @@ export class ProximityVoiceManager {
     public mutedPeerIds = new Set<string>();
 
     public onLocalSpeakingChange: (speaking: boolean) => void = () => {};
-    public onSignalingMessage: (toUserId: string, payload: { type: 'offer' | 'answer' | 'ice'; data: any }) => void = () => {};
+    public onSignalingMessage: (
+        toUserId: string,
+        payload: { type: VoiceSignalType; data: any }
+    ) => void = () => {};
 
     private myUserId: string;
-    private sendSignal?: (targetUserId: string, type: 'offer' | 'answer' | 'ice', data: any) => void;
+    private sendSignal?: (targetUserId: string, type: VoiceSignalType, data: any) => void;
     private onStateChange: () => void;
     private initPromise: Promise<boolean> | null = null;
+    private lastMyPos: { x: number; y: number } | null = null;
+    private lastSameZonePositions = new Map<string, { x: number; y: number }>();
+    private peerBackoff = new Map<string, { until: number; attempts: number }>();
 
     constructor(
         myUserId: string,
-        sendSignal?: (targetUserId: string, type: 'offer' | 'answer' | 'ice', data: any) => void,
+        sendSignal?: (targetUserId: string, type: VoiceSignalType, data: any) => void,
         onStateChange: () => void = () => {}
     ) {
         this.myUserId = myUserId;
@@ -69,7 +89,7 @@ export class ProximityVoiceManager {
         this.onStateChange = onStateChange;
     }
 
-    private emitSignal(targetUserId: string, type: 'offer' | 'answer' | 'ice', data: any) {
+    private emitSignal(targetUserId: string, type: VoiceSignalType, data: any) {
         this.sendSignal?.(targetUserId, type, data);
         this.onSignalingMessage(targetUserId, { type, data });
     }
@@ -135,10 +155,10 @@ export class ProximityVoiceManager {
 
                 if (this.audioCtx) {
                     try {
-                        const source = this.audioCtx.createMediaStreamSource(this.localStream);
+                        this.localSourceNode = this.audioCtx.createMediaStreamSource(this.localStream);
                         this.localAnalyser = this.audioCtx.createAnalyser();
                         this.localAnalyser.fftSize = 256;
-                        source.connect(this.localAnalyser);
+                        this.localSourceNode.connect(this.localAnalyser);
                     } catch {}
                 }
 
@@ -167,53 +187,62 @@ export class ProximityVoiceManager {
         return this.initPromise;
     }
 
-    private async attachLocalTrackToPeer(
+    private enqueuePeerSignalOp(peer: PeerAudioNode, op: () => Promise<void>): Promise<void> {
+        const next = peer.signalChain.then(op).catch(() => {});
+        peer.signalChain = next;
+        return next;
+    }
+
+    private attachLocalTrackToPeer(
         remoteUserId: string,
         peer: PeerAudioNode,
         audioTrack: MediaStreamTrack
-    ) {
-        const pc = peer.connection;
-        if (pc.signalingState === 'closed') return;
+    ): Promise<void> {
+        return this.enqueuePeerSignalOp(peer, async () => {
+            const pc = peer.connection;
+            if (pc.signalingState === 'closed') return;
 
-        try {
-            // Check if an audio transceiver or sender already exists
-            const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
-            const audioTransceiver = transceivers.find(
-                (t) =>
-                    t.sender?.track?.kind === 'audio' ||
-                    t.receiver?.track?.kind === 'audio'
-            );
+            try {
+                const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
+                const audioTransceiver = transceivers.find(
+                    (t) =>
+                        t.sender?.track?.kind === 'audio' ||
+                        t.receiver?.track?.kind === 'audio'
+                );
 
-            if (audioTransceiver && audioTransceiver.sender) {
-                if (audioTransceiver.direction === 'recvonly') {
-                    try {
-                        audioTransceiver.direction = 'sendrecv';
-                    } catch {}
-                }
-                await audioTransceiver.sender.replaceTrack(audioTrack);
-            } else {
-                const existingSender = pc.getSenders().find((s) => s.track?.kind === 'audio' || s.track === null);
-                if (existingSender) {
-                    await existingSender.replaceTrack(audioTrack);
-                } else if (this.localStream) {
-                    pc.addTrack(audioTrack, this.localStream);
-                }
-            }
-
-            // Renegotiate so the remote peer updates its receiver state
-            if (pc.signalingState === 'stable' && !peer.makingOffer) {
-                peer.makingOffer = true;
-                try {
-                    const offer = await pc.createOffer();
-                    if (pc.signalingState === 'stable') {
-                        await pc.setLocalDescription(offer);
-                        this.emitSignal(remoteUserId, 'offer', pc.localDescription);
+                if (audioTransceiver && audioTransceiver.sender) {
+                    if (audioTransceiver.direction === 'recvonly') {
+                        try {
+                            audioTransceiver.direction = 'sendrecv';
+                        } catch {}
                     }
-                } finally {
-                    peer.makingOffer = false;
+                    await audioTransceiver.sender.replaceTrack(audioTrack);
+                } else {
+                    const existingSender = pc
+                        .getSenders()
+                        .find((s) => s.track?.kind === 'audio' || s.track === null);
+                    if (existingSender) {
+                        await existingSender.replaceTrack(audioTrack);
+                    } else if (this.localStream) {
+                        pc.addTrack(audioTrack, this.localStream);
+                    }
                 }
-            }
-        } catch {}
+
+                // Renegotiate through serialized signalChain so PTT never races inbound offers
+                if (pc.signalingState === 'stable' && !peer.makingOffer) {
+                    peer.makingOffer = true;
+                    try {
+                        const offer = await pc.createOffer();
+                        if (pc.signalingState === 'stable') {
+                            await pc.setLocalDescription(offer);
+                            this.emitSignal(remoteUserId, 'offer', pc.localDescription);
+                        }
+                    } finally {
+                        peer.makingOffer = false;
+                    }
+                }
+            } catch {}
+        });
     }
 
     public startTransmitting() {
@@ -267,6 +296,21 @@ export class ProximityVoiceManager {
         this.onStateChange();
     }
 
+    private getPeerDistance(peerId: string): number {
+        if (!this.lastMyPos) return Infinity;
+        const pos = this.lastSameZonePositions.get(peerId);
+        if (!pos) return Infinity;
+        return gridDistance(this.lastMyPos.x, this.lastMyPos.y, pos.x, pos.y);
+    }
+
+    private recordBusyBackoff(peerId: string) {
+        const prev = this.peerBackoff.get(peerId);
+        const attempts = (prev?.attempts || 0) + 1;
+        const waitMs =
+            BUSY_BACKOFF_STEPS_MS[Math.min(BUSY_BACKOFF_STEPS_MS.length - 1, attempts - 1)];
+        this.peerBackoff.set(peerId, { until: Date.now() + waitMs, attempts });
+    }
+
     /**
      * Establish WebRTC peer connection with a remote player
      */
@@ -288,7 +332,10 @@ export class ProximityVoiceManager {
             connection: pc,
             isSpeaking: false,
             pendingCandidates: [],
-            makingOffer: false
+            makingOffer: false,
+            connectedAtMs: Date.now(),
+            signalChain: Promise.resolve(),
+            disconnectedTimer: null
         };
 
         this.peers.set(remoteUserId, peerNode);
@@ -306,13 +353,48 @@ export class ProximityVoiceManager {
         // ICE Candidate Handler
         pc.onicecandidate = (event) => {
             if (event.candidate) {
-                this.emitSignal(remoteUserId, 'ice', event.candidate.toJSON ? event.candidate.toJSON() : event.candidate);
+                this.emitSignal(
+                    remoteUserId,
+                    'ice',
+                    event.candidate.toJSON ? event.candidate.toJSON() : event.candidate
+                );
             }
         };
 
         pc.onconnectionstatechange = () => {
             const st = pc.connectionState;
-            if (st === 'failed' || st === 'closed') {
+            if (st === 'connected') {
+                this.peerBackoff.delete(remoteUserId);
+                if (peerNode.disconnectedTimer) {
+                    clearTimeout(peerNode.disconnectedTimer);
+                    peerNode.disconnectedTimer = null;
+                }
+            } else if (st === 'disconnected') {
+                if (!peerNode.disconnectedTimer) {
+                    peerNode.disconnectedTimer = setTimeout(() => {
+                        peerNode.disconnectedTimer = null;
+                        if (this.peers.get(remoteUserId) !== peerNode) return;
+                        if (pc.connectionState !== 'disconnected') return;
+                        if (this.myUserId < remoteUserId && pc.signalingState === 'stable') {
+                            void this.enqueuePeerSignalOp(peerNode, async () => {
+                                if (pc.connectionState !== 'disconnected') return;
+                                try {
+                                    peerNode.makingOffer = true;
+                                    const offer = await pc.createOffer({ iceRestart: true });
+                                    await pc.setLocalDescription(offer);
+                                    this.emitSignal(remoteUserId, 'offer', pc.localDescription);
+                                } catch {
+                                    this.removePeer(remoteUserId);
+                                } finally {
+                                    peerNode.makingOffer = false;
+                                }
+                            });
+                        } else {
+                            this.removePeer(remoteUserId);
+                        }
+                    }, DISCONNECTED_GRACE_MS);
+                }
+            } else if (st === 'failed' || st === 'closed') {
                 this.removePeer(remoteUserId);
             }
         };
@@ -324,32 +406,39 @@ export class ProximityVoiceManager {
         };
 
         if (initiator) {
-            try {
-                peerNode.makingOffer = true;
-                const offer = await pc.createOffer();
-                await pc.setLocalDescription(offer);
-                this.emitSignal(remoteUserId, 'offer', pc.localDescription);
-            } catch (err) {
-                console.warn('WebRTC Offer Error:', err);
-            } finally {
-                peerNode.makingOffer = false;
-            }
+            await this.enqueuePeerSignalOp(peerNode, async () => {
+                if (this.peers.get(remoteUserId) !== peerNode || pc.signalingState === 'closed') return;
+                try {
+                    peerNode.makingOffer = true;
+                    const offer = await pc.createOffer();
+                    if (pc.signalingState === 'stable') {
+                        await pc.setLocalDescription(offer);
+                        this.emitSignal(remoteUserId, 'offer', pc.localDescription);
+                    }
+                } catch (err) {
+                    console.warn('WebRTC Offer Error:', err);
+                } finally {
+                    peerNode.makingOffer = false;
+                }
+            });
         }
 
         return peerNode;
     }
 
     /**
-     * Handle incoming signaling messages (Offer, Answer, ICE) from Supabase Realtime Broadcast
+     * Handle incoming signaling messages (Offer, Answer, ICE, Busy) from Supabase Realtime Broadcast
      */
     public async handleSignalingMessage(
         fromUserId: string,
-        typeOrPayload: 'offer' | 'answer' | 'ice' | { type: 'offer' | 'answer' | 'ice'; data?: any; sdp?: any; candidate?: any },
+        typeOrPayload:
+            | VoiceSignalType
+            | { type: VoiceSignalType; data?: any; sdp?: any; candidate?: any },
         maybeData?: any
     ) {
         if (!fromUserId || fromUserId === this.myUserId || !typeOrPayload) return;
 
-        let type: 'offer' | 'answer' | 'ice';
+        let type: VoiceSignalType;
         let data: any;
         if (typeof typeOrPayload === 'string') {
             type = typeOrPayload;
@@ -358,55 +447,122 @@ export class ProximityVoiceManager {
             type = typeOrPayload.type;
             data = typeOrPayload.data ?? typeOrPayload.sdp ?? typeOrPayload.candidate;
         }
-        if (!type || !data) return;
+        if (!type) return;
+
+        if (type === 'busy') {
+            this.recordBusyBackoff(fromUserId);
+            const cur = this.peers.get(fromUserId);
+            if (cur && cur.connection.connectionState !== 'connected') {
+                this.removePeer(fromUserId);
+            }
+            return;
+        }
+        if (!data) return;
 
         let peer = this.peers.get(fromUserId);
-        if (!peer) {
+        // Never resurrect zombie RTCPeerConnections on orphaned late ICE or Answer packets!
+        if (!peer && type !== 'offer') {
+            return;
+        }
+
+        if (!peer && type === 'offer') {
+            // Admission guard for inbound offers: check zone/radius & MAX_VOICE_PEERS cap
+            const hasPositionTable = this.lastSameZonePositions.size > 0 && this.lastMyPos !== null;
+            if (hasPositionTable) {
+                const dist = this.getPeerDistance(fromUserId);
+                if (!Number.isFinite(dist) || dist > VOICE_DISCONNECT_RADIUS) {
+                    this.emitSignal(fromUserId, 'busy', { reason: 'out_of_range' });
+                    return;
+                }
+                if (this.peers.size >= MAX_VOICE_PEERS) {
+                    // Find farthest current incumbent; admit only if strictly closer by RANK_HYSTERESIS_TILES
+                    let farthestId: string | null = null;
+                    let farthestDist = -1;
+                    for (const [id] of this.peers) {
+                        const d = this.getPeerDistance(id);
+                        if (d > farthestDist) {
+                            farthestDist = d;
+                            farthestId = id;
+                        }
+                    }
+                    if (farthestId && dist + RANK_HYSTERESIS_TILES < farthestDist) {
+                        this.removePeer(farthestId);
+                    } else {
+                        this.emitSignal(fromUserId, 'busy', { reason: 'cap_full' });
+                        return;
+                    }
+                }
+            } else if (this.peers.size >= MAX_VOICE_PEERS) {
+                this.emitSignal(fromUserId, 'busy', { reason: 'cap_full' });
+                return;
+            }
+
             peer = (await this.connectToPeer(fromUserId, false)) || undefined;
         }
         if (!peer) return;
 
-        const pc = peer.connection;
+        const targetPeer = peer;
+        await this.enqueuePeerSignalOp(targetPeer, async () => {
+            if (this.peers.get(fromUserId) !== targetPeer) return;
+            const pc = targetPeer.connection;
+            if (pc.signalingState === 'closed') return;
 
-        try {
-            if (type === 'offer') {
-                // Polite peer resolution if simultaneous offers collide
-                const isPolite = this.myUserId > fromUserId;
-                const offerCollision = peer.makingOffer || pc.signalingState !== 'stable';
-                if (offerCollision && !isPolite) {
-                    return;
-                }
+            try {
+                if (type === 'offer') {
+                    // Perfect Negotiation polite peer resolution with explicit rollback
+                    const isPolite = this.myUserId > fromUserId;
+                    const offerCollision = targetPeer.makingOffer || pc.signalingState !== 'stable';
+                    if (offerCollision && !isPolite) {
+                        return;
+                    }
+                    if (offerCollision && isPolite && pc.signalingState === 'have-local-offer') {
+                        await pc.setLocalDescription({ type: 'rollback' } as RTCSessionDescriptionInit);
+                    }
 
-                await pc.setRemoteDescription(new RTCSessionDescription(data));
-                await this.flushPendingCandidates(peer);
+                    const desc =
+                        typeof RTCSessionDescription !== 'undefined'
+                            ? new RTCSessionDescription(data)
+                            : data;
+                    await pc.setRemoteDescription(desc);
+                    await this.flushPendingCandidates(targetPeer);
 
-                // Ensure local track is bound if microphone is already initialized
-                const localTrack = this.localStream?.getAudioTracks()[0];
-                if (localTrack) {
-                    const sender = pc.getSenders().find((s) => s.track?.kind === 'audio' || s.track === null);
-                    if (sender && sender.track !== localTrack) {
-                        await sender.replaceTrack(localTrack).catch(() => {});
+                    const localTrack = this.localStream?.getAudioTracks()[0];
+                    if (localTrack) {
+                        const sender = pc
+                            .getSenders()
+                            .find((s) => s.track?.kind === 'audio' || s.track === null);
+                        if (sender && sender.track !== localTrack) {
+                            await sender.replaceTrack(localTrack).catch(() => {});
+                        }
+                    }
+
+                    const answer = await pc.createAnswer();
+                    await pc.setLocalDescription(answer);
+                    this.emitSignal(fromUserId, 'answer', pc.localDescription);
+                } else if (type === 'answer') {
+                    if (pc.signalingState === 'have-local-offer') {
+                        const desc =
+                            typeof RTCSessionDescription !== 'undefined'
+                                ? new RTCSessionDescription(data)
+                                : data;
+                        await pc.setRemoteDescription(desc);
+                        await this.flushPendingCandidates(targetPeer);
+                    }
+                } else if (type === 'ice') {
+                    if (pc.remoteDescription && pc.remoteDescription.type) {
+                        const cand =
+                            typeof RTCIceCandidate !== 'undefined'
+                                ? new RTCIceCandidate(data)
+                                : data;
+                        await pc.addIceCandidate(cand).catch(() => {});
+                    } else if (targetPeer.pendingCandidates.length < MAX_PENDING_CANDIDATES) {
+                        targetPeer.pendingCandidates.push(data);
                     }
                 }
-
-                const answer = await pc.createAnswer();
-                await pc.setLocalDescription(answer);
-                this.emitSignal(fromUserId, 'answer', pc.localDescription);
-            } else if (type === 'answer') {
-                if (pc.signalingState === 'have-local-offer') {
-                    await pc.setRemoteDescription(new RTCSessionDescription(data));
-                    await this.flushPendingCandidates(peer);
-                }
-            } else if (type === 'ice') {
-                if (pc.remoteDescription && pc.remoteDescription.type) {
-                    await pc.addIceCandidate(new RTCIceCandidate(data)).catch(() => {});
-                } else {
-                    peer.pendingCandidates.push(data);
-                }
+            } catch (err) {
+                console.warn('Signaling message error:', err);
             }
-        } catch (err) {
-            console.warn('Signaling message error:', err);
-        }
+        });
     }
 
     private async flushPendingCandidates(peer: PeerAudioNode) {
@@ -415,7 +571,11 @@ export class ProximityVoiceManager {
             const candidate = peer.pendingCandidates.shift();
             if (candidate) {
                 try {
-                    await peer.connection.addIceCandidate(new RTCIceCandidate(candidate));
+                    const cand =
+                        typeof RTCIceCandidate !== 'undefined'
+                            ? new RTCIceCandidate(candidate)
+                            : candidate;
+                    await peer.connection.addIceCandidate(cand);
                 } catch {}
             }
         }
@@ -429,7 +589,6 @@ export class ProximityVoiceManager {
         if (typeof document === 'undefined') return;
         peer.stream = stream;
 
-        // 1. HTMLAudioElement ensures WebKit/Blink actually decodes and plays the WebRTC audio stream
         if (!peer.audioEl) {
             const audio = document.createElement('audio');
             audio.autoplay = true;
@@ -448,7 +607,6 @@ export class ProximityVoiceManager {
             peer.audioEl.play().catch(() => {});
         }
 
-        // 2. WebAudio AnalyserNode for speaking indicator visualization
         const ctx = this.ensureAudioContext();
         if (ctx && !peer.analyser) {
             try {
@@ -456,6 +614,7 @@ export class ProximityVoiceManager {
                 const analyser = ctx.createAnalyser();
                 analyser.fftSize = 256;
                 source.connect(analyser);
+                peer.sourceNode = source;
                 peer.analyser = analyser;
             } catch {}
         }
@@ -486,7 +645,6 @@ export class ProximityVoiceManager {
 
         const effectiveMute = myMuteAll || this.isAllMuted;
 
-        // 1. Check local speaking volume (reusing pre-allocated buffer)
         if (this.isPttActive && this.localAnalyser) {
             if (!this.localFreqData || this.localFreqData.length !== this.localAnalyser.frequencyBinCount) {
                 this.localFreqData = new Uint8Array(new ArrayBuffer(this.localAnalyser.frequencyBinCount));
@@ -500,7 +658,6 @@ export class ProximityVoiceManager {
             this.isLocalSpeaking = this.isPttActive;
         }
 
-        // 2. Update each remote peer's spatial volume & speaking status
         for (const [userId, peer] of this.peers.entries()) {
             const pos = remotePositions.get(userId);
 
@@ -516,7 +673,6 @@ export class ProximityVoiceManager {
             let targetGain = 0;
 
             if (dist < MAX_VOICE_DISTANCE) {
-                // Smooth inverse distance falloff
                 targetGain = Math.max(0, Math.min(1, Math.pow(1 - dist / MAX_VOICE_DISTANCE, 1.35)));
             }
 
@@ -527,7 +683,6 @@ export class ProximityVoiceManager {
                 }
             }
 
-            // Detect if remote peer is actively speaking (reusing pre-allocated buffer)
             if (peer.analyser && targetGain > 0.02) {
                 if (!peer.freqData || peer.freqData.length !== peer.analyser.frequencyBinCount) {
                     peer.freqData = new Uint8Array(new ArrayBuffer(peer.analyser.frequencyBinCount));
@@ -542,7 +697,6 @@ export class ProximityVoiceManager {
             }
         }
 
-        // Smoothly duck background music while anyone is speaking
         audioHub.setVoiceDucking(this.isAnySpeaking());
     }
 
@@ -571,6 +725,18 @@ export class ProximityVoiceManager {
     public removePeer(userId: string) {
         const peer = this.peers.get(userId);
         if (peer) {
+            if (peer.disconnectedTimer) {
+                clearTimeout(peer.disconnectedTimer);
+                peer.disconnectedTimer = null;
+            }
+            try {
+                peer.sourceNode?.disconnect();
+            } catch {}
+            try {
+                peer.analyser?.disconnect();
+            } catch {}
+            peer.sourceNode = undefined;
+            peer.analyser = undefined;
             try {
                 peer.connection.close();
             } catch {}
@@ -586,51 +752,113 @@ export class ProximityVoiceManager {
     }
 
     /**
-     * Reconcile active WebRTC peers strictly to same-zone players within
-     * VOICE_CONNECT_RADIUS (14 tiles), hard-capped at MAX_VOICE_PEERS (6).
-     * Disconnects out-of-zone/far peers (with +2 tile hysteresis) and keeps the 6 closest.
+     * Reconcile active WebRTC peers with dual hysteresis:
+     * 1. Distance hysteresis: admit <= 14 tiles, keep incumbents <= 16 tiles.
+     * 2. Rank hysteresis: when at MAX_VOICE_PEERS (6), only evict farthest incumbent if candidate
+     *    is strictly closer by >= 1.5 tiles AND incumbent dwelled >= 3s.
+     * 3. Lazy non-initiator PCs: only the initiator (`myUserId < peerId`) opens an outbound PC;
+     *    non-initiators wait for the initiator's offer (eliminating stuck passive 'new' zombie slots).
      */
     public reconcileProximityPeers(
         myPos: { x: number; y: number },
         sameZonePositions: Map<string, { x: number; y: number }>
     ) {
-        const candidates: Array<{ userId: string; dist: number }> = [];
-        for (const [peerId, pos] of sameZonePositions.entries()) {
-            if (!peerId || peerId === this.myUserId) continue;
-            const dist = gridDistance(myPos.x, myPos.y, pos.x, pos.y);
-            if (dist <= VOICE_CONNECT_RADIUS) {
-                candidates.push({ userId: peerId, dist });
-            }
-        }
-        candidates.sort((a, b) => a.dist - b.dist);
-        const desired = new Set(candidates.slice(0, MAX_VOICE_PEERS).map((c) => c.userId));
+        const now = Date.now();
+        this.lastMyPos = myPos;
+        this.lastSameZonePositions = new Map(sameZonePositions);
 
-        // Disconnect peers that left the zone, exceeded hysteresis radius, or dropped out of top 6
-        for (const [peerId] of Array.from(this.peers.entries())) {
+        // 1. Collect surviving incumbents (same zone AND within VOICE_DISCONNECT_RADIUS = 16 tiles)
+        const incumbents: Array<{ userId: string; dist: number; connectedAtMs: number }> = [];
+        for (const [peerId, peer] of Array.from(this.peers.entries())) {
             const pos = sameZonePositions.get(peerId);
             if (!pos) {
                 this.removePeer(peerId);
                 continue;
             }
             const dist = gridDistance(myPos.x, myPos.y, pos.x, pos.y);
-            if (dist > VOICE_CONNECT_RADIUS + 2 || !desired.has(peerId)) {
+            if (dist > VOICE_DISCONNECT_RADIUS) {
+                this.removePeer(peerId);
+                continue;
+            }
+            incumbents.push({ userId: peerId, dist, connectedAtMs: peer.connectedAtMs });
+        }
+        incumbents.sort((a, b) => a.dist - b.dist);
+
+        // 2. Collect fresh candidates within VOICE_CONNECT_RADIUS (14 tiles) not already connected
+        const incumbentIds = new Set(incumbents.map((i) => i.userId));
+        const candidates: Array<{ userId: string; dist: number }> = [];
+        for (const [peerId, pos] of sameZonePositions.entries()) {
+            if (!peerId || peerId === this.myUserId || incumbentIds.has(peerId)) continue;
+            const dist = gridDistance(myPos.x, myPos.y, pos.x, pos.y);
+            if (dist <= VOICE_CONNECT_RADIUS) {
+                candidates.push({ userId: peerId, dist });
+            }
+        }
+        candidates.sort((a, b) => a.dist - b.dist);
+
+        // 3. Build desired set preserving incumbents (capped at MAX_VOICE_PEERS)
+        const selected = incumbents.slice(0, MAX_VOICE_PEERS);
+        let candIdx = 0;
+        while (selected.length < MAX_VOICE_PEERS && candIdx < candidates.length) {
+            selected.push({ ...candidates[candIdx++], connectedAtMs: now });
+        }
+
+        // 4. Rank hysteresis swap: replace farthest eligible incumbent only if candidate beats it by >= 1.5 tiles & >= 3s dwell
+        while (candIdx < candidates.length && selected.length === MAX_VOICE_PEERS) {
+            selected.sort((a, b) => a.dist - b.dist);
+            const cand = candidates[candIdx++];
+            let evictIdx = -1;
+            for (let i = selected.length - 1; i >= 0; i--) {
+                const inc = selected[i];
+                if (
+                    cand.dist + RANK_HYSTERESIS_TILES < inc.dist &&
+                    now - inc.connectedAtMs >= MIN_INCUMBENT_DWELL_MS
+                ) {
+                    evictIdx = i;
+                    break;
+                }
+            }
+            if (evictIdx === -1) break;
+            selected[evictIdx] = { ...cand, connectedAtMs: now };
+        }
+
+        const desired = new Set(selected.map((s) => s.userId));
+        this.desiredPeerIds = desired;
+
+        // 5. Disconnect any incumbent evicted from desired
+        for (const [peerId] of Array.from(this.peers.entries())) {
+            if (!desired.has(peerId)) {
                 this.removePeer(peerId);
             }
         }
 
-        // Connect closest desired peers (deterministic initiator avoids offer glare)
+        // 6. Initiator-only outbound connect (non-initiators lazily accept inbound offers)
         for (const peerId of desired) {
-            if (!this.peers.has(peerId)) {
-                void this.connectToPeer(peerId, this.myUserId < peerId);
-            }
+            if (this.peers.has(peerId)) continue;
+            if (this.myUserId >= peerId) continue;
+            const backoff = this.peerBackoff.get(peerId);
+            if (backoff && now < backoff.until) continue;
+            void this.connectToPeer(peerId, true);
         }
     }
 
     public destroy() {
-        for (const [userId] of this.peers) {
+        for (const [userId] of Array.from(this.peers.keys())) {
             this.removePeer(userId);
         }
         this.peers.clear();
+        this.desiredPeerIds.clear();
+        this.lastSameZonePositions.clear();
+        this.peerBackoff.clear();
+
+        try {
+            this.localSourceNode?.disconnect();
+        } catch {}
+        try {
+            this.localAnalyser?.disconnect();
+        } catch {}
+        this.localSourceNode = null;
+        this.localAnalyser = null;
 
         if (this.localStream) {
             this.localStream.getTracks().forEach((t) => t.stop());

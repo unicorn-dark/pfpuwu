@@ -713,9 +713,8 @@
 										bind:value={renameText}
 										onkeydown={(e) => {
 											if (e.key === 'Enter') {
-												grooveboxLibrary.renameTrack(t.id, renameText);
+												studio.renameTrackById(t.id, renameText);
 												renamingId = null;
-												view = studio.getView();
 											}
 										}}
 									/>
@@ -723,9 +722,8 @@
 										type="button"
 										class="tiny-btn"
 										onclick={() => {
-											grooveboxLibrary.renameTrack(t.id, renameText);
+											studio.renameTrackById(t.id, renameText);
 											renamingId = null;
-											view = studio.getView();
 										}}
 									>OK</button>
 								{:else}

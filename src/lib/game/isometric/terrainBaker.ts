@@ -19,6 +19,8 @@
 
 import { TILE_WIDTH, TILE_HEIGHT } from './isoMath';
 import {
+    CASINO_DICE_SEATS,
+    CASINO_ROULETTE_MATS,
     CLUB_NEON_BOUNDS,
     FLOOR_LIGHT_POOLS,
     WALL_FASCIA_SIGNS,
@@ -170,6 +172,15 @@ function getTile(tiles: number[][], x: number, y: number, size: number): number 
     if (x < 0 || y < 0 || x >= size || y >= size) return TileType.EMPTY;
     return tiles[y][x];
 }
+
+const BAKED_ROULETTE_MAT_META: Record<string, { bg: string; icon: string; label: string }> = {
+    [`${CASINO_ROULETTE_MATS.pepe.x},${CASINO_ROULETTE_MATS.pepe.y}`]: { bg: '#0a5c36', icon: '🐸', label: '3x' },
+    [`${CASINO_ROULETTE_MATS.doge.x},${CASINO_ROULETTE_MATS.doge.y}`]: { bg: '#7a6000', icon: '🐕', label: '4x' },
+    [`${CASINO_ROULETTE_MATS.moon.x},${CASINO_ROULETTE_MATS.moon.y}`]: { bg: '#8b1c1c', icon: '🚀', label: '6x' },
+    [`${CASINO_ROULETTE_MATS.diamond.x},${CASINO_ROULETTE_MATS.diamond.y}`]: { bg: '#1c4d8b', icon: '💎', label: '8x' },
+    [`${CASINO_ROULETTE_MATS.chad.x},${CASINO_ROULETTE_MATS.chad.y}`]: { bg: '#541c8b', icon: '🗿', label: '12x' },
+    [`${CASINO_ROULETTE_MATS.uwu.x},${CASINO_ROULETTE_MATS.uwu.y}`]: { bg: '#8b1c6d', icon: '🦄', label: '25x' }
+};
 
 function drawStaticFloorTile(
     ctx: CanvasRenderingContext2D,
@@ -497,22 +508,71 @@ function drawStaticFloorTile(
             ctx.fillStyle = '#991a70';
             ctx.fill();
             break;
-        case TileType.DICE_SEAT:
-            ctx.fillStyle = '#0a2f26';
+        case TileType.DICE_SEAT: {
+            // R3: Bake static interior & seat badge into StaticFloorCache (60Hz loop only pulses outer stroke)
+            ctx.fillStyle = '#092b24';
             ctx.fill();
-            break;
-        case TileType.ROULETTE_MAT:
-            ctx.fillStyle = '#0a5c36';
+            const seatDef = CASINO_DICE_SEATS.find((s) => s.tile.x === x && s.tile.y === y);
+            const seatLabel = seatDef ? `P${seatDef.seatIndex + 1}` : 'P';
+            ctx.fillStyle = '#00ffff';
+            ctx.beginPath();
+            ctx.ellipse(sx, sy, 12, 6, 0, 0, Math.PI * 2);
             ctx.fill();
+            ctx.strokeStyle = '#002233';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.font = 'bold 9px monospace';
+            ctx.fillStyle = '#000000';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(seatLabel, sx, sy + 0.5);
             break;
-        case TileType.FOREST_PORTAL:
-            ctx.fillStyle = '#0e422c';
+        }
+        case TileType.ROULETTE_MAT: {
+            // R3: 100% baked static mat (removed from 60Hz ANIMATED_TILE_COORDS completely!)
+            const meta = BAKED_ROULETTE_MAT_META[`${x},${y}`] || { bg: '#0a5c36', icon: '🐸', label: '3x' };
+            ctx.fillStyle = meta.bg;
             ctx.fill();
+            ctx.strokeStyle = '#ffd700';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.font = '11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(meta.icon, sx - 8, sy);
+            ctx.font = 'bold 9px monospace';
+            ctx.fillStyle = '#ffd700';
+            ctx.fillText(meta.label, sx + 9, sy + 0.5);
             break;
-        case TileType.MUSEUM_PORTAL:
-            ctx.fillStyle = '#2d1647';
+        }
+        case TileType.FOREST_PORTAL: {
+            // R3: Bake static interior & skewed portal label (60Hz loop only pulses outer stroke)
+            ctx.fillStyle = '#0d3d28';
             ctx.fill();
+            ctx.save();
+            ctx.transform(1, 0.5, -1, 0.5, sx, sy);
+            ctx.font = 'bold 8px monospace';
+            ctx.fillStyle = '#a7ffeb';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(x === 0 ? '← CASINO' : 'PARK →', 0, 0);
+            ctx.restore();
             break;
+        }
+        case TileType.MUSEUM_PORTAL: {
+            // R3: Bake static interior & skewed portal label (60Hz loop only pulses outer stroke)
+            ctx.fillStyle = '#24123b';
+            ctx.fill();
+            ctx.save();
+            ctx.transform(1, 0.5, -1, 0.5, sx, sy);
+            ctx.font = 'bold 8px monospace';
+            ctx.fillStyle = '#ffe57f';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(x === 0 ? '← MUSEUM' : 'CASINO →', 0, 0);
+            ctx.restore();
+            break;
+        }
         case TileType.WALL_BRICK:
         default:
             ctx.fillStyle = zone === 'museum' ? '#d4cdbf' : zone === 'forest' ? '#1c4d2b' : '#1b142e';

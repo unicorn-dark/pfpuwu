@@ -70,6 +70,7 @@ export class SynthStudioController {
 	private project: GrooveboxProjectV2;
 	private library: GrooveboxLibrary;
 	private now: () => number;
+	private getPlayhead: (() => { bar?: number; step: number; patternIdx: number; playing?: boolean }) | null;
 
 	private playingPatternIdx = 0;
 	private dirty = false;
@@ -83,14 +84,52 @@ export class SynthStudioController {
 
 	private patternClipboard: PatternV2 | null = null;
 	private trackClipboard: CopiedTrackData | null = null;
+	private cachedTracks: LibraryTrackMeta[] = [];
+	private cachedUsage: LibraryUsage = {
+		trackCount: 0,
+		maxTracks: 48,
+		utf16Bytes: 0,
+		maxUtf16Bytes: 512 * 1024,
+		pct: 0
+	};
+	private unsubLibraryExternal: (() => void) | null = null;
 	private listeners = new Set<(view: StudioControllerView) => void>();
 	private onProjectSync: ((v1: GrooveboxPattern, snap2: GrooveboxWireSnap2, kind: 'step' | 'knob' | 'instant') => void) | null = null;
 
-	constructor(deps?: { library?: GrooveboxLibrary; initialProject?: GrooveboxProjectV2; now?: () => number }) {
+	constructor(deps?: {
+		library?: GrooveboxLibrary;
+		initialProject?: GrooveboxProjectV2;
+		now?: () => number;
+		getPlayhead?: () => { bar?: number; step: number; patternIdx: number; playing?: boolean };
+	}) {
 		this.library = deps?.library ?? grooveboxLibrary;
 		this.now = deps?.now ?? (() => Date.now());
+		this.getPlayhead = deps?.getPlayhead ?? null;
 		this.project = deps?.initialProject ?? defaultFactoryProjectV2('berlin_acid');
 		this.playingPatternIdx = this.project.activeEditIdx;
+		this.refreshLibraryCache();
+		if (typeof this.library.onExternalChange === 'function') {
+			this.unsubLibraryExternal = this.library.onExternalChange(() => {
+				this.refreshLibraryCache();
+				this.emit();
+			});
+		}
+	}
+
+	public refreshLibraryCache(): void {
+		const summary = this.library.getSummary();
+		this.cachedTracks = summary.tracks;
+		this.cachedUsage = summary.usage;
+	}
+
+	public dispose(): void {
+		this.unsubLibraryExternal?.();
+		this.unsubLibraryExternal = null;
+		this.listeners.clear();
+	}
+
+	public getPlayingPatternIdx(): number {
+		return this.playingPatternIdx;
 	}
 
 	public setSyncCallback(
@@ -128,8 +167,8 @@ export class SynthStudioController {
 			dirty: this.dirty,
 			canUndo: this.undoStack.length > 0,
 			canRedo: this.redoStack.length > 0,
-			tracks: this.library.listTracks(),
-			usage: this.library.getUsage(),
+			tracks: this.cachedTracks,
+			usage: this.cachedUsage,
 			rev: this.viewRev,
 			hasPatternClipboard: this.patternClipboard !== null,
 			hasTrackClipboard: this.trackClipboard !== null
@@ -139,7 +178,11 @@ export class SynthStudioController {
 	private emit(kind?: 'step' | 'knob' | 'instant'): void {
 		this.viewRev++;
 		if (kind && this.onProjectSync) {
-			const snap2 = projectV2ToSnap2(this.project, this.playingPatternIdx, 0, 0);
+			const ph = this.getPlayhead?.();
+			const liveIdx = ph?.playing ? ph.patternIdx : this.playingPatternIdx;
+			const liveBar = ph?.playing ? (ph.bar ?? 0) : 0;
+			const liveStep = ph?.playing ? ph.step : 0;
+			const snap2 = projectV2ToSnap2(this.project, liveIdx, liveBar, liveStep);
 			const v1 = this.getCurrentV1Snapshot();
 			this.onProjectSync(v1, snap2, kind);
 		}
@@ -231,6 +274,7 @@ export class SynthStudioController {
 	}
 
 	public setTrackMix<K extends keyof TrackMixV2>(tr: GrooveboxV2TrackId, key: K, val: TrackMixV2[K]): void {
+		if (this.project.mix[tr][key] === val) return;
 		this.pushUndo(`mix_${tr}_${String(key)}`);
 		this.project = {
 			...this.project,
@@ -299,7 +343,10 @@ export class SynthStudioController {
 		this.pushUndo(coalesceKey);
 		this.project = replacePatternInProject(this.project, idx, fn(cur));
 		this.dirty = true;
-		this.emit(kind);
+		// Suppress outbound live broadcast when editing a non-playing bank (dual-row PLAY/EDIT)
+		const ph = this.getPlayhead?.();
+		const activePlayIdx = ph?.playing ? ph.patternIdx : this.playingPatternIdx;
+		this.emit(idx === activePlayIdx ? kind : undefined);
 	}
 
 	public setDrumStep(tr: GrooveboxDrumTrackId, stepIdx: number, patch: Partial<DrumStepV2>, coalesceKey?: string): void {
@@ -440,6 +487,7 @@ export class SynthStudioController {
 		const meta = this.library.saveTrack(target, saveAsCopy ? undefined : this.project.rev);
 		this.project = { ...target, rev: meta.rev, updatedAt: meta.updatedAt };
 		this.dirty = false;
+		this.refreshLibraryCache();
 		this.emit();
 		return meta;
 	}
@@ -455,19 +503,38 @@ export class SynthStudioController {
 	public loadTrackById(id: string): boolean {
 		const loaded = this.library.loadTrack(id);
 		if (!loaded) return false;
+		this.refreshLibraryCache();
 		this.loadProject(loaded, false);
 		return true;
 	}
 
+	public renameTrackById(id: string, newTitle: string): LibraryTrackMeta | null {
+		const renamed = this.library.renameTrack(id, newTitle);
+		if (renamed) {
+			if (this.project.id === id) {
+				this.project = { ...this.project, title: sanitizeTitle(newTitle, this.project.title, 40) };
+			}
+			this.refreshLibraryCache();
+			this.emit();
+		}
+		return renamed;
+	}
+
 	public deleteTrackById(id: string): boolean {
 		const ok = this.library.deleteTrack(id);
-		if (ok) this.emit();
+		if (ok) {
+			this.refreshLibraryCache();
+			this.emit();
+		}
 		return ok;
 	}
 
 	public duplicateTrackById(id: string): GrooveboxProjectV2 | null {
 		const copy = this.library.duplicateTrack(id);
-		if (copy) this.emit();
+		if (copy) {
+			this.refreshLibraryCache();
+			this.emit();
+		}
 		return copy;
 	}
 

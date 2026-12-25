@@ -1,8 +1,31 @@
 // src/lib/utils/avatar.ts
 import { LAYER_ORDER, TRAITS, getCachedTraitImage } from './traits';
 
+// Unified single bare-key (`${compactUrl}` @ 128px) LRU cache:
+// 192 entries * ~14 KB PNG dataUrl = ~2.6 MB JS heap, 0 GPU VRAM (temp canvas zeroed post-toBlob),
+// avoiding eviction thrash across 150-msg Chatbox + Leaderboard + 40-peer World!
+const MAX_RENDERED_AVATAR_CACHE = 192;
 const renderedAvatarCache = new Map<string, string>();
 const pendingRenderPromises = new Map<string, Promise<{ dataUrl: string; blob: Blob | null }>>();
+
+function avatarCacheGet(key: string): string | undefined {
+    const val = renderedAvatarCache.get(key);
+    if (val !== undefined) {
+        renderedAvatarCache.delete(key);
+        renderedAvatarCache.set(key, val);
+    }
+    return val;
+}
+
+function avatarCacheSet(key: string, dataUrl: string): void {
+    if (renderedAvatarCache.has(key)) {
+        renderedAvatarCache.delete(key);
+    } else if (renderedAvatarCache.size >= MAX_RENDERED_AVATAR_CACHE) {
+        const oldestKey = renderedAvatarCache.keys().next().value;
+        if (oldestKey !== undefined) renderedAvatarCache.delete(oldestKey);
+    }
+    renderedAvatarCache.set(key, dataUrl);
+}
 
 /**
  * Encodes a trait index map into a compact ~28-byte URL (`/unicorn.png?t=0.1.2.1.0.1.1`)
@@ -84,20 +107,22 @@ export function getTraitLayerPaths(traits: Record<string, number>): string[] {
  */
 export async function renderTransparentAvatar(
     traits: Record<string, number>,
-    size = 256,
+    size = 128,
     needBlob = false
 ): Promise<{ dataUrl: string; blob: Blob | null }> {
     if (typeof window === 'undefined') {
         return { dataUrl: '/unicorn.png', blob: null };
     }
 
-    const compactKey = `${encodeAvatarTraitsUrl(traits)}@${size}`;
+    const bareKey = encodeAvatarTraitsUrl(traits);
+    // Unify all UI/Chatbox/World displays on a single bare key @ 128px; render 256px uncached only for Blob uploads
+    const renderSize = needBlob ? size : 128;
     if (!needBlob) {
-        const cached = renderedAvatarCache.get(compactKey);
+        const cached = avatarCacheGet(bareKey);
         if (cached) {
             return { dataUrl: cached, blob: null };
         }
-        const inflight = pendingRenderPromises.get(compactKey);
+        const inflight = pendingRenderPromises.get(bareKey);
         if (inflight) {
             return inflight;
         }
@@ -105,40 +130,46 @@ export async function renderTransparentAvatar(
 
     const renderJob = (async () => {
         const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-            return { dataUrl: '/unicorn.png', blob: null };
-        }
-
-        ctx.clearRect(0, 0, size, size);
-        const imagePathsToLoad = getTraitLayerPaths(traits);
-        const images = await Promise.all(imagePathsToLoad.map((src) => getCachedTraitImage(src)));
-
-        images.forEach((img) => {
-            if (img) {
-                ctx.drawImage(img, 0, 0, size, size);
+        canvas.width = renderSize;
+        canvas.height = renderSize;
+        try {
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+                return { dataUrl: '/unicorn.png', blob: null };
             }
-        });
 
-        const dataUrl = canvas.toDataURL('image/png');
-        renderedAvatarCache.set(compactKey, dataUrl);
-        // Also cache under size 256/128 alias if default
-        renderedAvatarCache.set(encodeAvatarTraitsUrl(traits), dataUrl);
+            ctx.clearRect(0, 0, renderSize, renderSize);
+            const imagePathsToLoad = getTraitLayerPaths(traits);
+            const images = await Promise.all(imagePathsToLoad.map((src) => getCachedTraitImage(src)));
 
-        const blob = needBlob
-            ? await new Promise<Blob | null>((resolve) =>
-                  canvas.toBlob((b) => resolve(b), 'image/png')
-              )
-            : null;
+            images.forEach((img) => {
+                if (img) {
+                    ctx.drawImage(img, 0, 0, renderSize, renderSize);
+                }
+            });
 
-        return { dataUrl, blob };
+            const dataUrl = canvas.toDataURL('image/png');
+            if (!needBlob) {
+                avatarCacheSet(bareKey, dataUrl);
+            }
+
+            const blob = needBlob
+                ? await new Promise<Blob | null>((resolve) =>
+                      canvas.toBlob((b) => resolve(b), 'image/png')
+                  )
+                : null;
+
+            return { dataUrl, blob };
+        } finally {
+            // Release backing store strictly AFTER async canvas.toBlob() finishes!
+            canvas.width = 0;
+            canvas.height = 0;
+        }
     })();
 
     if (!needBlob) {
-        pendingRenderPromises.set(compactKey, renderJob);
-        renderJob.finally(() => pendingRenderPromises.delete(compactKey));
+        pendingRenderPromises.set(bareKey, renderJob);
+        renderJob.finally(() => pendingRenderPromises.delete(bareKey));
     }
 
     return renderJob;
@@ -162,7 +193,7 @@ export function resolveClientAvatarSrc(
 
     if (decoded) {
         const key = encodeAvatarTraitsUrl(decoded);
-        const cached = renderedAvatarCache.get(key) || renderedAvatarCache.get(`${key}@256`);
+        const cached = avatarCacheGet(key);
         if (cached) return cached;
 
         renderTransparentAvatar(decoded, 128, false).then(({ dataUrl }) => {
@@ -192,7 +223,7 @@ export function hydrateTraitAvatar(node: HTMLImageElement, initialUrl?: string |
         }
         const decoded = decodeAvatarTraitsUrl(url) || getDefaultAvatarTraits();
         const key = encodeAvatarTraitsUrl(decoded);
-        const cached = renderedAvatarCache.get(key) || renderedAvatarCache.get(`${key}@128`);
+        const cached = avatarCacheGet(key);
         if (cached) {
             node.src = cached;
             return;

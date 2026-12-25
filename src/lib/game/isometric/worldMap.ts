@@ -304,7 +304,6 @@ for (let y = 0; y < CASINO_SIZE; y++) {
             t === TileType.CHECKER_DARK ||
             t === TileType.WATER ||
             t === TileType.DICE_SEAT ||
-            t === TileType.ROULETTE_MAT ||
             t === TileType.FOREST_PORTAL ||
             t === TileType.MUSEUM_PORTAL
         ) {
@@ -1193,30 +1192,15 @@ export function drawRichIsometricTile(
             break;
         }
         case TileType.DICE_SEAT: {
+            // R3: Static interior & seat label baked in StaticFloorCache; pulse border stroke only
             const pulse = 0.72 + 0.28 * Math.sin(timeMs / 240);
-            ctx.fillStyle = '#092b24';
-            ctx.fill();
             ctx.strokeStyle = `rgba(0, 255, 255, ${0.88 * pulse})`;
             ctx.lineWidth = 1.6;
             ctx.stroke();
-
-            const seatDef = CASINO_DICE_SEATS.find((s) => s.tile.x === gx && s.tile.y === gy);
-            const seatLabel = seatDef ? `P${seatDef.seatIndex + 1}` : 'P';
-            ctx.fillStyle = '#00ffff';
-            ctx.beginPath();
-            ctx.ellipse(sx, cy, 12, 6, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = '#002233';
-            ctx.lineWidth = 1;
-            ctx.stroke();
-            ctx.font = 'bold 9px monospace';
-            ctx.fillStyle = '#000000';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(seatLabel, sx, cy + 0.5);
             break;
         }
         case TileType.ROULETTE_MAT: {
+            // Static mat is 100% baked into StaticFloorCache; kept here only as direct-call fallback
             const meta = ROULETTE_MAT_META[`${gx},${gy}`] || { bg: '#0a5c36', icon: '🐸', label: '3x' };
             ctx.fillStyle = meta.bg;
             ctx.fill();
@@ -1233,37 +1217,19 @@ export function drawRichIsometricTile(
             break;
         }
         case TileType.FOREST_PORTAL: {
+            // R3: Static interior & skewed label baked in StaticFloorCache; pulse border stroke only
             const pulse = 0.65 + 0.35 * Math.sin(timeMs / 220);
-            ctx.fillStyle = '#0d3d28';
-            ctx.fill();
             ctx.strokeStyle = `rgba(0, 255, 136, ${0.9 * pulse})`;
             ctx.lineWidth = 2;
             ctx.stroke();
-            ctx.save();
-            ctx.transform(1, 0.5, -1, 0.5, sx, cy);
-            ctx.font = 'bold 8px monospace';
-            ctx.fillStyle = '#a7ffeb';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(gx === 0 ? '← CASINO' : 'PARK →', 0, 0);
-            ctx.restore();
             break;
         }
         case TileType.MUSEUM_PORTAL: {
+            // R3: Static interior & skewed label baked in StaticFloorCache; pulse border stroke only
             const pulse = 0.65 + 0.35 * Math.sin(timeMs / 220);
-            ctx.fillStyle = '#24123b';
-            ctx.fill();
             ctx.strokeStyle = `rgba(255, 215, 0, ${0.92 * pulse})`;
             ctx.lineWidth = 2;
             ctx.stroke();
-            ctx.save();
-            ctx.transform(1, 0.5, -1, 0.5, sx, cy);
-            ctx.font = 'bold 8px monospace';
-            ctx.fillStyle = '#ffe57f';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(gx === 0 ? '← MUSEUM' : 'CASINO →', 0, 0);
-            ctx.restore();
             break;
         }
         default:

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { renderVoxelSculptureToCanvas, type BrickMaterial, type VoxelBrick } from '$lib/game/activities/museumArt';
 	import {
 		RELIEF_SIZE,
@@ -50,8 +50,24 @@
 	let sliceCanvas = $state<HTMLCanvasElement | null>(null);
 	let previewCanvas = $state<HTMLCanvasElement | null>(null);
 	let isDrawing = false;
+	let drawButtonRight = false;
+	let cachedSliceRect: DOMRect | null = null;
+	let lastAppliedCellKey = '';
+	let redrawRafId: number | null = null;
 
 	const compiledVoxels = $derived(compileReliefToVoxels(slices, material));
+
+	function scheduleSliceAndPreview() {
+		if (typeof requestAnimationFrame === 'undefined') {
+			drawSliceAndPreview();
+			return;
+		}
+		if (redrawRafId !== null) return;
+		redrawRafId = requestAnimationFrame(() => {
+			redrawRafId = null;
+			drawSliceAndPreview();
+		});
+	}
 
 	function pushHistory() {
 		history.push(cloneReliefSlices(slices));
@@ -129,23 +145,29 @@
 
 	$effect(() => {
 		slices; activeSlice; material; mirrorX; onionSkin; previewRot;
-		drawSliceAndPreview();
+		scheduleSliceAndPreview();
 	});
 
 	function cellAt(e: PointerEvent): { col: number; row: number } | null {
 		if (!sliceCanvas) return null;
-		const rect = sliceCanvas.getBoundingClientRect();
+		const rect = cachedSliceRect ?? sliceCanvas.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return null;
 		const col = Math.floor(((e.clientX - rect.left) / rect.width) * RELIEF_SIZE);
 		const row = Math.floor(((e.clientY - rect.top) / rect.height) * RELIEF_SIZE);
 		if (col < 0 || col >= RELIEF_SIZE || row < 0 || row >= RELIEF_SIZE) return null;
 		return { col, row };
 	}
 
-	function applyAt(e: PointerEvent) {
+	function applyAt(e: PointerEvent, force = false) {
 		const cell = cellAt(e);
 		if (!cell) return;
-		const remove = eraseMode || e.button === 2;
-		slices = setReliefCell(slices, activeSlice, cell.col, cell.row, remove ? null : color, mirrorX);
+		const remove = eraseMode || drawButtonRight || e.button === 2 || (e.buttons & 2) !== 0;
+		const targetVal = remove ? null : color;
+		// R7: Same-cell guard prevents redundant slice clones & 3D preview renders during pointer drag
+		const cellKey = `${activeSlice}:${cell.col},${cell.row}:${targetVal ?? ''}:${mirrorX ? 1 : 0}`;
+		if (!force && cellKey === lastAppliedCellKey) return;
+		lastAppliedCellKey = cellKey;
+		slices = setReliefCell(slices, activeSlice, cell.col, cell.row, targetVal, mirrorX);
 		onChange?.();
 	}
 
@@ -217,6 +239,13 @@
 		}
 		drawSliceAndPreview();
 	});
+
+	onDestroy(() => {
+		if (redrawRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+			cancelAnimationFrame(redrawRafId);
+			redrawRafId = null;
+		}
+	});
 </script>
 
 <div class="rl-editor">
@@ -265,10 +294,17 @@
 				height={GRID_PX}
 				class="rl-canvas"
 				oncontextmenu={(e) => e.preventDefault()}
-				onpointerdown={(e) => { pushHistory(); isDrawing = true; applyAt(e); }}
+				onpointerdown={(e) => {
+					pushHistory();
+					isDrawing = true;
+					drawButtonRight = e.button === 2;
+					cachedSliceRect = sliceCanvas?.getBoundingClientRect() ?? null;
+					lastAppliedCellKey = '';
+					applyAt(e, true);
+				}}
 				onpointermove={(e) => { if (isDrawing) applyAt(e); }}
-				onpointerup={() => (isDrawing = false)}
-				onpointerleave={() => (isDrawing = false)}
+				onpointerup={() => { isDrawing = false; drawButtonRight = false; cachedSliceRect = null; lastAppliedCellKey = ''; }}
+				onpointerleave={() => { isDrawing = false; drawButtonRight = false; cachedSliceRect = null; lastAppliedCellKey = ''; }}
 			></canvas>
 		</div>
 

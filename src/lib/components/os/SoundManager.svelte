@@ -1,5 +1,7 @@
 <script lang="ts">
     import { onMount } from "svelte";
+    import { get } from "svelte/store";
+    import { isBooting } from "$lib/stores/os";
     import {
         playHover,
         playClick,
@@ -26,6 +28,7 @@
         };
 
         const handleMouseOver = (e: MouseEvent) => {
+            if (get(isBooting)) return;
             // Suppress synthetic mouseover triggered immediately after mobile taps
             if (Date.now() - lastTouchTs < 700) return;
             const rawTarget = e.target as HTMLElement | null;
@@ -47,6 +50,7 @@
         };
 
         const handleMouseDown = (e: MouseEvent) => {
+            if (get(isBooting)) return;
             const rawTarget = e.target as HTMLElement | null;
             if (!rawTarget || rawTarget.closest?.('[data-sfx="none"]')) return;
 
@@ -88,6 +92,7 @@
         };
 
         const handleInput = (e: Event) => {
+            if (get(isBooting)) return;
             const rawTarget = e.target as HTMLElement | null;
             if (rawTarget?.closest?.('[data-sfx="none"]')) return;
             if (rawTarget?.tagName === "INPUT" && (rawTarget as HTMLInputElement).type === "range") {
@@ -96,6 +101,7 @@
         };
 
         const handleChange = (e: Event) => {
+            if (get(isBooting)) return;
             const rawTarget = e.target as HTMLElement | null;
             if (!rawTarget || rawTarget.closest?.('[data-sfx="none"]')) return;
             if (rawTarget.tagName === "INPUT" && (rawTarget as HTMLInputElement).type === "checkbox") {
@@ -106,6 +112,7 @@
         };
 
         const handleDoubleClick = (e: MouseEvent) => {
+            if (get(isBooting)) return;
             const rawTarget = e.target as HTMLElement | null;
             if (rawTarget?.closest?.('[data-sfx="none"]')) return;
             const target = rawTarget?.closest(interactiveSelectors);

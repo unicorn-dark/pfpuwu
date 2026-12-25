@@ -245,15 +245,37 @@ export const GET: RequestHandler = async ({ url, cookies, request, setHeaders })
         });
 
         if (createErr || !newUser?.user) {
-            const { data: userList } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-            const matched = userList?.users?.find(
-                (u) => u.email === syntheticEmail || u.user_metadata?.provider_id === xUserId
-            );
-            if (!matched) {
+            // B10-sql: O(1) indexed auth.users lookup RPC (works beyond 1,000 users!)
+            let resolvedUid: string | null = null;
+            try {
+                const { data: rpcUid, error: rpcErr } = await supabaseAdmin.rpc(
+                    'lookup_auth_user_by_email',
+                    {
+                        p_email: syntheticEmail,
+                        p_provider_id: xUserId
+                    }
+                );
+                if (!rpcErr && typeof rpcUid === 'string' && rpcUid.length > 0) {
+                    resolvedUid = rpcUid;
+                }
+            } catch {}
+
+            if (!resolvedUid) {
+                const { data: userList } = await supabaseAdmin.auth.admin.listUsers({
+                    page: 1,
+                    perPage: 1000
+                });
+                const matched = userList?.users?.find(
+                    (u) => u.email === syntheticEmail || u.user_metadata?.provider_id === xUserId
+                );
+                resolvedUid = matched?.id ?? null;
+            }
+
+            if (!resolvedUid) {
                 console.error('Error creating user in Supabase:', createErr);
                 throw redirect(302, '/?auth_error=Failed+to+create+user+record');
             }
-            authUserId = matched.id;
+            authUserId = resolvedUid;
         } else {
             authUserId = newUser.user.id;
         }

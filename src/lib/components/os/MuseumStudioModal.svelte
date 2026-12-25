@@ -77,6 +77,58 @@
 	let pixelEditor = $state<PixelCanvasEditor | null>(null);
 	let reliefEditor = $state<ReliefSculptEditor | null>(null);
 
+	// R9: Lazy rAF-paced 3D voxel thumbnail renderer for legacy artworks lacking a Storage URL
+	type VoxelThumbTask = { canvas: HTMLCanvasElement; art: ArtworkItem };
+	let voxelThumbQueue: VoxelThumbTask[] = [];
+	let voxelThumbRafId: number | null = null;
+
+	function drainVoxelThumbQueue() {
+		voxelThumbRafId = null;
+		let budget = 2;
+		while (budget > 0 && voxelThumbQueue.length > 0) {
+			const task = voxelThumbQueue.shift()!;
+			if (!task.canvas.isConnected) continue;
+			const voxels = task.art.voxels;
+			if (!voxels?.length) continue;
+			const ctx = task.canvas.getContext('2d');
+			if (!ctx) continue;
+			renderVoxelSculptureToCanvas(
+				ctx,
+				task.canvas.width,
+				task.canvas.height,
+				voxels,
+				{ rotation: 0, zoom: 1.0, showBaseplate: true, bgColor: '#101426' },
+				false
+			);
+			budget--;
+		}
+		if (voxelThumbQueue.length > 0 && typeof requestAnimationFrame !== 'undefined') {
+			voxelThumbRafId = requestAnimationFrame(drainVoxelThumbQueue);
+		}
+	}
+
+	function scheduleVoxelThumb(canvas: HTMLCanvasElement, art: ArtworkItem) {
+		voxelThumbQueue = voxelThumbQueue.filter((t) => t.canvas !== canvas);
+		voxelThumbQueue.push({ canvas, art });
+		if (voxelThumbRafId === null && typeof requestAnimationFrame !== 'undefined') {
+			voxelThumbRafId = requestAnimationFrame(drainVoxelThumbQueue);
+		}
+	}
+
+	function renderLazyVoxelThumb(node: HTMLCanvasElement, art: ArtworkItem) {
+		scheduleVoxelThumb(node, art);
+		return {
+			update(nextArt: ArtworkItem) {
+				scheduleVoxelThumb(node, nextArt);
+			},
+			destroy() {
+				voxelThumbQueue = voxelThumbQueue.filter((t) => t.canvas !== node);
+				node.width = 0;
+				node.height = 0;
+			}
+		};
+	}
+
 	const isCurator = $derived(isMuseumCuratorAdmin(myUsername));
 	const cleanMe = $derived(cleanMuseumUsername(myUsername));
 	const myVaultEntries = $derived(getMyPersonalArtworks(myUsername, museumState));
@@ -215,6 +267,11 @@
 
 	onDestroy(() => {
 		window.removeEventListener('keydown', handleKeyDown);
+		if (voxelThumbRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+			cancelAnimationFrame(voxelThumbRafId);
+			voxelThumbRafId = null;
+		}
+		voxelThumbQueue = [];
 	});
 </script>
 
@@ -340,7 +397,11 @@
 					<div class="vault-grid">
 						{#each myVaultEntries as entry (entry.artwork.id)}
 							<div class="v-card">
-								<img src={entry.artwork.imageDataUrl || '/unicorn.png'} alt={entry.artwork.title} class="v-thumb" />
+								{#if entry.artwork.artType === '3d' && !entry.artwork.imageDataUrl && entry.artwork.voxels?.length}
+									<canvas width={140} height={140} class="v-thumb" use:renderLazyVoxelThumb={entry.artwork}></canvas>
+								{:else}
+									<img src={entry.artwork.imageDataUrl || '/unicorn.png'} alt={entry.artwork.title} class="v-thumb" />
+								{/if}
 								<div class="v-title">{entry.artwork.title}</div>
 								<div class="v-badge">
 									{#if entry.activeSpotNumber}🏛️ Spot #{entry.activeSpotNumber}{:else if entry.inPendingQueue}⏳ Pending{:else}💾 Draft{/if}
@@ -362,7 +423,11 @@
 					<div class="queue-list">
 						{#each museumState.pendingQueue as q (q.id)}
 							<div class="q-row">
-								<img src={q.imageDataUrl || '/unicorn.png'} alt={q.title} class="q-thumb" />
+								{#if q.artType === '3d' && !q.imageDataUrl && q.voxels?.length}
+									<canvas width={140} height={140} class="q-thumb" use:renderLazyVoxelThumb={q}></canvas>
+								{:else}
+									<img src={q.imageDataUrl || '/unicorn.png'} alt={q.title} class="q-thumb" />
+								{/if}
 								<div class="q-info">
 									<strong>{q.title}</strong>
 									<small>@{q.artistUsername} · {q.artType.toUpperCase()}</small>

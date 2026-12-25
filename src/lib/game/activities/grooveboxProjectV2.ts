@@ -25,6 +25,7 @@ import {
 	type GrooveboxKitId,
 	type GrooveboxPattern,
 	type GrooveboxScaleId,
+	type GrooveboxSnap2Input,
 	type GrooveboxWireSnap2,
 	type MelodicStep
 } from './grooveboxModel';
@@ -480,6 +481,124 @@ export function projectV2ToSnap2(
 			number
 		]
 	});
+}
+
+/**
+ * Reconstructs a playable GrooveboxProjectV2 from a decoded `gb_snap2` wire frame,
+ * preserving full V2 audio (chords, 8 knobs, per-track vol/pan/dubSend/revSend/mute, 60–200 BPM).
+ */
+export function snap2ToProjectV2(
+	decoded: GrooveboxSnap2Input,
+	prevProj?: GrooveboxProjectV2 | null
+): GrooveboxProjectV2 {
+	const safeBank = Math.max(
+		0,
+		Math.min(GROOVEBOX_V2_MAX_PATTERNS - 1, Math.round(decoded.bankIndex || 0))
+	);
+	const base = prevProj ? cloneProjectV2(prevProj) : defaultFactoryProjectV2('berlin_acid');
+
+	while (base.patterns.length <= safeBank) {
+		const idx = base.patterns.length;
+		base.patterns.push(
+			createEmptyPatternV2(GROOVEBOX_PATTERN_LABELS[idx] ?? `P${idx + 1}`, `p_live_${idx}`)
+		);
+	}
+
+	const drumVel = (v: DrumStepVal): DrumStepV2 => ({
+		v,
+		vel: v === 2 ? 120 : 96,
+		prob: 100,
+		ratchet: 1
+	});
+
+	const pat: PatternV2 = {
+		id: base.patterns[safeBank]?.id || `p_live_${safeBank}`,
+		name: sanitizeTitle(decoded.name || GROOVEBOX_PATTERN_LABELS[safeBank] || 'A', 'A', 20),
+		octaveOffset: decoded.octaveOffset === -1 || decoded.octaveOffset === 1 ? decoded.octaveOffset : 0,
+		drums: {
+			bd: decoded.drums.bd.map(drumVel),
+			sd: decoded.drums.sd.map(drumVel),
+			hh: decoded.drums.hh.map(drumVel),
+			cp: decoded.drums.cp.map(drumVel)
+		},
+		bass: decoded.bass.map((s) => ({
+			on: s.on,
+			degree: s.degree,
+			accent: s.accent,
+			slide: s.slide,
+			vel: s.accent ? 120 : 96,
+			prob: 100,
+			ratchet: 1,
+			gate: 1
+		})),
+		lead: decoded.lead.map((s) => ({
+			on: s.on,
+			degree: s.degree,
+			accent: s.accent,
+			slide: s.slide,
+			vel: s.accent ? 120 : 96,
+			prob: 100,
+			ratchet: 1,
+			gate: 1
+		})),
+		chord: decoded.chord.map((s) => ({
+			on: s.on,
+			degree: s.degree,
+			accent: s.accent,
+			slide: s.slide,
+			vel: s.accent ? 116 : 92,
+			prob: 100,
+			ratchet: 1,
+			gate: 1
+		}))
+	};
+
+	const nextPatterns = base.patterns.map((p, idx) => (idx === safeBank ? pat : p));
+	const mix = { ...base.mix };
+	for (let i = 0; i < GROOVEBOX_V2_TRACKS.length; i++) {
+		const tr = GROOVEBOX_V2_TRACKS[i];
+		const isMuted = Boolean((decoded.muteMask >> i) & 1);
+		mix[tr] = {
+			...mix[tr],
+			vol: decoded.trackVol?.[i] ?? mix[tr].vol,
+			pan: decoded.trackPan?.[i] ?? mix[tr].pan,
+			dubSend: decoded.dubSend?.[i] ?? mix[tr].dubSend,
+			revSend: decoded.revSend?.[i] ?? mix[tr].revSend,
+			mute: isMuted,
+			solo: false
+		};
+	}
+
+	return {
+		...base,
+		title: sanitizeTitle(decoded.name || base.title, 'PO-98 Live', 40),
+		bpm: Math.max(GROOVEBOX_V2_MIN_BPM, Math.min(GROOVEBOX_V2_MAX_BPM, Math.round(decoded.bpm))),
+		kit: decoded.kit,
+		scaleId: decoded.scaleId,
+		knobs: {
+			cutoff: decoded.knobs[0] ?? base.knobs.cutoff,
+			reso: decoded.knobs[1] ?? base.knobs.reso,
+			decay: decoded.knobs[2] ?? base.knobs.decay,
+			swing: decoded.knobs[3] ?? base.knobs.swing,
+			sidechain: decoded.knobs[4] ?? base.knobs.sidechain,
+			drive: decoded.knobs[5] ?? base.knobs.drive,
+			tilt: decoded.knobs[6] ?? base.knobs.tilt,
+			revDecay: decoded.knobs[7] ?? base.knobs.revDecay
+		},
+		mix,
+		patterns: nextPatterns,
+		activeEditIdx: safeBank,
+		updatedAt: Date.now()
+	};
+}
+
+/**
+ * Lightweight V1 display snapshot derived from `gb_snap2` for ClubDeckModal / PocketSynthDock.
+ */
+export function snap2ToV1DisplayPattern(decoded: GrooveboxSnap2Input): GrooveboxPattern {
+	const proj = snap2ToProjectV2(decoded);
+	const idx = Math.max(0, Math.min(proj.patterns.length - 1, decoded.bankIndex || 0));
+	return projectV2ToV1Snapshot(proj, idx, idx, 'A');
 }
 
 function sanitizeDrumStep(raw: unknown): DrumStepV2 {

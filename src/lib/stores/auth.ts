@@ -43,6 +43,9 @@ export const hasAvatarChosen = derived(
 
 const LOCAL_PROFILE_STORAGE_KEY = 'pfpuwu_user_profile_v2';
 
+let authInitialized = false;
+let inFlightProfileSync: { userId: string; promise: Promise<void> } | null = null;
+
 /**
  * Strips any ring or background keys from a traits object so only valid transparent character layers remain
  */
@@ -58,6 +61,55 @@ export function sanitizeAvatarTraits(rawTraits?: Record<string, any>): Record<st
 }
 
 /**
+ * Serializes a compact (~300 B) profile for localStorage without ever storing 35–60 KB base64 PNGs.
+ */
+export function serializeCompactLocalProfile(profile: UserProfile): UserProfile {
+    const cleanTraits = sanitizeAvatarTraits(profile.avatar_traits);
+    const hasTraits = Object.keys(cleanTraits).length > 0;
+    const compactAvatarUrl = hasTraits
+        ? encodeAvatarTraitsUrl(cleanTraits)
+        : profile.avatar_url && !profile.avatar_url.startsWith('data:image/')
+          ? profile.avatar_url
+          : '/unicorn.png';
+    return {
+        id: profile.id,
+        x_user_id: profile.x_user_id,
+        x_username: profile.x_username,
+        x_display_name: profile.x_display_name,
+        avatar_url: compactAvatarUrl,
+        avatar_traits: cleanTraits,
+        updated_at: profile.updated_at
+    };
+}
+
+/**
+ * Persists compact profile JSON inside an isolated try/catch so QuotaExceededError or
+ * Safari Private Mode never interrupts auth hydration or wipes user traits.
+ */
+export function persistLocalProfileSafely(
+    profile: UserProfile,
+    storage: Pick<Storage, 'setItem'> | null = typeof window !== 'undefined' ? window.localStorage : null
+): boolean {
+    if (!storage) return false;
+    try {
+        storage.setItem(
+            LOCAL_PROFILE_STORAGE_KEY,
+            JSON.stringify(serializeCompactLocalProfile(profile))
+        );
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function removeLocalProfileSafely() {
+    if (typeof window === 'undefined') return;
+    try {
+        localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
+    } catch {}
+}
+
+/**
  * Ensures a profile in client memory has its 100% transparent character PNG rendered from traits
  */
 async function enforceCleanTransparentProfile(profile: UserProfile): Promise<UserProfile> {
@@ -69,12 +121,13 @@ async function enforceCleanTransparentProfile(profile: UserProfile): Promise<Use
         }
     }
     const hasTraits = Object.keys(cleanTraits).length > 0;
+    const alreadyRenderedDataUrl = Boolean(profile.avatar_url?.startsWith('data:image/'));
     const needsRender =
         !profile.avatar_url ||
         profile.avatar_url === '/unicorn.png' ||
         profile.avatar_url.includes('twimg.com') ||
         profile.avatar_url.includes('?t=') ||
-        hasTraits;
+        (!alreadyRenderedDataUrl && hasTraits);
 
     if (needsRender) {
         const traitsToRender = hasTraits ? cleanTraits : getDefaultAvatarTraits();
@@ -127,6 +180,8 @@ async function notifyAuthPopupParentIfApplicable(profile: UserProfile | null) {
  */
 export async function initAuth() {
     if (typeof window === 'undefined') return;
+    if (authInitialized) return;
+    authInitialized = true;
     authLoading.set(true);
 
     // Listen for popup completion messages or localStorage sync from popup window
@@ -147,7 +202,7 @@ export async function initAuth() {
             }
             const clean = await enforceCleanTransparentProfile(ev.data.profile as UserProfile);
             userProfile.set(clean);
-            localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(clean));
+            persistLocalProfileSafely(clean);
             authError.set('');
             oauth2VerifiedProof.set('');
             showAuthModal.set(false);
@@ -191,8 +246,11 @@ export async function initAuth() {
             window.history.replaceState({}, '', cleanUrl);
         }
 
-        // 1. Check cached profile first for instant UI hydration
-        const cached = localStorage.getItem(LOCAL_PROFILE_STORAGE_KEY);
+        // 1. Check cached compact profile first for instant UI hydration
+        let cached: string | null = null;
+        try {
+            cached = localStorage.getItem(LOCAL_PROFILE_STORAGE_KEY);
+        } catch {}
         if (cached) {
             try {
                 const parsed = JSON.parse(cached) as UserProfile;
@@ -201,40 +259,53 @@ export async function initAuth() {
             } catch {}
         }
 
-        // 2. Check Supabase Auth session
-        let {
-            data: { session }
-        } = await supabase.auth.getSession();
-        if (!session?.user) {
-            try {
-                const { data: refreshed } = await supabase.auth.refreshSession();
-                if (refreshed?.session?.user) {
-                    session = refreshed.session;
-                }
-            } catch {}
-        }
-        if (session?.user) {
-            await syncSupabaseUserProfile(session.user);
-            authError.set('');
-            await notifyAuthPopupParentIfApplicable(get(userProfile));
-        } else {
-            // Clear ghost cached profile if no real Supabase Auth session exists
-            userProfile.set(null);
-            localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
-        }
+        // 2. Subscribe to auth changes (handles INITIAL_SESSION + OAuth/token updates single-flight!)
+        let initialSettled = false;
+        let resolveInitial!: () => void;
+        const initialReady = new Promise<void>((resolve) => {
+            resolveInitial = resolve;
+        });
 
-        // 3. Listen for OAuth redirects / auth changes
-        supabase.auth.onAuthStateChange(async (_event, session) => {
+        supabase.auth.onAuthStateChange(async (event, session) => {
+            try {
+                if (session?.user) {
+                    await syncSupabaseUserProfile(session.user);
+                    authError.set('');
+                    if (event === 'SIGNED_IN') {
+                        showAuthModal.set(false);
+                    }
+                    await notifyAuthPopupParentIfApplicable(get(userProfile));
+                } else if (event === 'INITIAL_SESSION' || event === 'SIGNED_OUT') {
+                    // No session on boot (never fire anonymous refreshSession() RTT) or explicit sign-out
+                    userProfile.set(null);
+                    removeLocalProfileSafely();
+                }
+            } finally {
+                if (event === 'INITIAL_SESSION' && !initialSettled) {
+                    initialSettled = true;
+                    resolveInitial();
+                }
+            }
+        });
+
+        // Safety fallback in case INITIAL_SESSION never fires promptly
+        await Promise.race([
+            initialReady,
+            new Promise<void>((resolve) => setTimeout(resolve, 1500))
+        ]);
+        if (!initialSettled) {
+            const {
+                data: { session }
+            } = await supabase.auth.getSession();
             if (session?.user) {
                 await syncSupabaseUserProfile(session.user);
                 authError.set('');
-                showAuthModal.set(false);
                 await notifyAuthPopupParentIfApplicable(get(userProfile));
-            } else if (_event === 'SIGNED_OUT') {
+            } else {
                 userProfile.set(null);
-                localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
+                removeLocalProfileSafely();
             }
-        });
+        }
     } catch (err) {
         console.warn('Auth initialization warning:', err);
     } finally {
@@ -242,90 +313,107 @@ export async function initAuth() {
     }
 }
 
-async function syncSupabaseUserProfile(user: any) {
-    const meta = user.user_metadata || {};
-    const rawUsername =
-        meta.user_name ||
-        meta.preferred_username ||
-        meta.screen_name ||
-        user.email?.split('@')[0] ||
-        `uwu_${user.id.slice(0, 6)}`;
-    const cleanUsername = rawUsername.replace(/^@/, '').toLowerCase();
-    const displayName = meta.full_name || meta.name || cleanUsername;
+async function syncSupabaseUserProfile(user: any): Promise<void> {
+    if (!user?.id) return;
+    // Deduplicate overlapping INITIAL_SESSION / SIGNED_IN / fallback syncs for the same user
+    if (inFlightProfileSync && inFlightProfileSync.userId === user.id) {
+        return inFlightProfileSync.promise;
+    }
 
-    try {
-        const { data: existing } = await supabase
-            .from('profiles')
-            .select('id, x_user_id, x_username, x_display_name, avatar_url, avatar_traits, updated_at')
-            .eq('id', user.id)
-            .maybeSingle();
+    const work = (async () => {
+        const meta = user.user_metadata || {};
+        const rawUsername =
+            meta.user_name ||
+            meta.preferred_username ||
+            meta.screen_name ||
+            user.email?.split('@')[0] ||
+            `uwu_${user.id.slice(0, 6)}`;
+        const cleanUsername = rawUsername.replace(/^@/, '').toLowerCase();
+        const displayName = meta.full_name || meta.name || cleanUsername;
 
-        if (existing) {
-            let profile = existing as UserProfile;
-            const cleanTraits = sanitizeAvatarTraits(profile.avatar_traits);
-            const expectedCompactUrl = encodeAvatarTraitsUrl(cleanTraits);
-            const needsDbCompactSync =
-                profile.avatar_url?.includes('twimg.com') ||
-                profile.avatar_url?.startsWith('data:image/') ||
-                (Object.keys(cleanTraits).length > 0 && profile.avatar_url !== expectedCompactUrl);
+        try {
+            const { data: existing } = await supabase
+                .from('profiles')
+                .select('id, x_user_id, x_username, x_display_name, avatar_url, avatar_traits, updated_at')
+                .eq('id', user.id)
+                .maybeSingle();
 
-            // Keep Supabase DB `avatar_url` strictly synced to the compact 28-byte trait URL
-            if (needsDbCompactSync) {
-                await supabase
-                    .from('profiles')
-                    .update({
-                        avatar_url: expectedCompactUrl,
-                        avatar_traits: cleanTraits,
-                        updated_at: new Date().toISOString()
-                    })
-                    .eq('id', user.id);
-                profile.avatar_url = expectedCompactUrl;
+            if (existing) {
+                let profile = existing as UserProfile;
+                const cleanTraits = sanitizeAvatarTraits(profile.avatar_traits);
+                const expectedCompactUrl = encodeAvatarTraitsUrl(cleanTraits);
+                const needsDbCompactSync =
+                    profile.avatar_url?.includes('twimg.com') ||
+                    profile.avatar_url?.startsWith('data:image/') ||
+                    (Object.keys(cleanTraits).length > 0 && profile.avatar_url !== expectedCompactUrl);
+
+                // Keep Supabase DB `avatar_url` strictly synced to the compact 28-byte trait URL
+                if (needsDbCompactSync) {
+                    await supabase
+                        .from('profiles')
+                        .update({
+                            avatar_url: expectedCompactUrl,
+                            avatar_traits: cleanTraits,
+                            updated_at: new Date().toISOString()
+                        })
+                        .eq('id', user.id);
+                    profile.avatar_url = expectedCompactUrl;
+                }
+
+                profile = await enforceCleanTransparentProfile(profile);
+                userProfile.set(profile);
+                persistLocalProfileSafely(profile);
+
+                if (!profile.avatar_traits || Object.keys(profile.avatar_traits).length === 0) {
+                    showAvatarCustomizer.set(true);
+                }
+                return;
             }
 
-            profile = await enforceCleanTransparentProfile(profile);
-            userProfile.set(profile);
-            localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(profile));
+            const newProfile: UserProfile = {
+                id: user.id,
+                x_user_id: meta.provider_id || meta.sub || user.id,
+                x_username: cleanUsername,
+                x_display_name: displayName,
+                avatar_url: '/unicorn.png',
+                avatar_traits: {},
+                updated_at: new Date().toISOString()
+            };
 
-            if (!profile.avatar_traits || Object.keys(profile.avatar_traits).length === 0) {
-                showAvatarCustomizer.set(true);
-            }
-            return;
+            const { data: inserted, error } = await supabase
+                .from('profiles')
+                .upsert(newProfile)
+                .select('id, x_user_id, x_username, x_display_name, avatar_url, avatar_traits, updated_at')
+                .single();
+
+            let finalProfile = !error && inserted ? (inserted as UserProfile) : newProfile;
+            finalProfile = await enforceCleanTransparentProfile(finalProfile);
+            userProfile.set(finalProfile);
+            persistLocalProfileSafely(finalProfile);
+
+            showAvatarCustomizer.set(true);
+        } catch {
+            const fallbackProfile: UserProfile = {
+                id: user.id,
+                x_user_id: user.id,
+                x_username: cleanUsername,
+                x_display_name: displayName,
+                avatar_url: '/unicorn.png',
+                avatar_traits: {}
+            };
+            userProfile.set(fallbackProfile);
+            persistLocalProfileSafely(fallbackProfile);
+            showAvatarCustomizer.set(true);
         }
+    })();
 
-        const newProfile: UserProfile = {
-            id: user.id,
-            x_user_id: meta.provider_id || meta.sub || user.id,
-            x_username: cleanUsername,
-            x_display_name: displayName,
-            avatar_url: '/unicorn.png',
-            avatar_traits: {},
-            updated_at: new Date().toISOString()
-        };
-
-        const { data: inserted, error } = await supabase
-            .from('profiles')
-            .upsert(newProfile)
-            .select('id, x_user_id, x_username, x_display_name, avatar_url, avatar_traits, updated_at')
-            .single();
-
-        let finalProfile = !error && inserted ? (inserted as UserProfile) : newProfile;
-        finalProfile = await enforceCleanTransparentProfile(finalProfile);
-        userProfile.set(finalProfile);
-        localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(finalProfile));
-
-        showAvatarCustomizer.set(true);
-    } catch {
-        const fallbackProfile: UserProfile = {
-            id: user.id,
-            x_user_id: user.id,
-            x_username: cleanUsername,
-            x_display_name: displayName,
-            avatar_url: '/unicorn.png',
-            avatar_traits: {}
-        };
-        userProfile.set(fallbackProfile);
-        localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(fallbackProfile));
-        showAvatarCustomizer.set(true);
+    inFlightProfileSync = { userId: user.id, promise: work };
+    try {
+        await work;
+    } finally {
+        if (inFlightProfileSync?.promise === work) {
+            inFlightProfileSync = null;
+        }
     }
 }
 
@@ -396,7 +484,7 @@ export async function logoutX() {
         await supabase.auth.signOut();
     } catch {}
     userProfile.set(null);
-    localStorage.removeItem(LOCAL_PROFILE_STORAGE_KEY);
+    removeLocalProfileSafely();
 }
 
 /**
@@ -452,7 +540,7 @@ export async function savePersonaAvatar(
     } catch {}
 
     userProfile.set(updatedLocalProfile);
-    localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(updatedLocalProfile));
+    persistLocalProfileSafely(updatedLocalProfile);
     showAvatarCustomizer.set(false);
 
     try {
@@ -483,11 +571,7 @@ export async function updateUserDisplayName(newDisplayName: string): Promise<boo
     };
 
     userProfile.set(updatedProfile);
-    if (typeof window !== 'undefined') {
-        try {
-            localStorage.setItem(LOCAL_PROFILE_STORAGE_KEY, JSON.stringify(updatedProfile));
-        } catch {}
-    }
+    persistLocalProfileSafely(updatedProfile);
 
     try {
         await supabase

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import {
     createEmptyCabinetBoards,
     isAuthenticatedWorldUser,
@@ -11,6 +12,11 @@ import {
 } from '$lib/game/economy/worldEconomy';
 import { toCompactAvatarUrl } from '$lib/utils/avatar';
 import * as twitterOAuth from '$lib/server/twitterOAuth';
+import {
+    clearJwksCacheForTest,
+    primeJwksCacheForTest,
+    verifySupabaseJwtLocally
+} from '$lib/server/supabaseJwt';
 
 describe('auth & economy security invariants', () => {
     it('rejects dev, anon, guest, and visitor IDs', () => {
@@ -115,5 +121,77 @@ describe('auth & economy security invariants', () => {
 
         const patched = patchCabinetBoardAvatar(merged, '@Bob', '/unicorn.png?t=5.4.3');
         expect(patched.daily.snake[0].avatar_url).toBe('/unicorn.png?t=5.4.3');
+    });
+
+    it('[B8-sql] verifies valid ES256 Supabase JWTs locally and rejects expired/wrong-iss/tampered tokens', async () => {
+        clearJwksCacheForTest();
+        const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        const jwksUrl = 'https://unit.supabase.co/auth/v1/.well-known/jwks.json';
+        primeJwksCacheForTest(jwksUrl, [{ kid: 'k1', key: publicKey, alg: 'ES256' }]);
+
+        const signJwt = (payloadObj: Record<string, unknown>) => {
+            const h = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: 'k1' })).toString('base64url');
+            const p = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+            const s = sign('sha256', Buffer.from(`${h}.${p}`), {
+                key: privateKey,
+                dsaEncoding: 'ieee-p1363'
+            }).toString('base64url');
+            return `${h}.${p}.${s}`;
+        };
+
+        const uid = '550e8400-e29b-41d4-a716-446655440000';
+        const nowSec = 2_000_000_000;
+        const valid = signJwt({
+            sub: uid,
+            iss: 'https://unit.supabase.co/auth/v1',
+            aud: 'authenticated',
+            exp: nowSec + 600
+        });
+        expect(
+            await verifySupabaseJwtLocally(valid, {
+                supabaseUrl: 'https://unit.supabase.co',
+                jwksUrl,
+                nowSec
+            })
+        ).toEqual({ userId: uid });
+
+        // Expired
+        const expired = signJwt({
+            sub: uid,
+            iss: 'https://unit.supabase.co/auth/v1',
+            aud: 'authenticated',
+            exp: nowSec - 1
+        });
+        expect(
+            await verifySupabaseJwtLocally(expired, {
+                supabaseUrl: 'https://unit.supabase.co',
+                jwksUrl,
+                nowSec
+            })
+        ).toBeNull();
+
+        // Wrong issuer
+        const wrongIss = signJwt({
+            sub: uid,
+            iss: 'https://evil.supabase.co/auth/v1',
+            aud: 'authenticated',
+            exp: nowSec + 600
+        });
+        expect(
+            await verifySupabaseJwtLocally(wrongIss, {
+                supabaseUrl: 'https://unit.supabase.co',
+                jwksUrl,
+                nowSec
+            })
+        ).toBeNull();
+
+        // Tampered signature
+        expect(
+            await verifySupabaseJwtLocally(`${valid.slice(0, -4)}AAAA`, {
+                supabaseUrl: 'https://unit.supabase.co',
+                jwksUrl,
+                nowSec
+            })
+        ).toBeNull();
     });
 });

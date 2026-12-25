@@ -6,12 +6,24 @@
  * 3. Coin Rush '98 (C1: Faithful 25s Daily-Seeded Falling Catcher)
  */
 
-export type ArcadeCabinetId = 'snake' | 'breaker' | 'coin';
-export type GhostDir = 'U' | 'D' | 'L' | 'R';
+import {
+    ARCADE_TOKEN_COST,
+    ARCADE_TARGET_PAYOUT,
+    ARCADE_CHAMPION_BONUS,
+    getDailySeedString,
+    getDailyPeriodKey,
+    type ArcadeCabinetId
+} from './arcadeMeta';
 
-export const ARCADE_TOKEN_COST = 100;
-export const ARCADE_TARGET_PAYOUT = 200;
-export const ARCADE_CHAMPION_BONUS = 150;
+export {
+    ARCADE_TOKEN_COST,
+    ARCADE_TARGET_PAYOUT,
+    ARCADE_CHAMPION_BONUS,
+    getDailySeedString,
+    getDailyPeriodKey,
+    type ArcadeCabinetId
+};
+export type GhostDir = 'U' | 'D' | 'L' | 'R';
 
 export const SNAKE_GRID_W = 20;
 export const SNAKE_GRID_H = 14;
@@ -84,14 +96,6 @@ export interface BreakerBrickDef {
     pts: number;
     color: string;
     kind: 'normal' | 'armored' | 'gold' | 'boss';
-}
-
-export function getDailySeedString(nowMs = Date.now()): string {
-    return new Date(nowMs).toISOString().slice(0, 10);
-}
-
-export function getDailyPeriodKey(nowMs = Date.now()): string {
-    return `daily:${getDailySeedString(nowMs)}`;
 }
 
 export function hashSeed(input: string): number {

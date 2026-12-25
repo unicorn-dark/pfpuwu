@@ -13,51 +13,41 @@
 import { supabase } from '$lib/supabaseClient';
 import { toCompactAvatarUrl, encodeAvatarTraitsUrl } from '$lib/utils/avatar';
 import { MUSEUM_PEDESTAL_LOCATIONS, type MuseumPedestalLocation } from '../isometric/stationRegistry';
+import {
+    MUSEUM_CURATOR_ADMIN,
+    MUSEUM_SPOT_COUNT,
+    MUSEUM_GALLERY_FEE,
+    VOXEL_GRID_SIZE,
+    cleanMuseumUsername,
+    isMuseumCuratorAdmin,
+    createEmptyMuseumState,
+    isValidArtworkItem,
+    type BrickMaterial,
+    type BrickShape,
+    type LegoPieceType,
+    type FrameStyle,
+    type VoxelBrick,
+    type ArtworkItem,
+    type MuseumStateSnapshot
+} from './museumLite';
 
-export const MUSEUM_CURATOR_ADMIN = '0xsha3';
-export const MUSEUM_SPOT_COUNT = 25;
-export const MUSEUM_GALLERY_FEE = 250;
-export const VOXEL_GRID_SIZE = 16;
-
-export type BrickMaterial = 'lego' | 'smooth' | 'neon' | 'glass' | 'gold';
-export type BrickShape = 'block' | 'slope_n' | 'slope_e' | 'slope_s' | 'slope_w' | 'cylinder';
-export type LegoPieceType = '1x1' | '1x2' | '2x2' | '2x4' | 'slope' | 'cylinder';
-export type FrameStyle = 'gold' | 'obsidian' | 'neon' | 'frameless';
-
-export interface VoxelBrick {
-    x: number; // 0..15
-    y: number; // 0..15
-    z: number; // 0..15
-    color: string;
-    material?: BrickMaterial;
-    shape?: BrickShape;
-}
-
-export interface ArtworkItem {
-    id: string;
-    artType: '2d' | '3d';
-    title: string;
-    description?: string;
-    artistId: string;
-    artistUsername: string;
-    artistDisplayName: string;
-    artistAvatarUrl: string;
-    signatureDataUrl?: string | null;
-    frameStyle: FrameStyle;
-    imageDataUrl: string; // High-res 2D canvas PNG or pre-rendered 3D isometric preview PNG
-    voxels?: VoxelBrick[]; // Sparse 3D brick array for 3D IsoLego sculptures
-    gridSize?: number;
-    likes: string[]; // @usernames who applauded
-    submissionStatus?: 'vault' | 'pending_review' | 'exhibited';
-    createdAt: string;
-    updatedAt: string;
-}
-
-export interface MuseumStateSnapshot {
-    spots: Record<number, ArtworkItem>; // spotNumber (1..25) -> ArtworkItem
-    pendingQueue: ArtworkItem[]; // Undecided submissions awaiting @0xsha3 review
-    artworksById: Record<string, ArtworkItem>; // Global artwork vault so no piece is ever lost
-}
+export {
+    MUSEUM_CURATOR_ADMIN,
+    MUSEUM_SPOT_COUNT,
+    MUSEUM_GALLERY_FEE,
+    VOXEL_GRID_SIZE,
+    cleanMuseumUsername,
+    isMuseumCuratorAdmin,
+    createEmptyMuseumState,
+    isValidArtworkItem,
+    type BrickMaterial,
+    type BrickShape,
+    type LegoPieceType,
+    type FrameStyle,
+    type VoxelBrick,
+    type ArtworkItem,
+    type MuseumStateSnapshot
+};
 
 export type MuseumPedestalMeta = MuseumPedestalLocation;
 export { MUSEUM_PEDESTAL_LOCATIONS };
@@ -66,13 +56,8 @@ const LOCAL_MUSEUM_STATE_KEY = 'pfpuwu_world_museum_state_v1';
 const LOCAL_PERSONAL_VAULT_PREFIX = 'pfpuwu_personal_art_vault_v1_';
 export const SUPABASE_MUSEUM_ROW_ID = 'museum_exhibits_v1';
 
-export function cleanMuseumUsername(u?: string | null): string {
-    return (u || '').trim().replace(/^@/, '').toLowerCase();
-}
-
-export function isMuseumCuratorAdmin(username?: string | null): boolean {
-    return cleanMuseumUsername(username) === MUSEUM_CURATOR_ADMIN;
-}
+// R7: Reused 16x16x16 flat occupancy buffer (0 string/Set allocs per 3D render frame)
+const voxelOccupancyGrid = new Uint8Array(4096);
 
 // ============================================================================
 // COLOR SHADING & LEGO PIECE GEOMETRY HELPERS
@@ -892,12 +877,31 @@ export function renderVoxelSculptureToCanvas(
         }
     }
 
-    // Fast lookup set for occupied coordinates (so we only draw studs and hit-test exposed faces)
-    const occupiedSet = new Set<string>();
-    for (const v of voxels) {
-        if (sliceZ !== null && v.z > sliceZ) continue;
-        occupiedSet.add(`${v.x},${v.y},${v.z}`);
+    // R7: Flat Uint8Array(4096) occupancy grid for standard <=16³ sculptures (0 template-string allocs!)
+    const useFlatGrid = gridSize <= 16;
+    const occupiedSet = useFlatGrid ? null : new Set<string>();
+    if (useFlatGrid) {
+        voxelOccupancyGrid.fill(0);
+        for (let i = 0; i < voxels.length; i++) {
+            const v = voxels[i];
+            if (sliceZ !== null && v.z > sliceZ) continue;
+            if (v.x >= 0 && v.x < 16 && v.y >= 0 && v.y < 16 && v.z >= 0 && v.z < 16) {
+                voxelOccupancyGrid[(v.z << 8) | (v.y << 4) | v.x] = 1;
+            }
+        }
+    } else {
+        for (const v of voxels) {
+            if (sliceZ !== null && v.z > sliceZ) continue;
+            occupiedSet!.add(`${v.x},${v.y},${v.z}`);
+        }
     }
+    const isOccupied = (x: number, y: number, z: number): boolean => {
+        if (useFlatGrid) {
+            if (x < 0 || x >= 16 || y < 0 || y >= 16 || z < 0 || z >= 16) return false;
+            return voxelOccupancyGrid[(z << 8) | (y << 4) | x] === 1;
+        }
+        return occupiedSet!.has(`${x},${y},${z}`);
+    };
 
     // Map screen-space normal directions back to world (dx, dy) based on rotation
     const unrotateDelta = (drx: number, dry: number): { dx: number; dy: number } => {
@@ -940,11 +944,11 @@ export function renderVoxelSculptureToCanvas(
 
     for (const item of combined) {
         const { brick, isGhost, rx, ry } = item;
-        const hasAbove = !isGhost && occupiedSet.has(`${brick.x},${brick.y},${brick.z + 1}`);
+        const hasAbove = !isGhost && isOccupied(brick.x, brick.y, brick.z + 1);
         const hasLeftNeighbor =
-            !isGhost && occupiedSet.has(`${brick.x + leftNormal.dx},${brick.y + leftNormal.dy},${brick.z}`);
+            !isGhost && isOccupied(brick.x + leftNormal.dx, brick.y + leftNormal.dy, brick.z);
         const hasRightNeighbor =
-            !isGhost && occupiedSet.has(`${brick.x + rightNormal.dx},${brick.y + rightNormal.dy},${brick.z}`);
+            !isGhost && isOccupied(brick.x + rightNormal.dx, brick.y + rightNormal.dy, brick.z);
 
         // Skip drawing & hit-testing completely buried interior blocks
         if (!isGhost && hasAbove && hasLeftNeighbor && hasRightNeighbor && brick.material !== 'glass') {
@@ -1134,49 +1138,61 @@ export function exportVoxelSculptureDataUrl(
     const c = document.createElement('canvas');
     c.width = size;
     c.height = size;
-    const ctx = c.getContext('2d');
-    if (!ctx) return '';
+    try {
+        const ctx = c.getContext('2d');
+        if (!ctx) return '';
 
-    renderVoxelSculptureToCanvas(
-        ctx,
-        size,
-        size,
-        voxels,
-        {
-            rotation,
-            zoom: 1.15,
-            panY: 16,
-            showBaseplate: false,
-            transparentBg: true
-        },
-        false
-    );
-    return c.toDataURL('image/png');
+        renderVoxelSculptureToCanvas(
+            ctx,
+            size,
+            size,
+            voxels,
+            {
+                rotation,
+                zoom: 1.15,
+                panY: 16,
+                showBaseplate: false,
+                transparentBg: true
+            },
+            false
+        );
+        return c.toDataURL('image/png');
+    } finally {
+        c.width = 0;
+        c.height = 0;
+    }
 }
 
 // ============================================================================
-// OFFSCREEN PEDESTAL RENDER CACHE (For 60 FPS Isometric Map Rendering)
+// OFFSCREEN PEDESTAL RENDER CACHE (Bounded LRU <= 32 entries = <= 3.125 MiB)
 // ============================================================================
 
+const MAX_PEDESTAL_CANVAS_CACHE = 32;
 const pedestalCanvasCache = new Map<string, { sig: string; canvas: HTMLCanvasElement }>();
+
+function setPedestalCanvasCacheLru(key: string, entry: { sig: string; canvas: HTMLCanvasElement }): void {
+    const prev = pedestalCanvasCache.get(key);
+    if (prev && prev.canvas !== entry.canvas) {
+        prev.canvas.width = 0;
+        prev.canvas.height = 0;
+    }
+    pedestalCanvasCache.delete(key);
+    while (pedestalCanvasCache.size >= MAX_PEDESTAL_CANVAS_CACHE) {
+        const oldestKey = pedestalCanvasCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = pedestalCanvasCache.get(oldestKey);
+        if (oldest) {
+            oldest.canvas.width = 0;
+            oldest.canvas.height = 0;
+        }
+        pedestalCanvasCache.delete(oldestKey);
+    }
+    pedestalCanvasCache.set(key, entry);
+}
 
 /**
  * Checks whether an artwork object has real content and a real creator (never an empty `@artist` stub).
  */
-export function isValidArtworkItem(item: any): boolean {
-    if (!item || typeof item !== 'object' || !item.id) return false;
-    const cleanUser = cleanMuseumUsername(item.artistUsername);
-    if (!cleanUser || cleanUser === 'artist') return false;
-    const has3DVoxels =
-        item.artType === '3d' && Array.isArray(item.voxels) && item.voxels.length > 0;
-    const url = typeof item.imageDataUrl === 'string' ? item.imageDataUrl.trim() : '';
-    const has2DImage =
-        (url.startsWith('data:image/') && url.length > 100) ||
-        url.startsWith('https://') ||
-        url.startsWith('/assets/');
-    return has3DVoxels || has2DImage;
-}
-
 export function isDefaultFallbackAvatarUrl(url?: string | null): boolean {
     if (!url || typeof url !== 'string') return true;
     const trimmed = url.trim();
@@ -1228,6 +1244,13 @@ export function clearPedestalCanvasCache(): void {
         entry.canvas.height = 0;
     }
     pedestalCanvasCache.clear();
+    if (cachedBaseplateCanvas) {
+        cachedBaseplateCanvas.width = 0;
+        cachedBaseplateCanvas.height = 0;
+        cachedBaseplateCanvas = null;
+        cachedBaseplateKey = '';
+        cachedBaseplateHits = [];
+    }
 }
 
 export function getCachedPedestalArtworkCanvas(artwork: ArtworkItem): HTMLCanvasElement | null {
@@ -1236,6 +1259,8 @@ export function getCachedPedestalArtworkCanvas(artwork: ArtworkItem): HTMLCanvas
     const sig = `${artwork.updatedAt}_${artwork.voxels?.length || 0}_${artwork.imageDataUrl?.length || 0}`;
     const existing = pedestalCanvasCache.get(cacheKey);
     if (existing && existing.sig === sig) {
+        pedestalCanvasCache.delete(cacheKey);
+        pedestalCanvasCache.set(cacheKey, existing);
         return existing.canvas;
     }
 
@@ -1260,22 +1285,47 @@ export function getCachedPedestalArtworkCanvas(artwork: ArtworkItem): HTMLCanvas
             },
             false
         );
-        pedestalCanvasCache.set(cacheKey, { sig, canvas: c });
+        setPedestalCanvasCacheLru(cacheKey, { sig, canvas: c });
         return c;
     }
 
     // For 2D paintings or fallback imageDataUrl
     if (artwork.imageDataUrl) {
+        // Draw framed placeholder immediately so remote https:// Storage URLs never show blank while loading
+        const pad = artwork.frameStyle === 'frameless' ? 8 : 14;
+        const w = 160 - pad * 2;
+        const h = 160 - pad * 2;
+        ctx.clearRect(0, 0, 160, 160);
+        ctx.fillStyle = '#18122b';
+        ctx.fillRect(pad, pad, w, h);
+        ctx.strokeStyle =
+            artwork.frameStyle === 'gold'
+                ? '#ffd700'
+                : artwork.frameStyle === 'obsidian'
+                  ? '#475569'
+                  : '#00e5ff';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(pad - 3, pad - 3, w + 6, h + 6);
+
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+            if (pedestalCanvasCache.get(cacheKey)?.canvas !== c) return;
             drawPedestal2DFrameAndImage(ctx, img, artwork.frameStyle);
+        };
+        img.onerror = () => {
+            // Evict & release backing store on transient CDN/CORS error so pedestal retries next render
+            if (pedestalCanvasCache.get(cacheKey)?.canvas === c) {
+                pedestalCanvasCache.delete(cacheKey);
+                c.width = 0;
+                c.height = 0;
+            }
         };
         img.src = artwork.imageDataUrl;
         if (img.complete && img.naturalWidth > 0) {
             drawPedestal2DFrameAndImage(ctx, img, artwork.frameStyle);
         }
-        pedestalCanvasCache.set(cacheKey, { sig, canvas: c });
+        setPedestalCanvasCacheLru(cacheKey, { sig, canvas: c });
         return c;
     }
 
@@ -1650,28 +1700,114 @@ export const STARTER_3D_BLUEPRINTS: VoxelBlueprint[] = [
 // PERSONAL ART VAULT, CURATOR QUEUE & 25-SPOT MUSEUM STORAGE ENGINE
 // ============================================================================
 
-function createDefaultCuratedExhibits(): Record<number, ArtworkItem> {
-    // Pre-populate 3 welcoming showcase pieces on Spots #11, #12, #13 in the Central Rotunda
-    // if the museum has no saved state yet (they can be replaced anytime!)
-    return {};
-}
-
-export function createEmptyMuseumState(): MuseumStateSnapshot {
-    return {
-        spots: createDefaultCuratedExhibits(),
-        pendingQueue: [],
-        artworksById: {}
-    };
-}
-
+const MAX_VOXEL_PREVIEW_CACHE = 64;
 const voxelPreviewDataUrlCache = new Map<string, string>();
 const artistAvatarByUsernameCache = new Map<string, string>();
-let artistProfilesFetchPromise: Promise<void> | null = null;
+const attemptedArtistAvatarLookups = new Set<string>();
+const inflightArtistAvatarRequests = new Map<string, Promise<void>>();
+
+/**
+ * Generates (and LRU-caches) a 3D voxel thumbnail ONLY on demand for legacy 3D items
+ * that do not have a compact Storage URL in `imageDataUrl`.
+ */
+export function getLazyVoxelThumbnailDataUrl(artwork: ArtworkItem): string {
+    if (artwork.imageDataUrl) return artwork.imageDataUrl;
+    if (
+        artwork.artType !== '3d' ||
+        !Array.isArray(artwork.voxels) ||
+        artwork.voxels.length === 0 ||
+        typeof document === 'undefined'
+    ) {
+        return '';
+    }
+    const cacheKey = `${artwork.id}_${artwork.updatedAt}_${artwork.voxels.length}`;
+    const existing = voxelPreviewDataUrlCache.get(cacheKey);
+    if (existing) {
+        voxelPreviewDataUrlCache.delete(cacheKey);
+        voxelPreviewDataUrlCache.set(cacheKey, existing);
+        return existing;
+    }
+    const dataUrl = exportVoxelSculptureDataUrl(artwork.voxels, 0, 160);
+    if (dataUrl) {
+        if (voxelPreviewDataUrlCache.size >= MAX_VOXEL_PREVIEW_CACHE) {
+            const oldest = voxelPreviewDataUrlCache.keys().next().value;
+            if (oldest !== undefined) voxelPreviewDataUrlCache.delete(oldest);
+        }
+        voxelPreviewDataUrlCache.set(cacheKey, dataUrl);
+    }
+    return dataUrl;
+}
+
+async function fetchMissingArtistAvatarsBatch(rawUsernames: Iterable<string>): Promise<void> {
+    const missingClean: string[] = [];
+    const queryCandidates = new Set<string>();
+    const waitPromises: Promise<void>[] = [];
+
+    for (const raw of rawUsernames) {
+        const trimmed = String(raw || '').trim().replace(/^@/, '');
+        const clean = cleanMuseumUsername(trimmed);
+        if (!clean) continue;
+        const cached = artistAvatarByUsernameCache.get(clean);
+        if (cached && !isDefaultFallbackAvatarUrl(cached)) continue;
+        if (attemptedArtistAvatarLookups.has(clean)) continue;
+        const inflight = inflightArtistAvatarRequests.get(clean);
+        if (inflight) {
+            waitPromises.push(inflight);
+            continue;
+        }
+        missingClean.push(clean);
+        queryCandidates.add(clean);
+        if (trimmed && trimmed !== clean) queryCandidates.add(trimmed);
+    }
+
+    if (missingClean.length > 0) {
+        const candidates = Array.from(queryCandidates).slice(0, 60);
+        const batchPromise = (async () => {
+            try {
+                const { data } = await supabase
+                    .from('profiles')
+                    .select('x_username, avatar_url, avatar_traits')
+                    .in('x_username', candidates);
+                if (Array.isArray(data)) {
+                    for (const row of data) {
+                        const u = cleanMuseumUsername(row.x_username);
+                        if (!u) continue;
+                        const hasTraits =
+                            row.avatar_traits &&
+                            typeof row.avatar_traits === 'object' &&
+                            Object.keys(row.avatar_traits).length > 0;
+                        const compact = hasTraits
+                            ? encodeAvatarTraitsUrl(row.avatar_traits)
+                            : toCompactAvatarUrl(row.avatar_url);
+                        if (compact && !isDefaultFallbackAvatarUrl(compact)) {
+                            artistAvatarByUsernameCache.set(u, compact);
+                        }
+                    }
+                }
+                for (const u of missingClean) {
+                    attemptedArtistAvatarLookups.add(u);
+                }
+            } catch {}
+        })().finally(() => {
+            for (const u of missingClean) {
+                inflightArtistAvatarRequests.delete(u);
+            }
+        });
+
+        for (const u of missingClean) {
+            inflightArtistAvatarRequests.set(u, batchPromise);
+        }
+        waitPromises.push(batchPromise);
+    }
+
+    if (waitPromises.length > 0) {
+        await Promise.all(waitPromises);
+    }
+}
 
 /**
  * Resolves an artist's compact trait avatar URL (`/unicorn.png?t=...`) by username from `profiles`,
- * so artworks whose stored `artistAvatarUrl` was stripped to `/unicorn.png` or `/unicorn.png?t=0.1.1.1.1.1.0`
- * always render the artist's true custom unicorn traits.
+ * using a targeted `.in('x_username', ...)` lookup instead of scanning 100 profiles.
  */
 export async function resolveMuseumArtistAvatarUrl(
     artistUsername?: string | null,
@@ -1697,59 +1833,38 @@ export async function resolveMuseumArtistAvatarUrl(
         return toCompactAvatarUrl(fallbackUrl);
     }
 
-    if (!artistProfilesFetchPromise) {
-        artistProfilesFetchPromise = (async () => {
-            try {
-                const { data } = await supabase
-                    .from('profiles')
-                    .select('x_username, avatar_url, avatar_traits')
-                    .limit(100);
-                if (Array.isArray(data)) {
-                    for (const row of data) {
-                        const u = cleanMuseumUsername(row.x_username);
-                        if (!u) continue;
-                        const hasTraits =
-                            row.avatar_traits &&
-                            typeof row.avatar_traits === 'object' &&
-                            Object.keys(row.avatar_traits).length > 0;
-                        const compact = hasTraits
-                            ? encodeAvatarTraitsUrl(row.avatar_traits)
-                            : toCompactAvatarUrl(row.avatar_url);
-                        if (compact && !isDefaultFallbackAvatarUrl(compact)) {
-                            artistAvatarByUsernameCache.set(u, compact);
-                        }
-                    }
-                }
-            } catch {}
-        })().finally(() => {
-            artistProfilesFetchPromise = null;
-        });
-    }
-
-    await artistProfilesFetchPromise;
+    await fetchMissingArtistAvatarsBatch([artistUsername || cleanUser]);
     return artistAvatarByUsernameCache.get(cleanUser) || toCompactAvatarUrl(fallbackUrl);
 }
 
 /**
- * Hydrates `artistAvatarUrl` across all artworks in a `MuseumStateSnapshot` from the `profiles` cache.
+ * Hydrates `artistAvatarUrl` across all artworks in a `MuseumStateSnapshot` in 1 targeted `.in()` batch.
  */
 export async function hydrateMuseumArtistAvatars(
     snapshot: MuseumStateSnapshot
 ): Promise<MuseumStateSnapshot> {
-    const artistsToResolve = new Set<string>();
-    for (const art of Object.values(snapshot.artworksById || {})) {
-        if (art?.artistUsername) {
-            artistsToResolve.add(cleanMuseumUsername(art.artistUsername));
+    const missingArtists = new Set<string>();
+    const collectMissing = (art?: ArtworkItem | null) => {
+        if (!art?.artistUsername) return;
+        const cleanU = cleanMuseumUsername(art.artistUsername);
+        if (!cleanU) return;
+        if (!isDefaultFallbackAvatarUrl(art.artistAvatarUrl)) {
+            artistAvatarByUsernameCache.set(cleanU, toCompactAvatarUrl(art.artistAvatarUrl));
+            return;
         }
-    }
-    for (const art of Object.values(snapshot.spots || {})) {
-        if (art?.artistUsername) {
-            artistsToResolve.add(cleanMuseumUsername(art.artistUsername));
+        const cached = artistAvatarByUsernameCache.get(cleanU);
+        if (!cached || isDefaultFallbackAvatarUrl(cached)) {
+            missingArtists.add(art.artistUsername);
         }
-    }
-    if (artistsToResolve.size === 0) return snapshot;
+    };
 
-    await resolveMuseumArtistAvatarUrl(Array.from(artistsToResolve)[0]);
+    for (const art of Object.values(snapshot.artworksById || {})) collectMissing(art);
+    for (const art of Object.values(snapshot.spots || {})) collectMissing(art);
+    for (const art of snapshot.pendingQueue || []) collectMissing(art);
+
+    if (missingArtists.size > 0) {
+        await fetchMissingArtistAvatarsBatch(missingArtists);
+    }
 
     for (const art of Object.values(snapshot.artworksById)) {
         const cleanU = cleanMuseumUsername(art.artistUsername);
@@ -1858,26 +1973,9 @@ export function normalizeArtworkItem(item: Partial<ArtworkItem>): ArtworkItem {
     const voxels = Array.isArray(item.voxels) ? item.voxels : undefined;
     const updatedAt = item.updatedAt || nowIso;
 
-    let imageDataUrl = String(item.imageDataUrl || '');
-    // Reconstruct 3D preview thumbnail client-side on demand if stripped from compact DB storage
-    if (
-        artType === '3d' &&
-        !imageDataUrl &&
-        voxels &&
-        voxels.length > 0 &&
-        typeof document !== 'undefined'
-    ) {
-        const cacheKey = `${id}_${updatedAt}_${voxels.length}`;
-        const cached = voxelPreviewDataUrlCache.get(cacheKey);
-        if (cached) {
-            imageDataUrl = cached;
-        } else {
-            imageDataUrl = exportVoxelSculptureDataUrl(voxels, 0, 220);
-            if (imageDataUrl) {
-                voxelPreviewDataUrlCache.set(cacheKey, imageDataUrl);
-            }
-        }
-    }
+    // Preserve existing Storage URL or 2D image; legacy 3D artworks without a URL render lazily on demand
+    // inside MuseumStudioModal Vault/Queue cards instead of synchronously encoding PNGs during normalization.
+    const imageDataUrl = String(item.imageDataUrl || '');
 
     const cachedArtistAvatar = artistAvatarByUsernameCache.get(cleanUser);
     const rawAvatar = toCompactAvatarUrl(item.artistAvatarUrl);
@@ -1927,8 +2025,11 @@ export function compactMuseumSnapshotForNetwork(snapshot: MuseumStateSnapshot): 
         compactArtworksById[id] = {
             ...art,
             artistAvatarUrl: bestAvatar,
-            // 3D sculptures already have `voxels` and render their preview client-side!
-            imageDataUrl: is3dWithVoxels ? '' : art.imageDataUrl
+            // Strip ONLY bulky inline base64 data URIs on 3D sculptures; preserve compact ~70 B https:// Storage URLs!
+            imageDataUrl:
+                is3dWithVoxels && typeof art.imageDataUrl === 'string' && art.imageDataUrl.startsWith('data:')
+                    ? ''
+                    : art.imageDataUrl
         };
     }
 
@@ -1945,7 +2046,12 @@ export function compactMuseumSnapshotForNetwork(snapshot: MuseumStateSnapshot): 
             const compactArt = {
                 ...art,
                 artistAvatarUrl: bestAvatar,
-                imageDataUrl: is3dWithVoxels ? '' : art.imageDataUrl
+                imageDataUrl:
+                    is3dWithVoxels &&
+                    typeof art.imageDataUrl === 'string' &&
+                    art.imageDataUrl.startsWith('data:')
+                        ? ''
+                        : art.imageDataUrl
             };
             if (!compactArtworksById[art.id]) {
                 compactArtworksById[art.id] = compactArt;
@@ -2001,15 +2107,10 @@ export function saveLocalPersonalVault(username: string, vaultMap: Record<string
     } catch {}
 }
 
-/**
- * Merges two MuseumStateSnapshots without ever losing personal artworks or overwriting valid art with empty stubs
- */
-export function mergeMuseumSnapshots(
-    a: MuseumStateSnapshot | null | undefined,
-    b: MuseumStateSnapshot | null | undefined
+function mergeNormalizedMuseumSnapshots(
+    normA: MuseumStateSnapshot,
+    normB: MuseumStateSnapshot
 ): MuseumStateSnapshot {
-    const normA = normalizeMuseumSnapshot(a);
-    const normB = normalizeMuseumSnapshot(b);
     const out = createEmptyMuseumState();
 
     // 1. Merge global artworks registry (valid art always beats invalid, newest updatedAt wins)
@@ -2072,6 +2173,16 @@ export function mergeMuseumSnapshots(
     out.pendingQueue = Array.from(queueMap.values());
 
     return out;
+}
+
+/**
+ * Merges two MuseumStateSnapshots without ever losing personal artworks or overwriting valid art with empty stubs
+ */
+export function mergeMuseumSnapshots(
+    a: MuseumStateSnapshot | null | undefined,
+    b: MuseumStateSnapshot | null | undefined
+): MuseumStateSnapshot {
+    return mergeNormalizedMuseumSnapshots(normalizeMuseumSnapshot(a), normalizeMuseumSnapshot(b));
 }
 
 /**
@@ -2231,10 +2342,11 @@ export async function loadMuseumState(currentUsername?: string): Promise<MuseumS
 
         if (!error && data?.pixels) {
             const remoteSnap = normalizeMuseumSnapshot(data.pixels);
-            // Authoritative remote spots win; local personal vault artworks are preserved in artworksById
-            const merged = mergeMuseumSnapshots(remoteSnap, {
+            // Authoritative remote spots & curator queue win (never resurrect deleted queue items from stale tabs);
+            // local personal vault artworks are preserved in artworksById without re-normalizing the entire snapshot.
+            const merged = mergeNormalizedMuseumSnapshots(remoteSnap, {
                 spots: {},
-                pendingQueue: localSnap.pendingQueue,
+                pendingQueue: [],
                 artworksById: localSnap.artworksById
             });
             await hydrateMuseumArtistAvatars(merged);

@@ -4,7 +4,8 @@
         BACKGROUND_OPTIONS,
         TRAITS,
         RING_OPTIONS,
-        getCachedTraitImage
+        getCachedTraitImage,
+        isTraitImageCached
     } from "$lib/utils/traits";
     import {
         userProfile,
@@ -39,15 +40,9 @@
         }, 2200);
     }
 
-    async function drawComposite(
-        targetCanvas: HTMLCanvasElement,
-        activeTraits: Record<string, number>,
-        activeBg: number,
-        activeRing: number
-    ) {
-        const ctx = targetCanvas.getContext("2d");
-        if (!ctx) return;
+    let renderSeq = 0;
 
+    function collectTraitPaths(activeTraits: Record<string, number>, activeRing: number): string[] {
         const imagePathsToLoad: string[] = [];
 
         LAYER_ORDER.forEach((layerName) => {
@@ -70,15 +65,36 @@
             }
         });
 
-        const useHd = targetCanvas.width > 256;
+        return imagePathsToLoad;
+    }
+
+    async function drawComposite(
+        targetCanvas: HTMLCanvasElement,
+        activeTraits: Record<string, number>,
+        activeBg: number,
+        activeRing: number,
+        options?: { hd?: boolean; seq?: number }
+    ) {
+        const ctx = targetCanvas.getContext("2d");
+        if (!ctx) return;
+
+        const imagePathsToLoad = collectTraitPaths(activeTraits, activeRing);
+        const useHd = Boolean(options?.hd);
         const images = await Promise.all(
-            imagePathsToLoad.map((src) => getCachedTraitImage(src, { hd: useHd }))
+            imagePathsToLoad.map((src) =>
+                getCachedTraitImage(src, { hd: useHd, cache: !useHd })
+            )
         );
+
+        // Drop stale async renders from rapid Randomize clicks
+        if (options?.seq !== undefined && options.seq !== renderSeq) return;
 
         const bgHex = BACKGROUND_OPTIONS[activeBg].hex;
         ctx.fillStyle = bgHex;
         ctx.fillRect(0, 0, targetCanvas.width, targetCanvas.height);
 
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
         images.forEach((img) => {
             if (img) {
                 ctx.drawImage(img, 0, 0, targetCanvas.width, targetCanvas.height);
@@ -92,10 +108,23 @@
         const activeTraits = { ...currentTraits };
         const activeRing = currentRing;
         const activeBg = currentBgIndex;
+        const seq = ++renderSeq;
 
-        isRendering = true;
-        await drawComposite(canvasElement, activeTraits, activeBg, activeRing);
-        isRendering = false;
+        const paths = collectTraitPaths(activeTraits, activeRing);
+        const allCached = paths.every((src) => isTraitImageCached(src, { hd: false }));
+        if (!allCached) {
+            isRendering = true;
+        }
+        try {
+            await drawComposite(canvasElement, activeTraits, activeBg, activeRing, {
+                hd: false,
+                seq
+            });
+        } finally {
+            if (seq === renderSeq) {
+                isRendering = false;
+            }
+        }
     }
 
     $effect(() => {
@@ -116,11 +145,29 @@
         const hiRes = document.createElement("canvas");
         hiRes.width = 2048;
         hiRes.height = 2048;
-        await drawComposite(hiRes, { ...currentTraits }, currentBgIndex, currentRing);
-        const link = document.createElement("a");
-        link.download = "win98-avatar.png";
-        link.href = hiRes.toDataURL("image/png");
-        link.click();
+        try {
+            await drawComposite(hiRes, { ...currentTraits }, currentBgIndex, currentRing, {
+                hd: true
+            });
+            const blob = await new Promise<Blob | null>((resolve) =>
+                hiRes.toBlob((b) => resolve(b), "image/png")
+            );
+            const link = document.createElement("a");
+            link.download = "win98-avatar.png";
+            if (blob) {
+                const objUrl = URL.createObjectURL(blob);
+                link.href = objUrl;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+            } else {
+                link.href = hiRes.toDataURL("image/png");
+                link.click();
+            }
+        } finally {
+            // Release 16 MiB backing store immediately AFTER async toBlob completes
+            hiRes.width = 0;
+            hiRes.height = 0;
+        }
     }
 
     async function saveAsMyAvatar() {
@@ -353,7 +400,7 @@
         max-height: 100%;
         aspect-ratio: 1;
         object-fit: contain;
-        image-rendering: pixelated;
+        image-rendering: auto;
         transition:
             filter 0.15s ease-in-out,
             opacity 0.15s ease-in-out;

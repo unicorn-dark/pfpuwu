@@ -652,8 +652,9 @@ export async function uploadMuseumWebp(
         });
         if (!res.ok) return fallbackDataUrl;
         const json = await res.json();
-        if (json?.ok && typeof json?.url === 'string' && json.url.startsWith('https://')) {
-            return json.url;
+        const uploadedUrl = typeof json?.publicUrl === 'string' ? json.publicUrl : json?.url;
+        if (json?.ok && typeof uploadedUrl === 'string' && uploadedUrl.startsWith('https://')) {
+            return uploadedUrl;
         }
     } catch {}
 

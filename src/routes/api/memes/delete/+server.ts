@@ -3,6 +3,7 @@ import { env as privateEnv } from "$env/dynamic/private";
 import { env as publicEnv } from "$env/dynamic/public";
 import { createClient } from "@supabase/supabase-js";
 import { verifyAdminCookieValue } from "$lib/server/adminAuth";
+import { invalidateMemeInCache, clearMemeStatsCache } from "$lib/server/memeCache";
 
 export async function POST({ request, cookies }) {
   // 1. Verify Admin Authentication (HMAC cookie, fails closed if secret unset)
@@ -42,6 +43,9 @@ export async function POST({ request, cookies }) {
       .eq("id", meme_id);
 
     if (delErr) throw delErr;
+
+    invalidateMemeInCache(meme_id, true);
+    clearMemeStatsCache();
 
     // 5. Log the action
     await supabase.from("admin_logs").insert({

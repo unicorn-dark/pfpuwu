@@ -819,19 +819,19 @@ export function stripUnsafeNameChars(raw: string): string {
         .trim();
 }
 
-/** Codepoint-safe UTF-8 byte slicer (never splits surrogate pairs or multibyte emoji). */
+/** Zero-alloc codepoint-safe UTF-8 byte slicer (never splits surrogate pairs or multibyte emoji). */
 export function sliceUtf8Bytes(str: string, maxBytes: number): string {
     if (maxBytes <= 0 || !str) return '';
-    const enc = new TextEncoder();
-    let out = '';
     let used = 0;
-    for (const cp of str) {
-        const len = enc.encode(cp).length;
-        if (used + len > maxBytes) break;
-        out += cp;
-        used += len;
+    let i = 0;
+    while (i < str.length) {
+        const cp = str.codePointAt(i)!;
+        const byteLen = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        if (used + byteLen > maxBytes) break;
+        used += byteLen;
+        i += cp > 0xffff ? 2 : 1;
     }
-    return out;
+    return str.slice(0, i);
 }
 
 export interface GrooveboxSnap2Input {

@@ -108,12 +108,16 @@ export function drawIsoShadow(
 ): boolean {
     const f = atlasFrames[sizeKey];
     if (!f || !atlasImage) return false;
-    ctx.save();
-    if (alpha < 1) ctx.globalAlpha = alpha;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(atlasImage, f.x, f.y, f.w, f.h, x - f.drawW / 2, y - f.drawH / 2, f.drawW, f.drawH);
-    ctx.restore();
+    if (alpha < 1) {
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(atlasImage, f.x, f.y, f.w, f.h, x - f.drawW / 2, y - f.drawH / 2, f.drawW, f.drawH);
+        ctx.restore();
+    } else {
+        ctx.drawImage(atlasImage, f.x, f.y, f.w, f.h, x - f.drawW / 2, y - f.drawH / 2, f.drawW, f.drawH);
+    }
     return true;
 }
 
@@ -137,22 +141,36 @@ export function drawIsoDetailSprite(
     const drawW = f.drawW * scaleMultiplier;
     const drawH = f.drawH * scaleMultiplier;
 
-    ctx.save();
-    if (alpha < 1) ctx.globalAlpha = alpha;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(
-        atlasImage,
-        f.x,
-        f.y,
-        f.w,
-        f.h,
-        sx + offsetX - drawW / 2,
-        sy + offsetY - drawH / 2,
-        drawW,
-        drawH
-    );
-    ctx.restore();
+    if (alpha < 1) {
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(
+            atlasImage,
+            f.x,
+            f.y,
+            f.w,
+            f.h,
+            sx + offsetX - drawW / 2,
+            sy + offsetY - drawH / 2,
+            drawW,
+            drawH
+        );
+        ctx.restore();
+    } else {
+        ctx.drawImage(
+            atlasImage,
+            f.x,
+            f.y,
+            f.w,
+            f.h,
+            sx + offsetX - drawW / 2,
+            sy + offsetY - drawH / 2,
+            drawW,
+            drawH
+        );
+    }
     return true;
 }
 
@@ -177,10 +195,25 @@ export function drawIsoObjectSprite(
     const drawH = targetWidthPx !== undefined ? (f.h / f.w) * targetWidthPx : f.drawH;
     const gOff = groundOffsetY !== undefined ? groundOffsetY : f.groundOffsetY;
 
-    ctx.save();
-    if (alpha < 1) ctx.globalAlpha = alpha;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
+    if (!flipX && alpha >= 1) {
+        ctx.drawImage(
+            atlasImage,
+            f.x,
+            f.y,
+            f.w,
+            f.h,
+            x - drawW / 2,
+            y + gOff - drawH,
+            drawW,
+            drawH
+        );
+        return true;
+    }
+
+    ctx.save();
+    if (alpha < 1) ctx.globalAlpha = alpha;
     if (flipX) {
         ctx.translate(x, y + gOff);
         ctx.scale(-1, 1);

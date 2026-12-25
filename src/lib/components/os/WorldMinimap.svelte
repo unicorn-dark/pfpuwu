@@ -403,6 +403,12 @@
 
     onDestroy(() => {
         if (radarIntervalId !== null) clearInterval(radarIntervalId);
+        // Zero all cached DPR radar/atlas backing canvases (~4.11 MiB @ DPR 2) on unmount for Safari VRAM safety
+        for (const c of staticRadarBases.values()) {
+            c.width = 0;
+            c.height = 0;
+        }
+        staticRadarBases.clear();
     });
 </script>
 

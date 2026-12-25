@@ -269,6 +269,14 @@ export class WorldNetworkManager {
                 if (!payload) return;
                 this.onGraffitiPixel(payload.x, payload.y, payload.color, payload.brush || 1);
             })
+            .on('broadcast', { event: 'graffiti_pixels' }, ({ payload }: any) => {
+                if (!payload || !Array.isArray(payload.pixels)) return;
+                for (const px of payload.pixels) {
+                    if (px && typeof px.x === 'number' && typeof px.y === 'number' && typeof px.color === 'string') {
+                        this.onGraffitiPixel(px.x, px.y, px.color, px.brush || 1);
+                    }
+                }
+            })
             .on('broadcast', { event: 'graffiti_snapshot' }, ({ payload }: any) => {
                 if (!payload || !payload.dataUrl) return;
                 this.onGraffitiSnapshot(payload.dataUrl);
@@ -702,6 +710,20 @@ export class WorldNetworkManager {
             type: 'broadcast',
             event: 'graffiti_pixel',
             payload: { x, y, color, brush }
+        });
+    }
+
+    public broadcastGraffitiPixels(pixels: Array<{ x: number; y: number; color: string; brush: number }>) {
+        if (!this.channel || pixels.length === 0) return;
+        if (pixels.length === 1) {
+            const p = pixels[0];
+            this.broadcastGraffitiPixel(p.x, p.y, p.color, p.brush);
+            return;
+        }
+        this.channel.send({
+            type: 'broadcast',
+            event: 'graffiti_pixels',
+            payload: { pixels }
         });
     }
 

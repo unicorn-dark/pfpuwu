@@ -40,16 +40,26 @@ export function setCachedMemeQuery(key: string, data: any[]): void {
     });
 }
 
-export function invalidateMemeInCache(memeId: number | string): void {
-    // Clear sorted popular/cached pages when a vote changes so scores stay responsive
+export function invalidateMemeInCache(memeId: number | string, clearSearch = false): void {
+    // Clear sorted popular/cached pages when a vote, tag edit, or delete happens
     for (const [key, entry] of queryCache.entries()) {
         if (
             key.includes(':popular:') ||
+            (clearSearch && key.includes(':search:')) ||
             entry.data.some((m: any) => String(m?.id) === String(memeId))
         ) {
             queryCache.delete(key);
         }
     }
+}
+
+export function clearMemeStatsCache(): void {
+    statsCache = null;
+}
+
+export function clearAllMemeCaches(): void {
+    queryCache.clear();
+    statsCache = null;
 }
 
 export function getCachedMemeStats(): { photo: number; video: number } | null {

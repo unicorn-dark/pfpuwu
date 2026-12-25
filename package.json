@@ -11,6 +11,7 @@
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test": "vitest run",
+		"perf:budget": "node scripts/checkBundleBudget.mjs",
 		"bake:traits": "node scripts/downscaleTraits.mjs",
 		"bake:atlas": "node scripts/bakeIsoAtlas.mjs"
 	},

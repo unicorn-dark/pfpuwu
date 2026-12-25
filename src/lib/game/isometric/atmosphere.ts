@@ -71,15 +71,22 @@ export function drawCachedGlow(
     ctx.restore();
 }
 
-// --- RESIZE-CACHED ZONE BACKDROP CANVAS ---
+// --- SINGLE REUSED, CAPPED ZONE BACKDROP CANVAS (<= 640x400 = 0.98 MiB) ---
+// Prevents 240–960 MiB unzeroed canvas churn during desktop drag-resize on Safari/WebKit.
+const MAX_BACKDROP_W = 640;
+const MAX_BACKDROP_H = 400;
 let backdropCanvas: HTMLCanvasElement | null = null;
 let backdropKey = '';
 
-function buildZoneBackdrop(zone: WorldZone, width: number, height: number): HTMLCanvasElement | null {
-    if (typeof document === 'undefined' || width <= 0 || height <= 0) return null;
-    const c = document.createElement('canvas');
-    c.width = width;
-    c.height = height;
+function buildZoneBackdrop(zone: WorldZone, rawWidth: number, rawHeight: number): HTMLCanvasElement | null {
+    if (typeof document === 'undefined' || rawWidth <= 0 || rawHeight <= 0) return null;
+    const scale = Math.min(1, MAX_BACKDROP_W / rawWidth, MAX_BACKDROP_H / rawHeight);
+    const width = Math.max(1, Math.round(rawWidth * scale));
+    const height = Math.max(1, Math.round(rawHeight * scale));
+
+    const c = backdropCanvas || document.createElement('canvas');
+    if (c.width !== width) c.width = width;
+    if (c.height !== height) c.height = height;
     const ctx = c.getContext('2d');
     if (!ctx) return null;
 
@@ -129,7 +136,7 @@ function buildZoneBackdrop(zone: WorldZone, width: number, height: number): HTML
         return seed / 4294967296;
     };
 
-    const starCount = Math.min(75, Math.floor((width * height) / 9500));
+    const starCount = Math.min(75, Math.floor((width * height) / 4200));
     for (let i = 0; i < starCount; i++) {
         const sx = Math.floor(nextRand() * width);
         const sy = Math.floor(nextRand() * (height * 0.85));
@@ -144,7 +151,7 @@ function buildZoneBackdrop(zone: WorldZone, width: number, height: number): HTML
         ctx.fillRect(sx, sy, size, size);
     }
 
-    // Distant horizon silhouette (skyline bokeh for Casino, pine ridge for Woods, colonnade ridge for Museum)
+    // Distant horizon silhouette
     ctx.fillStyle =
         zone === 'forest'
             ? 'rgba(5, 18, 14, 0.45)'
@@ -154,17 +161,17 @@ function buildZoneBackdrop(zone: WorldZone, width: number, height: number): HTML
     if (zone === 'forest') {
         ctx.beginPath();
         ctx.moveTo(0, height);
-        for (let x = 0; x <= width + 32; x += 28) {
-            const peak = height - 42 - Math.abs(Math.sin(x * 0.025)) * 34;
+        for (let x = 0; x <= width + 24; x += 18) {
+            const peak = height - 24 - Math.abs(Math.sin(x * 0.04)) * 20;
             ctx.lineTo(x, peak);
         }
         ctx.lineTo(width, height);
         ctx.closePath();
         ctx.fill();
     } else if (zone === 'casino') {
-        for (let x = 12; x < width; x += 52) {
-            const h = 28 + Math.floor(nextRand() * 54);
-            ctx.fillRect(x, height - h, 34, h);
+        for (let x = 8; x < width; x += 30) {
+            const h = 16 + Math.floor(nextRand() * 32);
+            ctx.fillRect(x, height - h, 20, h);
         }
     }
 
@@ -186,7 +193,10 @@ export function drawCachedBackdrop(
     width: number,
     height: number
 ) {
-    const key = `${zone}:${width}x${height}`;
+    if (width <= 0 || height <= 0) return;
+    // Key by zone + quantized aspect bucket (reuses 1 single capped canvas across resize frames!)
+    const aspectBucket = Math.round((width / height) * 8);
+    const key = `${zone}:${aspectBucket}`;
     if (!backdropCanvas || backdropKey !== key) {
         backdropCanvas = buildZoneBackdrop(zone, width, height);
         backdropKey = key;

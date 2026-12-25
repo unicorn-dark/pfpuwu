@@ -67,6 +67,8 @@ export class RouletteGameManager {
     public history: RouletteSector[] = [];
     public countdownSeconds = 30;
     private timerId: number | null = null;
+    private spinRafId: number | null = null;
+    private destroyed = false;
     private active = true;
 
     public onStateChanged: () => void = () => {};
@@ -128,6 +130,10 @@ export class RouletteGameManager {
         const duration = 3600;
 
         const animate = (now: number) => {
+            if (this.destroyed) {
+                this.spinRafId = null;
+                return;
+            }
             const elapsed = now - startTime;
             const progress = Math.min(1, elapsed / duration);
             // Quartic ease-out for realistic roulette wheel deceleration
@@ -136,8 +142,9 @@ export class RouletteGameManager {
             this.onStateChanged();
 
             if (progress < 1) {
-                requestAnimationFrame(animate);
+                this.spinRafId = requestAnimationFrame(animate);
             } else {
+                this.spinRafId = null;
                 this.isSpinning = false;
                 this.winningSector = ROULETTE_SECTORS[targetIndex];
                 this.history = [this.winningSector, ...this.history.slice(0, 7)];
@@ -146,13 +153,21 @@ export class RouletteGameManager {
             }
         };
 
-        requestAnimationFrame(animate);
+        if (this.spinRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+            cancelAnimationFrame(this.spinRafId);
+        }
+        this.spinRafId = requestAnimationFrame(animate);
     }
 
     public destroy() {
+        this.destroyed = true;
         if (this.timerId) {
             clearInterval(this.timerId);
             this.timerId = null;
+        }
+        if (this.spinRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+            cancelAnimationFrame(this.spinRafId);
+            this.spinRafId = null;
         }
     }
 }
