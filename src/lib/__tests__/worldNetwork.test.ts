@@ -169,4 +169,50 @@ describe('WorldNetworkManager', () => {
         });
         mgr.destroy();
     });
+
+    it('syncs local barFx via presence + forced pos, clamps boRemMs, keeps 0Hz idle, and emits same-zone bar_fx', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-26T12:00:00Z'));
+
+        const { mgr, send } = createManager();
+        const track = vi.fn();
+        (mgr as any).globalChannel = { track, unsubscribe: vi.fn() };
+
+        // Idle baseline send
+        mgr.broadcastPosition(11, 11, 'SE', false, false, false, 'disco', false, 'casino');
+        expect(send).toHaveBeenCalledTimes(1);
+
+        // Set barFx with oversized boEndsAtMs -> clamped to <= 10000ms
+        mgr.setLocalBarFx({ s: ['a'], t: 2, boEndsAtMs: Date.now() + 99999 });
+        expect(track).toHaveBeenCalledTimes(1);
+        const trackedPayload = track.mock.calls[0][0];
+        expect(trackedPayload.fx.s).toEqual(['a']);
+        expect(trackedPayload.fx.t).toBe(2);
+        expect(trackedPayload.fx.boRemMs).toBe(10000);
+        expect(send).toHaveBeenCalledTimes(2);
+
+        // Re-setting identical fxSig does NOT spam presence or pos
+        mgr.setLocalBarFx({ s: ['a'], t: 2, boEndsAtMs: Date.now() + 8000 });
+        expect(track).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledTimes(2);
+
+        // Same-zone bar_fx broadcast
+        const cheers = {
+            kind: 'cheers' as const,
+            userId: 'u-1',
+            username: 'alice',
+            zone: 'casino' as const,
+            x: 11,
+            y: 11,
+            ts: Date.now()
+        };
+        mgr.broadcastBarFxEvent(cheers);
+        expect(send).toHaveBeenCalledWith({
+            type: 'broadcast',
+            event: 'bar_fx',
+            payload: cheers
+        });
+
+        mgr.destroy();
+    });
 });

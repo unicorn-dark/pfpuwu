@@ -426,4 +426,14 @@ describe('world spatial, physics, visual-sign, depth & wire invariants', () => {
             expect(dims.pixelHeight).toBeLessThanOrEqual(4096);
         }
     });
+
+    it('keeps CASINO_STATIONS.bar teleport walkable and clear of bar-1 collider', () => {
+        const bar = CASINO_STATIONS.bar;
+        expect(bar).toBeDefined();
+        expect(isWalkable(bar.teleport.x, bar.teleport.y, PLAYER_COLLISION_RADIUS, 'casino')).toBe(true);
+        const world = getZoneCollisionWorld('casino');
+        expect(minColliderSignedDist(world, bar.teleport.x, bar.teleport.y)).toBeGreaterThanOrEqual(0.5);
+        expect(atlasRaw.bar_counter?.glowAnchorY).toBe(-24);
+        expect(atlasRaw.bar_counter?.labelAnchorY).toBe(-56);
+    });
 });

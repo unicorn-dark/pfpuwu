@@ -822,10 +822,27 @@ export function drawWorldObject(
             break;
         }
 
-        case 'bar_counter':
-            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.7);
+        case 'bar_counter': {
+            const f = getAtlasFrame('bar_counter');
+            const isHov = rctx.hoveredObjectId === obj.id;
+            const pulse = 0.55 + 0.35 * Math.sin(timeMs / 260);
+            drawIsoShadow(ctx, 'shadow_md', 0, 5, 0.72);
+            drawCachedGlow(ctx, isHov ? 'cyan' : 'magenta', 0, f?.glowAnchorY ?? -24, 34, 18, isHov ? 0.68 : 0.42 * pulse);
             drawIsoObjectSprite(ctx, 'bar_counter', 0, 0);
+            // Bottle twinkle glints on top of the neon bar counter
+            for (let b = -1; b <= 1; b++) {
+                const tw = 0.45 + 0.55 * Math.sin(timeMs / 190 + b * 2.1);
+                ctx.fillStyle = b === 0 ? `rgba(0, 240, 255, ${tw.toFixed(2)})` : `rgba(255, 80, 180, ${tw.toFixed(2)})`;
+                ctx.beginPath();
+                ctx.arc(b * 12, -32, 1.8, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.font = 'bold 8.5px monospace';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = isHov ? '#00f0ff' : '#ff70c8';
+            ctx.fillText('🍸 NEON BAR [E]', 0, f?.labelAnchorY ?? -56);
             break;
+        }
 
         case 'vip_pillar':
             drawIsoShadow(ctx, 'shadow_sm', 0, 4);

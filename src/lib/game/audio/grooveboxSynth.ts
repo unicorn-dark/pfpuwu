@@ -507,6 +507,7 @@ export interface StepSchedulerState {
 	activeDrumNodes: number;
 	activeOhGain: GainNode | null;
 	lastKickAudioTime: number;
+	externalNodeBudget: number;
 }
 
 export function createStepSchedulerState(): StepSchedulerState {
@@ -516,7 +517,8 @@ export function createStepSchedulerState(): StepSchedulerState {
 		lastSidechainEndTime: -1,
 		activeDrumNodes: 0,
 		activeOhGain: null,
-		lastKickAudioTime: -10
+		lastKickAudioTime: -10,
+		externalNodeBudget: 0
 	};
 }
 
@@ -557,6 +559,8 @@ export function scheduleV2Step(
 	stepDur: number
 ): void {
 	const isMuted = (idx: number) => (muteMask & (1 << idx)) !== 0;
+	const extBudget = Math.max(0, st.externalNodeBudget || 0);
+	const effDrumCap = Math.max(10, Math.min(MAX_DRUM_NODES, 27 - extBudget));
 
 	const kickStep = pat.drums.bd[stepIdx];
 	const kickFired =
@@ -576,8 +580,9 @@ export function scheduleV2Step(
 		const tuneRatio = Math.pow(2, trackMix.tune / 12);
 		const decNorm = ((trackMix.decay + knobs.decay) / 200);
 		if (tr === 'bd') {
-			const needed = buffers.kickClickBuf && kit !== 'lofi' ? 4 : 2;
-			if (st.activeDrumNodes + needed > MAX_DRUM_NODES) return;
+			const useClick = Boolean(buffers.kickClickBuf) && kit !== 'lofi' && extBudget === 0;
+			const needed = useClick ? 4 : 2;
+			if (st.activeDrumNodes + needed > effDrumCap) return;
 			st.activeDrumNodes += needed;
 			st.lastKickAudioTime = subT;
 			const dur = kit === 'phonk808' ? 0.28 + decNorm * 0.34 : kit === 'chip8bit' ? 0.09 + decNorm * 0.07 : 0.16 + decNorm * 0.19;
@@ -599,7 +604,7 @@ export function scheduleV2Step(
 			osc.start(subT);
 			osc.stop(subT + dur + 0.02);
 
-			if (buffers.kickClickBuf && kit !== 'lofi') {
+			if (useClick && buffers.kickClickBuf) {
 				const click = ctx.createBufferSource();
 				click.buffer = buffers.kickClickBuf;
 				const cg = ctx.createGain();
@@ -618,7 +623,7 @@ export function scheduleV2Step(
 		if (tr === 'sd') {
 			const hasNoise = Boolean(buffers.noiseBuf);
 			const needed = hasNoise ? 5 : 2;
-			if (st.activeDrumNodes + needed > MAX_DRUM_NODES) return;
+			if (st.activeDrumNodes + needed > effDrumCap) return;
 			st.activeDrumNodes += needed;
 			const dur = 0.08 + decNorm * (kit === 'lofi' ? 0.14 : 0.19);
 			const body = ctx.createOscillator();
@@ -663,7 +668,7 @@ export function scheduleV2Step(
 		}
 		if (tr === 'hh') {
 			const buf = buffers.metalCymbalBuf || buffers.noiseBuf;
-			if (!buf || st.activeDrumNodes + 3 > MAX_DRUM_NODES) return;
+			if (!buf || st.activeDrumNodes + 3 > effDrumCap) return;
 			st.activeDrumNodes += 3;
 			const isOpen = v === 2;
 			const dur = isOpen ? 0.14 + decNorm * 0.24 : 0.032 + decNorm * 0.03;
@@ -700,7 +705,7 @@ export function scheduleV2Step(
 			return;
 		}
 		if (tr === 'cp') {
-			if (!buffers.noiseBuf || st.activeDrumNodes + 3 > MAX_DRUM_NODES) return;
+			if (!buffers.noiseBuf || st.activeDrumNodes + 3 > effDrumCap) return;
 			st.activeDrumNodes += 3;
 			const src = ctx.createBufferSource();
 			src.buffer = buffers.noiseBuf;

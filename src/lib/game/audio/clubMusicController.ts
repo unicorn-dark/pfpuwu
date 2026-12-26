@@ -547,6 +547,14 @@ export class ClubMusicController {
         this.emit();
     }
 
+    /** Local non-broadcast deck playback so Preview Guests hear Casino music + Bar DSP. */
+    public startLocalPreviewIfIdle(): void {
+        if (this.zone !== 'casino' || this.hub.isMusicMuted) return;
+        if (this.clubAudio.isPlaying() || this.groovebox.isPlaying()) return;
+        this.clubAudio.playTrack(this.roomState.trackId);
+        this.emit();
+    }
+
     private restoreRoomPlayback(): void {
         if (this.zone !== 'casino' || this.hub.isMusicMuted) return;
         if (this.roomState.sourceMode === 'groovebox' && this.roomState.grooveboxPattern) {

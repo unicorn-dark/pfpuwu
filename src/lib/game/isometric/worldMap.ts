@@ -931,6 +931,14 @@ export function isWalkable(
     return minColliderSignedDist(world, gx, gy) >= radius - 0.001;
 }
 
+export function getPointClearance(
+    gx: number,
+    gy: number,
+    zone: WorldZone = 'casino'
+): number {
+    return minColliderSignedDist(getZoneCollisionWorld(zone), gx, gy);
+}
+
 function resolveCircleVsPrimitive(
     px: number,
     py: number,

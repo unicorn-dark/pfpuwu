@@ -34,6 +34,8 @@ export class AudioHub {
     private _masterVolume = 1;
     private _djFilterNorm = 0;
     private _isVoiceDucking = false;
+    private musicTail: AudioNode | null = null;
+    private barFilterHook: (() => { lpfHz: number; lpfQ: number; hpfHz: number; hpfQ: number } | null) | null = null;
     private unlockBound = false;
     private visibilityBound = false;
     private gestureHandler: (() => void) | null = null;
@@ -140,6 +142,10 @@ export class AudioHub {
 
             this.musicMuteGain = this.ctx.createGain();
             this.musicMuteGain.gain.value = this._musicMuted ? 0 : 1;
+            try {
+                this.musicMuteGain.channelCount = 2;
+                this.musicMuteGain.channelCountMode = 'explicit';
+            } catch {}
 
             this.musicDuckGain = this.ctx.createGain();
             this.musicDuckGain.gain.value = 1;
@@ -189,6 +195,7 @@ export class AudioHub {
                 musicTail.connect(this.musicAnalyser);
                 musicTail = this.musicAnalyser;
             }
+            this.musicTail = musicTail;
             musicTail.connect(this.voiceDuckGain);
             this.voiceDuckGain.connect(this.compressor);
             this.sfxGain.connect(this.masterGain);
@@ -247,28 +254,50 @@ export class AudioHub {
     private applyDjFilterNode(norm: number): void {
         if (!this.ctx || !this.djLpf || !this.djHpf) return;
         const now = this.ctx.currentTime;
-        if (Math.abs(norm) < 0.04) {
-            this.djLpf.frequency.setTargetAtTime(20000, now, 0.02);
-            this.djLpf.Q.setTargetAtTime(0.707, now, 0.02);
-            this.djHpf.frequency.setTargetAtTime(20, now, 0.02);
-            this.djHpf.Q.setTargetAtTime(0.707, now, 0.02);
-            return;
+        let lpfHz = 20000;
+        let lpfQ = 0.707;
+        let hpfHz = 20;
+        let hpfQ = 0.707;
+        if (Math.abs(norm) >= 0.04) {
+            if (norm < 0) {
+                const t = Math.abs(norm); // 0..1
+                lpfHz = 14000 * Math.pow(220 / 14000, t);
+                lpfQ = 2.6;
+            } else {
+                const t = norm; // 0..1
+                hpfHz = 70 * Math.pow(3800 / 70, t);
+                hpfQ = 2.4;
+            }
         }
-        if (norm < 0) {
-            const t = Math.abs(norm); // 0..1
-            const freq = 14000 * Math.pow(220 / 14000, t);
-            this.djLpf.Q.setTargetAtTime(2.6, now, 0.02);
-            this.djLpf.frequency.setTargetAtTime(freq, now, 0.025);
-            this.djHpf.frequency.setTargetAtTime(20, now, 0.02);
-            this.djHpf.Q.setTargetAtTime(0.707, now, 0.02);
-        } else {
-            const t = norm; // 0..1
-            const freq = 70 * Math.pow(3800 / 70, t);
-            this.djHpf.Q.setTargetAtTime(2.4, now, 0.02);
-            this.djHpf.frequency.setTargetAtTime(freq, now, 0.025);
-            this.djLpf.frequency.setTargetAtTime(20000, now, 0.02);
-            this.djLpf.Q.setTargetAtTime(0.707, now, 0.02);
+        const bar = this.barFilterHook?.();
+        if (bar) {
+            if (bar.lpfHz < lpfHz) {
+                lpfHz = bar.lpfHz;
+                lpfQ = bar.lpfQ;
+            }
+            if (bar.hpfHz > hpfHz) {
+                hpfHz = bar.hpfHz;
+                hpfQ = bar.hpfQ;
+            }
         }
+        this.djLpf.frequency.setTargetAtTime(lpfHz, now, 0.025);
+        this.djLpf.Q.setTargetAtTime(lpfQ, now, 0.02);
+        this.djHpf.frequency.setTargetAtTime(hpfHz, now, 0.025);
+        this.djHpf.Q.setTargetAtTime(hpfQ, now, 0.02);
+    }
+
+    public getMusicRoute(): { src: AudioNode; dst: AudioNode } | null {
+        this.ensureGraph();
+        return this.musicTail && this.voiceDuckGain
+            ? { src: this.musicTail, dst: this.voiceDuckGain }
+            : null;
+    }
+
+    public setBarFilterHook(
+        hook: (() => { lpfHz: number; lpfQ: number; hpfHz: number; hpfQ: number } | null) | null
+    ): void {
+        this.barFilterHook = hook;
+        this.applyDjFilterNode(this._djFilterNorm);
     }
 
     public setDjFilter(norm: number): void {

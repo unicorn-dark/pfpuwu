@@ -18,6 +18,7 @@ export type StationId =
     | 'crash'
     | 'mines'
     | 'dj'
+    | 'bar'
     | 'arcade'
     | 'graffiti'
     | 'campfire'
@@ -292,7 +293,7 @@ export const HOUSE_DEALERS = {
 };
 
 export const CASINO_STATIONS: Record<
-    'dj' | 'dice' | 'crash' | 'roulette' | 'blackjack' | 'slots' | 'arcade' | 'graffiti' | 'mines',
+    'dj' | 'bar' | 'dice' | 'crash' | 'roulette' | 'blackjack' | 'slots' | 'arcade' | 'graffiti' | 'mines',
     StationDef
 > = {
     dj: {
@@ -312,6 +313,25 @@ export const CASINO_STATIONS: Record<
         mapColor: '#00ffff',
         icon: '🪩',
         pendingTarget: 'dj',
+        isProximityStation: false
+    },
+    bar: {
+        id: 'bar',
+        zone: 'casino',
+        x: 4.5,
+        y: 1.5,
+        hitTiles: [
+            { x: 4, y: 1 },
+            { x: 5, y: 1 }
+        ],
+        interactRadius: 2.9,
+        teleport: { x: 4.5, y: 2.95 },
+        promptLabel: '🍸 Open Neon Bar & Stash',
+        hoverLabel: '🍸 Neon Bar & Stash [E]',
+        mapLabel: 'Neon Bar',
+        mapColor: '#ff2a85',
+        icon: '🍸',
+        pendingTarget: 'bar',
         isProximityStation: false
     },
     dice: {
@@ -612,6 +632,7 @@ export const WALL_FASCIA_SIGNS: Record<WorldZone, WallFasciaSignDef[]> = {
 export const FLOOR_LIGHT_POOLS: Record<WorldZone, FloorLightPoolDef[]> = {
     casino: [
         { x: 12.0, y: 5.5, rx: 240, ry: 120, color: 'rgba(0, 229, 255, 0.16)' },
+        { x: 4.5, y: 2.2, rx: 95, ry: 48, color: 'rgba(255, 42, 133, 0.14)' },
         { x: 12.0, y: 20.2, rx: 135, ry: 68, color: 'rgba(64, 212, 255, 0.15)' },
         { x: 16.0, y: 16.5, rx: 115, ry: 58, color: 'rgba(255, 215, 0, 0.14)' },
         { x: 19.8, y: 2.8, rx: 145, ry: 72, color: 'rgba(255, 0, 170, 0.14)' }

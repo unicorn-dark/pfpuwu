@@ -198,7 +198,9 @@
       "h": 120,
       "drawW": 74,
       "drawH": 60,
-      "groundOffsetY": 14
+      "groundOffsetY": 14,
+      "glowAnchorY": -24,
+      "labelAnchorY": -56
     },
     "museum_pedestal": {
       "x": 4,

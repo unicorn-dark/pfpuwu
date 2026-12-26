@@ -122,5 +122,14 @@ describe('traits runtime URL mapping & AudioHub', () => {
         fake.ctx.state = 'running';
         hub.setKickImpulseProvider(() => 1);
         expect(hub.getBeatEnergy()).toBeCloseTo(0.85, 2);
+
+        // Bar filter hook composes min(djLpf, barLpf) / max(djHpf, barHpf) with ZERO extra filter nodes
+        expect(hub.getMusicRoute()).not.toBeNull();
+        hub.setBarFilterHook(() => ({ lpfHz: 620, lpfQ: 1.4, hpfHz: 115, hpfQ: 1.1 }));
+        expect(fake.filters.length).toBe(2);
+        expect(fake.filters[0].frequency.setTargetAtTime).toHaveBeenCalledWith(620, expect.any(Number), 0.025);
+        expect(fake.filters[1].frequency.setTargetAtTime).toHaveBeenCalledWith(115, expect.any(Number), 0.025);
+        hub.setBarFilterHook(null);
+        expect(fake.filters.length).toBe(2);
     });
 });

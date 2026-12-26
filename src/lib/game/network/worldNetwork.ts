@@ -22,6 +22,44 @@ import type { RouletteSector } from '../activities/rouletteGame';
 import type { PlayerEconomyStats, UwuTransferRecord } from '../economy/worldEconomy';
 import type { PublicShotgunView, DuelLastEvent, ShotgunItem } from '../activities/shotgunDuel';
 import type { ClubFxEvent } from '../activities/clubNeon';
+import type { BarWireCode, BarZoneFxEvent, PeerBarFx } from '../activities/barTypes';
+
+const VALID_BAR_CODES = new Set<string>(['a', 'c', 'l', 'p', 'n', 'g']);
+
+function hydratePeerBarFx(raw: unknown, nowMs: number): PeerBarFx | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    if (!Array.isArray(obj.s)) return null;
+    const s: BarWireCode[] = [];
+    for (let i = 0; i < obj.s.length && s.length < 2; i++) {
+        const code = obj.s[i];
+        if (typeof code === 'string' && VALID_BAR_CODES.has(code) && !s.includes(code as BarWireCode)) {
+            s.push(code as BarWireCode);
+        }
+    }
+    const rawTier = typeof obj.t === 'number' && Number.isFinite(obj.t) ? Math.round(obj.t) : 1;
+    const t: 1 | 2 | 3 = rawTier >= 3 ? 3 : rawTier === 2 ? 2 : 1;
+    const boRemMs =
+        typeof obj.boRemMs === 'number' && Number.isFinite(obj.boRemMs) && obj.boRemMs > 0
+            ? Math.min(10000, Math.round(obj.boRemMs))
+            : 0;
+    if (s.length === 0 && boRemMs <= 0) return null;
+    const out: PeerBarFx = { s, t };
+    if (boRemMs > 0) {
+        out.boRemMs = boRemMs;
+        out.boEndsAtMs = nowMs + boRemMs;
+    }
+    return out;
+}
+
+function getBarFxSig(fx: PeerBarFx | null | undefined): string {
+    if (!fx) return '';
+    const boActive = Boolean(
+        (typeof fx.boEndsAtMs === 'number' && fx.boEndsAtMs > Date.now()) ||
+            ((fx.boRemMs ?? 0) > 0 && typeof fx.boEndsAtMs !== 'number')
+    );
+    return `${fx.s.join('')}:${fx.t}:${boActive ? 1 : 0}`;
+}
 
 function dataSafeNum(v: unknown, fallback: number): number {
     return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
@@ -73,6 +111,7 @@ export class WorldNetworkManager {
     private currentZoneName: 'casino' | 'forest' | 'museum' = 'casino';
     private localUserId: string;
     private localPlayerState: PlayerAvatarState;
+    private localBarFx: PeerBarFx | null = null;
     private remotePlayers = new Map<string, RemotePlayer>();
     private peerEconomyStats = new Map<string, PlayerEconomyStats>();
 
@@ -89,6 +128,7 @@ export class WorldNetworkManager {
         danceMove: DanceMoveType;
         isSpeaking: boolean;
         zone: 'casino' | 'forest' | 'museum';
+        fxSig: string;
         sentAt: number;
     } | null = null;
 
@@ -113,6 +153,7 @@ export class WorldNetworkManager {
     public onForestEventReceived: (payload: any) => void = () => {};
     public onMuseumEventReceived: (payload: any) => void = () => {};
     public onDojoPvPReceived: (payload: DojoPvPEvent) => void = () => {};
+    public onBarFxReceived: (payload: BarZoneFxEvent) => void = () => {};
 
     // Economy & P2P Transfer Callbacks
     public onStatsUpdated: (stats: PlayerEconomyStats) => void = () => {};
@@ -148,8 +189,24 @@ export class WorldNetworkManager {
         return zonePeerCount > 15 ? 200 : 125;
     }
 
+    private serializeWireBarFx(now = Date.now()): PeerBarFx | null {
+        const fx = this.localBarFx;
+        if (!fx) return null;
+        const wire: PeerBarFx = { s: fx.s.slice(0, 2), t: fx.t };
+        const rem =
+            typeof fx.boEndsAtMs === 'number'
+                ? Math.max(0, Math.min(10000, Math.round(fx.boEndsAtMs - now)))
+                : typeof fx.boRemMs === 'number'
+                  ? Math.max(0, Math.min(10000, Math.round(fx.boRemMs)))
+                  : 0;
+        if (rem > 0) wire.boRemMs = rem;
+        if (wire.s.length === 0 && !wire.boRemMs) return null;
+        return wire;
+    }
+
     private buildPresencePayload() {
-        return {
+        const fx = this.serializeWireBarFx();
+        const payload: Record<string, any> = {
             id: this.localUserId,
             username: this.localPlayerState.username,
             displayName: this.localPlayerState.displayName,
@@ -163,6 +220,8 @@ export class WorldNetworkManager {
             wins: this.localPlayerState.wins ?? 0,
             losses: this.localPlayerState.losses ?? 0
         };
+        if (fx) payload.fx = fx;
+        return payload;
     }
 
     private cancelPendingGbSyncReq() {
@@ -217,6 +276,9 @@ export class WorldNetworkManager {
                     if (typeof payload.chips === 'number') p.chips = payload.chips;
                     if (typeof payload.wins === 'number') p.wins = payload.wins;
                     if (typeof payload.losses === 'number') p.losses = payload.losses;
+                    if ('fx' in payload) {
+                        p.barFx = hydratePeerBarFx(payload.fx, Date.now());
+                    }
                     p.lastNetworkTs = Date.now();
                 } else {
                     const zName = (payload.zone || zone) as 'casino' | 'forest' | 'museum';
@@ -242,6 +304,7 @@ export class WorldNetworkManager {
                         losses: dataSafeNum(payload.losses, 0),
                         zone: zName,
                         layoutVersion: LAYOUT_VERSION,
+                        barFx: 'fx' in payload ? hydratePeerBarFx(payload.fx, Date.now()) : null,
                         lastNetworkTs: Date.now()
                     });
                     this.onPeerJoined(payload.id, this.hasInitialPresenceSynced);
@@ -304,6 +367,13 @@ export class WorldNetworkManager {
             .on('broadcast', { event: 'roulette_spin' }, ({ payload }: any) => {
                 if (!payload) return;
                 this.onRouletteSpinResult(payload.winner);
+            })
+            .on('broadcast', { event: 'bar_fx' }, ({ payload }: any) => {
+                if (!payload || typeof payload !== 'object') return;
+                if (payload.kind !== 'puke' && payload.kind !== 'cheers') return;
+                if (payload.zone && payload.zone !== this.currentZoneName) return;
+                if (payload.userId === this.localUserId) return;
+                this.onBarFxReceived(payload as BarZoneFxEvent);
             })
             .on('broadcast', { event: 'webrtc_signal' }, ({ payload }: any) => {
                 if (!payload || payload.to !== this.localUserId) return;
@@ -445,6 +515,7 @@ export class WorldNetworkManager {
                                     losses: data.losses ?? 0,
                                     zone: peerZone,
                                     layoutVersion: peerLv,
+                                    barFx: hydratePeerBarFx(data.fx, Date.now()),
                                     lastNetworkTs: Date.now()
                                 });
                                 newlyJoined.push(data.id);
@@ -458,6 +529,7 @@ export class WorldNetworkManager {
                                     }
                                 }
                                 existing.layoutVersion = peerLv;
+                                existing.barFx = hydratePeerBarFx(data.fx, Date.now());
                             }
                         }
                     }
@@ -549,6 +621,9 @@ export class WorldNetworkManager {
         }
 
         // Dirty/delta check: suppress idle duplicate frames (send only on meaningful change or 15s keepalive)
+        const wireFx = this.serializeWireBarFx(now);
+        const fxSig = getBarFxSig(wireFx);
+        const fxChanged = !this.lastSentPos || this.lastSentPos.fxSig !== fxSig;
         if (!force && this.lastSentPos) {
             const p = this.lastSentPos;
             const unchanged =
@@ -559,14 +634,15 @@ export class WorldNetworkManager {
                 isDancing === p.isDancing &&
                 danceMove === p.danceMove &&
                 isSpeaking === p.isSpeaking &&
-                zone === p.zone;
+                zone === p.zone &&
+                fxSig === p.fxSig;
             if (unchanged && now - p.sentAt < 15000) {
                 return;
             }
         }
 
         this.lastBroadcastTime = now;
-        this.lastSentPos = { x, y, dir, isWalking, isDancing, danceMove, isSpeaking, zone, sentAt: now };
+        this.lastSentPos = { x, y, dir, isWalking, isDancing, danceMove, isSpeaking, zone, fxSig, sentAt: now };
 
         if (this.channel) {
             const payload: Record<string, any> = {
@@ -581,6 +657,9 @@ export class WorldNetworkManager {
                 isSpeaking,
                 zone
             };
+            if (force || fxChanged) {
+                payload.fx = wireFx;
+            }
             // Only attach compact avatar & stats on forced state transitions (never send base64 in 10Hz movement packets!)
             if (force) {
                 payload.avatarUrl = toCompactAvatarUrl(this.localPlayerState.avatarUrl);
@@ -808,6 +887,41 @@ export class WorldNetworkManager {
             type: 'broadcast',
             event: 'casino_jackpot',
             payload: { username, game, amount }
+        });
+    }
+
+    public setLocalBarFx(fx: PeerBarFx | null): void {
+        const prevSig = getBarFxSig(this.serializeWireBarFx());
+        this.localBarFx = fx;
+        const nextWire = this.serializeWireBarFx();
+        const nextSig = getBarFxSig(nextWire);
+        if (prevSig === nextSig) return;
+        if (this.globalChannel && typeof this.globalChannel.track === 'function') {
+            try {
+                void this.globalChannel.track(this.buildPresencePayload());
+            } catch {}
+        }
+        if (this.channel) {
+            this.broadcastPosition(
+                this.localPlayerState.x,
+                this.localPlayerState.y,
+                this.localPlayerState.dir,
+                this.localPlayerState.isWalking,
+                this.localPlayerState.isDancing,
+                this.localPlayerState.isSpeaking,
+                this.localPlayerState.danceMove || 'disco',
+                true,
+                this.currentZoneName
+            );
+        }
+    }
+
+    public broadcastBarFxEvent(ev: BarZoneFxEvent): void {
+        if (!this.channel) return;
+        this.channel.send({
+            type: 'broadcast',
+            event: 'bar_fx',
+            payload: ev
         });
     }
 

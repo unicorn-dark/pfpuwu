@@ -31,6 +31,8 @@ export class ClubAudioEngine {
     private activeTrack: DJTrack = DJ_TRACKS[0];
     private currentTrackId = DJ_TRACKS[0].id;
     private tempoRatio = 1;
+    private fxTempoMult = 1;
+    private fxPitchMult = 1;
     private musicMuted = false;
     private playing = false;
 
@@ -82,7 +84,18 @@ export class ClubAudioEngine {
     }
 
     public getEffectiveBpm(): number {
-        return Math.round(this.activeTrack.bpm * this.tempoRatio);
+        return Math.max(42, Math.round(this.activeTrack.bpm * this.tempoRatio * this.fxTempoMult));
+    }
+
+    public setLocalFxRate(tempoMult: number, pitchMult: number): void {
+        const ct = Number.isFinite(tempoMult) ? Math.max(0.65, Math.min(1.35, tempoMult)) : 1;
+        const cp = Number.isFinite(pitchMult) ? Math.max(0.65, Math.min(1.35, pitchMult)) : 1;
+        this.fxTempoMult = ct;
+        this.fxPitchMult = cp;
+    }
+
+    public getLocalFxRate(): { tempoMult: number; pitchMult: number } {
+        return { tempoMult: this.fxTempoMult, pitchMult: this.fxPitchMult };
     }
 
     public setTempoRatio(ratio: number): void {
@@ -207,7 +220,7 @@ export class ClubAudioEngine {
         }
 
         while (this.nextStepTime < ctx.currentTime + LOOKAHEAD_SEC) {
-            const effBpm = Math.max(55, this.activeTrack.bpm * this.tempoRatio);
+            const effBpm = Math.max(42, this.activeTrack.bpm * this.tempoRatio * this.fxTempoMult);
             const sixteenthSec = 60 / effBpm / 4;
             this.scheduleSixteenth(ctx, out, this.activeTrack, this.stepIdx, this.nextStepTime, sixteenthSec);
 
@@ -247,7 +260,7 @@ export class ClubAudioEngine {
                     const osc = ctx.createOscillator();
                     const gain = ctx.createGain();
                     osc.type = track.wave;
-                    osc.frequency.setValueAtTime(noteFreq, t);
+                    osc.frequency.setValueAtTime(noteFreq * this.fxPitchMult, t);
                     gain.gain.setValueAtTime(0.0008, t);
                     gain.gain.linearRampToValueAtTime(0.038, t + 0.035);
                     gain.gain.exponentialRampToValueAtTime(0.0006, t + 0.72);
@@ -259,7 +272,7 @@ export class ClubAudioEngine {
                 }
                 if (eighthIdx % 4 === 0) {
                     const bassFreq = track.bassNotes[Math.floor(eighthIdx / 2) % track.bassNotes.length];
-                    this.playWarmPad(ctx, out, t, bassFreq * 2, 1.35, 0.024);
+                    this.playWarmPad(ctx, out, t, bassFreq * 2 * this.fxPitchMult, 1.35, 0.024);
                 }
             }
             return;
@@ -294,7 +307,7 @@ export class ClubAudioEngine {
                     const osc = ctx.createOscillator();
                     const g = ctx.createGain();
                     osc.type = track.genre === 'Lo-Fi' ? 'triangle' : 'sawtooth';
-                    osc.frequency.setValueAtTime(freq, t);
+                    osc.frequency.setValueAtTime(freq * this.fxPitchMult, t);
                     g.gain.setValueAtTime(0.0008, t);
                     g.gain.linearRampToValueAtTime(vol, t + 0.012);
                     g.gain.exponentialRampToValueAtTime(0.0006, t + dur);
@@ -396,7 +409,7 @@ export class ClubAudioEngine {
                 const bf = ctx.createBiquadFilter();
                 const bg = ctx.createGain();
                 bass.type = track.bassWave;
-                bass.frequency.setValueAtTime(freq, t);
+                bass.frequency.setValueAtTime(freq * this.fxPitchMult, t);
                 bf.type = 'lowpass';
                 bf.frequency.setValueAtTime(track.genre === 'DnB' ? 380 : 720, t);
                 const dur = track.genre === 'DnB' ? 0.3 : 0.2;

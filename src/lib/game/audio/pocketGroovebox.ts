@@ -197,7 +197,9 @@ export class PocketGrooveboxEngine {
 		if (!g) return;
 		this.graph = null;
 		this.lastAppliedKey = '';
+		const prevExt = this.schedState.externalNodeBudget;
 		this.schedState = createStepSchedulerState();
+		this.schedState.externalNodeBudget = prevExt;
 
 		const destroy = () => {
 			if (this.pendingDestroyGraph === g) {
@@ -254,6 +256,10 @@ export class PocketGrooveboxEngine {
 
 	public isPlaying(): boolean {
 		return this.playing;
+	}
+
+	public setExternalNodeBudget(nodes: number): void {
+		this.schedState.externalNodeBudget = Math.max(0, Math.round(Number.isFinite(nodes) ? nodes : 0));
 	}
 
 	public setPunchFx(fx: GrooveboxPunchFxId | null): void {

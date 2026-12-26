@@ -42,6 +42,7 @@ export class LazyPocketGrooveboxProxy implements IGrooveboxAudio {
         | { kind: 'v2'; patternIdx: number; stepFrac: number; force: boolean }
         | null = null;
     private pendingPreview: { trackId: GrooveboxTrackId | GrooveboxV2TrackId; degree?: number } | null = null;
+    private pendingExtNodeBudget = 0;
 
     public preload(): Promise<PocketGrooveboxEngine | null> {
         if (this.real) return Promise.resolve(this.real);
@@ -50,6 +51,7 @@ export class LazyPocketGrooveboxProxy implements IGrooveboxAudio {
                 .then((mod) => {
                     const engine = mod.pocketGroovebox;
                     this.real = engine;
+                    engine.setExternalNodeBudget(this.pendingExtNodeBudget);
                     if (this.pendingPunchFx !== null) {
                         engine.setPunchFx(this.pendingPunchFx);
                     }
@@ -183,6 +185,12 @@ export class LazyPocketGrooveboxProxy implements IGrooveboxAudio {
 
     public teardownIfIdle(delayMs = 150): void {
         this.real?.teardownIfIdle(delayMs);
+    }
+
+    public setExternalNodeBudget(nodes: number): void {
+        const clamped = Math.max(0, Math.round(Number.isFinite(nodes) ? nodes : 0));
+        this.pendingExtNodeBudget = clamped;
+        this.real?.setExternalNodeBudget(clamped);
     }
 
     public dispose(): void {
