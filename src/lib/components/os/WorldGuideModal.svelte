@@ -29,7 +29,7 @@
             <div class="guide-grid">
                 <div class="guide-card">
                     <div class="guide-card-title">🍸 Neon Bar & Stash</div>
-                    <p>Free open bar! Sip neon shots, cosmic blotter, syrup, balloons & more with whole-world FX.</p>
+                    <p>Free open bar! Alcohol, Cocaine, LSD, Lean, Nitrous &amp; Absinthe with whole-world FX.</p>
                     <button class="win98-btn" onclick={() => { onClose(); onTeleport(CASINO_STATIONS.bar.teleport.x, CASINO_STATIONS.bar.teleport.y, "Neon Bar", "casino"); }}>Teleport</button>
                 </div>
                 <div class="guide-card">

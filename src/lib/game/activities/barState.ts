@@ -52,7 +52,7 @@ export const BAR_SUBSTANCE_CATALOG: Record<BarSubstanceId, BarSubstanceSpec> = {
     alcohol: {
         id: 'alcohol',
         code: 'a',
-        name: 'Neon Shots',
+        name: 'Alcohol',
         icon: '🥃',
         tagline: 'Stagger weave, double-vision & wildcards',
         accent: '#ff9100',
@@ -63,7 +63,7 @@ export const BAR_SUBSTANCE_CATALOG: Record<BarSubstanceId, BarSubstanceSpec> = {
     cocaine: {
         id: 'cocaine',
         code: 'c',
-        name: 'Neon Snow',
+        name: 'Cocaine',
         icon: '❄️',
         tagline: '1.55× sprint, Sandevistan ghosts & hyper focus',
         accent: '#00f0ff',
@@ -73,7 +73,7 @@ export const BAR_SUBSTANCE_CATALOG: Record<BarSubstanceId, BarSubstanceSpec> = {
     lsd: {
         id: 'lsd',
         code: 'l',
-        name: 'Cosmic Blotter',
+        name: 'LSD',
         icon: '🌈',
         tagline: '6-fold prism, intergalactic nebula & Lydian echo',
         accent: '#d500f9',
@@ -83,7 +83,7 @@ export const BAR_SUBSTANCE_CATALOG: Record<BarSubstanceId, BarSubstanceSpec> = {
     lean: {
         id: 'lean',
         code: 'p',
-        name: 'Purple Syrup',
+        name: 'Lean',
         icon: '🍇',
         tagline: 'Slow-mo drip, screwed tempo & chill lean',
         accent: '#9c27b0',
@@ -93,7 +93,7 @@ export const BAR_SUBSTANCE_CATALOG: Record<BarSubstanceId, BarSubstanceSpec> = {
     nitrous: {
         id: 'nitrous',
         code: 'n',
-        name: 'Galaxy Balloon',
+        name: 'Nitrous',
         icon: '🎈',
         tagline: '2.4 Hz shockwave rings, zero-G hops & wah-wah',
         accent: '#76ff03',
@@ -103,7 +103,7 @@ export const BAR_SUBSTANCE_CATALOG: Record<BarSubstanceId, BarSubstanceSpec> = {
     absinthe: {
         id: 'absinthe',
         code: 'g',
-        name: 'Green Fairy',
+        name: 'Absinthe',
         icon: '🧚',
         tagline: 'Emerald mist, astral silhouette & celesta shimmer',
         accent: '#00e676',
