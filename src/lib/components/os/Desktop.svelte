@@ -1,11 +1,14 @@
 <script lang="ts">
-    import { onMount } from "svelte";
+    import { onMount, onDestroy } from "svelte";
     import {
         APP_REGISTRY,
         activeWindows,
         openWindow,
         openChatDrawer,
-        highestZIndex
+        highestZIndex,
+        hydrateDesktopLayout,
+        armDesktopLayoutPersistence,
+        flushDesktopLayoutPersistence
     } from "$lib/stores/os";
     import { initAuth } from "$lib/stores/auth";
     import Window from "./Window.svelte";
@@ -14,16 +17,14 @@
     import ChatboxApp from "./ChatboxApp.svelte";
     import MemeExplorerApp from "./MemeExplorerApp.svelte";
     import SoundManager from "./SoundManager.svelte";
-    import XAuthModal from "./XAuthModal.svelte";
-    import AvatarCustomizerModal from "./AvatarCustomizerModal.svelte";
     import {
         userProfile,
         showAuthModal,
         authModalReason,
         showAvatarCustomizer
     } from "$lib/stores/auth";
+    import type { AsyncAppId } from "./asyncApps";
 
-    type AsyncAppId = "uwu-world" | "namecard" | "roadmap" | "minesweeper" | "privateers-blog";
     let loadedAsyncApps = $state<Partial<Record<AsyncAppId, any>>>({});
     const pendingAppLoads = new Set<AsyncAppId>();
 
@@ -33,7 +34,9 @@
             appId !== "namecard" &&
             appId !== "roadmap" &&
             appId !== "minesweeper" &&
-            appId !== "privateers-blog"
+            appId !== "privateers-blog" &&
+            appId !== "x-auth-modal" &&
+            appId !== "avatar-customizer-modal"
         ) {
             return;
         }
@@ -63,17 +66,28 @@
         openWindow(def.id, def.title, def.defaultWidth, def.defaultHeight);
     };
 
-    // Also pre-load any async window opened directly via Start menu / Taskbar
+    // Also pre-load any async window or on-demand auth/avatar modal when opened
     $effect(() => {
         for (const win of $activeWindows) {
             if (win.isOpen) {
                 void ensureAsyncAppLoaded(win.id);
             }
         }
+        if ($showAuthModal) {
+            void ensureAsyncAppLoaded("x-auth-modal");
+        }
+        if ($showAvatarCustomizer) {
+            void ensureAsyncAppLoaded("avatar-customizer-modal");
+        }
     });
+
+    const handlePageHide = () => {
+        flushDesktopLayoutPersistence();
+    };
 
     onMount(() => {
         initAuth();
+        window.addEventListener("pagehide", handlePageHide);
 
         let path = window.location.pathname.toLowerCase();
         if (path.length > 1 && path.endsWith("/")) {
@@ -85,48 +99,44 @@
             return;
         }
 
-        switch (path) {
-            case "/pfp":
-                launchApp("pfp-app");
-                break;
-            case "/namecard":
-                launchApp("namecard");
-                break;
-            case "/chat":
-                openChatDrawer();
-                break;
-            case "/explorer":
-                launchApp("meme-explorer");
-                break;
-            case "/roadmap":
-                launchApp("roadmap");
-                break;
-            case "/world":
-                launchApp("uwu-world");
-                break;
-            case "/blog":
-                launchApp("privateers-blog");
-                break;
-            case "/paint":
-                launchApp("jspaint");
-                break;
-            case "/minesweeper":
-                launchApp("minesweeper");
-                break;
-            case "/":
-            default:
-                // On opening the site: Meme Explorer is open on top, PFP Maker is open under it
-                launchApp("pfp-app");
-                launchApp("meme-explorer");
-                break;
+        const routeApp = APP_REGISTRY.find((a) => a.route === path);
+        if (routeApp) {
+            // Deep-link routes open ONLY the requested window (using any saved position/size)
+            // without mounting unrelated `/` windows or overwriting the user's `/` open-window set.
+            hydrateDesktopLayout({ restoreOpenWindows: false });
+            armDesktopLayoutPersistence(false);
+            launchApp(routeApp.id);
+            return;
+        }
+
+        // Default `/` route: restore persisted open/minimized windows, z-order & geometry if present
+        const restored = hydrateDesktopLayout({ restoreOpenWindows: true });
+        if (!restored) {
+            // First-time visitor: Meme Explorer on top, PFP Maker underneath
+            launchApp("pfp-app");
+            launchApp("meme-explorer");
+        }
+        armDesktopLayoutPersistence(true);
+    });
+
+    onDestroy(() => {
+        flushDesktopLayoutPersistence();
+        if (typeof window !== "undefined") {
+            window.removeEventListener("pagehide", handlePageHide);
         }
     });
 </script>
 
 <div class="desktop">
     <SoundManager />
-    <XAuthModal />
-    <AvatarCustomizerModal />
+    {#if loadedAsyncApps["x-auth-modal"]}
+        {@const AuthModalComp = loadedAsyncApps["x-auth-modal"]}
+        <AuthModalComp />
+    {/if}
+    {#if loadedAsyncApps["avatar-customizer-modal"]}
+        {@const AvatarModalComp = loadedAsyncApps["avatar-customizer-modal"]}
+        <AvatarModalComp />
+    {/if}
 
     <div class="workspace">
         <div class="shortcuts">
@@ -188,14 +198,19 @@
                     zIndex={win.zIndex}
                     initialWidth={win.width}
                     initialHeight={win.height}
+                    initialLeft={win.left}
+                    initialTop={win.top}
                     isMinimized={win.isMinimized}
                     minWidth={appDef?.minWidth || 250}
                     minHeight={appDef?.minHeight || 150}
-                    initialMaximized={appDef?.initialMaximized ?? false}
+                    initialMaximized={win.isMaximized ?? appDef?.initialMaximized ?? false}
                 >
                     {#if win.id === "pfp-app"}
                         <div class="app-content">
-                            <PfpMaker />
+                            <PfpMaker
+                                isMinimized={win.isMinimized}
+                                isFocused={win.zIndex === $highestZIndex}
+                            />
                         </div>
                     {:else if win.id === "namecard"}
                         <div class="app-content">

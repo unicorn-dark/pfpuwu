@@ -16,6 +16,7 @@
 		type ShotgunMatchState
 	} from '$lib/game/activities/shotgunDuel';
 	import type { DojoPvPEvent, DojoPvPLobby } from '$lib/game/network/worldNetwork';
+	import { decodeAvatarTraitsUrl, renderTransparentAvatar } from '$lib/utils/avatar';
 	import { PARK_FX_CONTEXT_KEY, type ParkFxContext } from './parkTypes';
 
 	interface OnlinePlayerInfo {
@@ -69,6 +70,42 @@
 
 	const SHOGUN_AVATAR = '/images/dojo_shogun_bot.png';
 	const FALLBACK_AVATAR = '/unicorn.png';
+
+	/**
+	 * Hydrates compact `/unicorn.png?t=...` PvP trait URLs while preserving static assets
+	 * like `/images/dojo_shogun_bot.png` untouched.
+	 */
+	function hydrateDojoPortrait(node: HTMLImageElement, initialUrl?: string | null) {
+		let currentUrl = initialUrl;
+
+		function update(url?: string | null) {
+			currentUrl = url;
+			if (!url) {
+				node.src = FALLBACK_AVATAR;
+				return;
+			}
+			const decoded = decodeAvatarTraitsUrl(url);
+			if (!decoded) {
+				node.src = url;
+				return;
+			}
+			renderTransparentAvatar(decoded, 128, false).then(({ dataUrl }) => {
+				if (currentUrl === url && dataUrl) {
+					node.src = dataUrl;
+				}
+			});
+		}
+
+		update(initialUrl);
+		return { update };
+	}
+
+	function handleAvatarError(e: Event) {
+		const img = e.currentTarget as HTMLImageElement | null;
+		if (img && !img.src.endsWith(FALLBACK_AVATAR)) {
+			img.src = FALLBACK_AVATAR;
+		}
+	}
 
 	const ITEM_META: Record<ShotgunItem, { icon: string; label: string; tip: string }> = {
 		peek: { icon: '🔍', label: 'Peek', tip: 'Secretly inspect the next shell in the chamber' },
@@ -1313,7 +1350,13 @@
 				onclick={() => handleFire('opponent')}
 			>
 				<div class="opp-avatar-wrap">
-					<img src={oppAvatar} alt="@{oppName}" class="opp-avatar-img" />
+					<img
+						src={oppAvatar}
+						use:hydrateDojoPortrait={oppAvatar}
+						onerror={handleAvatarError}
+						alt="@{oppName}"
+						class="opp-avatar-img"
+					/>
 					{#if isOppCuffed}
 						<div class="cuffs-badge" title="Cuffed — next turn skipped">⛓️ CUFFED</div>
 					{/if}
@@ -1406,7 +1449,12 @@
 			<div class="idle-overlay">
 				{#if arenaMode === 'solo'}
 					<div class="solo-card">
-						<img src={SHOGUN_AVATAR} alt="Shogun Bot" class="solo-bot-img" />
+						<img
+							src={SHOGUN_AVATAR}
+							onerror={handleAvatarError}
+							alt="Shogun Bot"
+							class="solo-bot-img"
+						/>
 						<div class="solo-copy">
 							<h3>🔫 BUCKSHOT DUEL — SOLO</h3>
 							<p>4 HP · 4 Tactical Items · Self-Blank = <strong>+0.5× Pot &amp; Extra Turn</strong> · Win to risk <strong>🔥 Double or Nothing</strong>!</p>
@@ -1454,7 +1502,13 @@
 							{:else}
 								{#each mergedLobbies as tbl (tbl.matchId)}
 									<div class="lobby-row">
-										<img src={tbl.hostAvatarUrl || FALLBACK_AVATAR} alt="" class="lobby-ava" />
+										<img
+											src={tbl.hostAvatarUrl || FALLBACK_AVATAR}
+											use:hydrateDojoPortrait={tbl.hostAvatarUrl || FALLBACK_AVATAR}
+											onerror={handleAvatarError}
+											alt=""
+											class="lobby-ava"
+										/>
 										<div class="lobby-meta">
 											<strong>@{tbl.hostUsername}</strong>
 											<span>{tbl.wager.toLocaleString()} $UWU · Pot {(tbl.wager * 2).toLocaleString()}</span>
@@ -2014,7 +2068,7 @@
 		width: 108px;
 		height: 108px;
 		object-fit: contain;
-		image-rendering: pixelated;
+		image-rendering: auto;
 		filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.85));
 	}
 
@@ -2367,7 +2421,7 @@
 		width: 84px;
 		height: 84px;
 		object-fit: contain;
-		image-rendering: pixelated;
+		image-rendering: auto;
 		flex-shrink: 0;
 	}
 

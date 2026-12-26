@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onDestroy } from "svelte";
     import {
         LAYER_ORDER,
         BACKGROUND_OPTIONS,
@@ -12,6 +13,54 @@
         requireXLogin,
         savePersonaAvatar
     } from "$lib/stores/auth";
+
+    let {
+        isMinimized = false,
+        isFocused = true
+    }: { isMinimized?: boolean; isFocused?: boolean } = $props();
+
+    let hasBeenRevealed = $state(false);
+    $effect(() => {
+        if (isFocused && !isMinimized && !hasBeenRevealed) {
+            hasBeenRevealed = true;
+        }
+    });
+
+    // Component-scoped active-slot cache for original 2048x2048 PNG layers (strictly <= 9 active slots,
+    // never touching shared traitImageCache <= 32 MiB / <= 512px budget; cleared completely on destroy).
+    const hdSlotCache = new Map<string, { src: string; img: HTMLImageElement }>();
+    const hdInflight = new Map<string, Promise<HTMLImageElement | null>>();
+
+    function getActiveHdSlotImage(slotKey: string, src: string): Promise<HTMLImageElement | null> {
+        const existing = hdSlotCache.get(slotKey);
+        if (existing && existing.src === src) {
+            return Promise.resolve(existing.img);
+        }
+        const pending = hdInflight.get(src);
+        if (pending) {
+            return pending.then((img) => {
+                if (img) hdSlotCache.set(slotKey, { src, img });
+                return img;
+            });
+        }
+        const job = getCachedTraitImage(src, { hd: true, cache: false }).then((img) => {
+            if (img) hdSlotCache.set(slotKey, { src, img });
+            return img;
+        });
+        hdInflight.set(src, job);
+        job.finally(() => hdInflight.delete(src));
+        return job;
+    }
+
+    onDestroy(() => {
+        clearTimeout(tooltipTimeout);
+        hdSlotCache.clear();
+        hdInflight.clear();
+        if (canvasElement) {
+            canvasElement.width = 0;
+            canvasElement.height = 0;
+        }
+    });
 
     let currentTraits: Record<string, number> = $state({});
     LAYER_ORDER.forEach((layer) => {
@@ -42,30 +91,37 @@
 
     let renderSeq = 0;
 
-    function collectTraitPaths(activeTraits: Record<string, number>, activeRing: number): string[] {
-        const imagePathsToLoad: string[] = [];
+    interface TraitLayerSpec {
+        slotKey: string;
+        src: string;
+    }
+
+    function collectTraitLayers(activeTraits: Record<string, number>, activeRing: number): TraitLayerSpec[] {
+        const layers: TraitLayerSpec[] = [];
 
         LAYER_ORDER.forEach((layerName) => {
             if (layerName === "body" && activeRing > 0) {
-                imagePathsToLoad.push(
-                    `/traits/ring/top-ring-${RING_OPTIONS[activeRing].id}.png`
-                );
+                layers.push({
+                    slotKey: "top-ring",
+                    src: `/traits/ring/top-ring-${RING_OPTIONS[activeRing].id}.png`
+                });
             }
             if (layerName === "accessory" && activeRing > 0) {
-                imagePathsToLoad.push(
-                    `/traits/ring/bottom-ring-${RING_OPTIONS[activeRing].id}.png`
-                );
+                layers.push({
+                    slotKey: "bottom-ring",
+                    src: `/traits/ring/bottom-ring-${RING_OPTIONS[activeRing].id}.png`
+                });
             }
 
             const selectedTraitIndex = activeTraits[layerName];
             const traitObj = TRAITS[layerName][selectedTraitIndex];
 
             if (traitObj && traitObj.src !== null) {
-                imagePathsToLoad.push(traitObj.src);
+                layers.push({ slotKey: layerName, src: traitObj.src });
             }
         });
 
-        return imagePathsToLoad;
+        return layers;
     }
 
     async function drawComposite(
@@ -73,21 +129,30 @@
         activeTraits: Record<string, number>,
         activeBg: number,
         activeRing: number,
-        options?: { hd?: boolean; seq?: number }
+        options?: { hd?: boolean; seq?: number; targetSize?: number }
     ) {
-        const ctx = targetCanvas.getContext("2d");
-        if (!ctx) return;
-
-        const imagePathsToLoad = collectTraitPaths(activeTraits, activeRing);
+        const layers = collectTraitLayers(activeTraits, activeRing);
         const useHd = Boolean(options?.hd);
         const images = await Promise.all(
-            imagePathsToLoad.map((src) =>
-                getCachedTraitImage(src, { hd: useHd, cache: !useHd })
+            layers.map(({ slotKey, src }) =>
+                useHd
+                    ? getActiveHdSlotImage(slotKey, src)
+                    : getCachedTraitImage(src, { hd: false, cache: true })
             )
         );
 
-        // Drop stale async renders from rapid Randomize clicks
+        // Drop stale async renders from rapid Randomize / trait clicks
         if (options?.seq !== undefined && options.seq !== renderSeq) return;
+
+        // Resize canvas backing store right before painting so upgrading 256 -> 2048 never flashes blank
+        const desiredSize = options?.targetSize ?? (useHd ? 2048 : 256);
+        if (targetCanvas.width !== desiredSize || targetCanvas.height !== desiredSize) {
+            targetCanvas.width = desiredSize;
+            targetCanvas.height = desiredSize;
+        }
+
+        const ctx = targetCanvas.getContext("2d");
+        if (!ctx) return;
 
         const bgHex = BACKGROUND_OPTIONS[activeBg].hex;
         ctx.fillStyle = bgHex;
@@ -108,16 +173,20 @@
         const activeTraits = { ...currentTraits };
         const activeRing = currentRing;
         const activeBg = currentBgIndex;
+        const useHd = hasBeenRevealed;
         const seq = ++renderSeq;
 
-        const paths = collectTraitPaths(activeTraits, activeRing);
-        const allCached = paths.every((src) => isTraitImageCached(src, { hd: false }));
+        const layers = collectTraitLayers(activeTraits, activeRing);
+        const allCached = useHd
+            ? layers.every(({ slotKey, src }) => hdSlotCache.get(slotKey)?.src === src)
+            : layers.every(({ src }) => isTraitImageCached(src, { hd: false }));
         if (!allCached) {
             isRendering = true;
         }
         try {
             await drawComposite(canvasElement, activeTraits, activeBg, activeRing, {
-                hd: false,
+                hd: useHd,
+                targetSize: useHd ? 2048 : 256,
                 seq
             });
         } finally {
@@ -194,10 +263,13 @@
             <div class="canvas-wrapper">
                 <canvas
                     bind:this={canvasElement}
-                    class:is-loading={isRendering}
-                    width="512"
-                    height="512"
+                    width="256"
+                    height="256"
                 ></canvas>
+
+                {#if isRendering}
+                    <div class="hd-loading-pill" aria-live="polite">⏳ Loading...</div>
+                {/if}
 
                 <!-- Classic Windows 98 Blue Bar Artist Credit on Image Preview -->
                 <div class="artist-credit-bar">
@@ -401,14 +473,20 @@
         aspect-ratio: 1;
         object-fit: contain;
         image-rendering: auto;
-        transition:
-            filter 0.15s ease-in-out,
-            opacity 0.15s ease-in-out;
     }
 
-    canvas.is-loading {
-        filter: blur(6px);
-        opacity: 0.6;
+    .hd-loading-pill {
+        position: absolute;
+        top: 6px;
+        left: 6px;
+        padding: 2px 6px;
+        background: rgba(0, 0, 128, 0.88);
+        color: #ffffff;
+        border: 1px solid #ffffff;
+        font-size: 10px;
+        font-weight: bold;
+        pointer-events: none;
+        z-index: 4;
     }
 
     .action-row {

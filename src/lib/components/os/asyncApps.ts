@@ -8,7 +8,9 @@ export type AsyncAppId =
     | 'namecard'
     | 'roadmap'
     | 'minesweeper'
-    | 'privateers-blog';
+    | 'privateers-blog'
+    | 'x-auth-modal'
+    | 'avatar-customizer-modal';
 
 export async function loadAsyncApp(key: AsyncAppId): Promise<any> {
     if (key === 'uwu-world') return (await import('./UwUWorldApp.svelte')).default;
@@ -16,5 +18,7 @@ export async function loadAsyncApp(key: AsyncAppId): Promise<any> {
     if (key === 'roadmap') return (await import('./Roadmap.svelte')).default;
     if (key === 'minesweeper') return (await import('./MinesweeperApp.svelte')).default;
     if (key === 'privateers-blog') return (await import('./PrivateersApp.svelte')).default;
+    if (key === 'x-auth-modal') return (await import('./XAuthModal.svelte')).default;
+    if (key === 'avatar-customizer-modal') return (await import('./AvatarCustomizerModal.svelte')).default;
     return null;
 }

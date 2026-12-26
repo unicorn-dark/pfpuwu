@@ -64,15 +64,23 @@ export function isAuthenticatedWorldUser(userId?: string | null, username?: stri
 }
 
 /**
+ * Synchronously reads any cached localStorage Graffiti Wall PNG data URL for instant frame-1 paint.
+ */
+export function readCachedLocalGraffitiWall(): string | null {
+    if (typeof window === 'undefined') return null;
+    try {
+        const cached = localStorage.getItem(LOCAL_GRAFFITI_KEY);
+        return cached && cached.startsWith('data:image/') ? cached : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Loads saved 48x32 Graffiti Wall PNG data URL from Supabase (source of truth) or localStorage fallback
  */
 export async function loadSavedGraffitiWall(): Promise<string | null> {
-    let localUrl: string | null = null;
-    if (typeof window !== 'undefined') {
-        try {
-            localUrl = localStorage.getItem(LOCAL_GRAFFITI_KEY);
-        } catch {}
-    }
+    const localUrl = readCachedLocalGraffitiWall();
 
     try {
         const { data, error } = await supabase

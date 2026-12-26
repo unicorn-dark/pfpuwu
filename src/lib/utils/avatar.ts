@@ -110,7 +110,7 @@ export async function renderTransparentAvatar(
     size = 128,
     needBlob = false
 ): Promise<{ dataUrl: string; blob: Blob | null }> {
-    if (typeof window === 'undefined') {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
         return { dataUrl: '/unicorn.png', blob: null };
     }
 
@@ -169,7 +169,10 @@ export async function renderTransparentAvatar(
 
     if (!needBlob) {
         pendingRenderPromises.set(bareKey, renderJob);
-        renderJob.finally(() => pendingRenderPromises.delete(bareKey));
+        const cleanup = () => {
+            pendingRenderPromises.delete(bareKey);
+        };
+        renderJob.then(cleanup, cleanup);
     }
 
     return renderJob;

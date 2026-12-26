@@ -1,11 +1,14 @@
 <script lang="ts">
-    import { onDestroy } from "svelte";
+    import { onMount, onDestroy } from "svelte";
     import {
         closeWindow,
         focusWindow,
         minimizeWindow,
         highestZIndex,
-        isDraggingAnyWindow
+        isDraggingAnyWindow,
+        updateWindowGeometry,
+        clampWindowGeometry,
+        layoutResetTick
     } from "$lib/stores/os";
 
     let {
@@ -16,6 +19,8 @@
         isMinimized,
         initialWidth = 400,
         initialHeight = 300,
+        initialLeft = undefined,
+        initialTop = undefined,
         minWidth = 250,
         minHeight = 150,
         initialMaximized = false,
@@ -29,23 +34,46 @@
     const restoredWidth = Math.min(initialWidth, Math.max(minWidth, vw - 24));
     const restoredHeight = Math.min(initialHeight, Math.max(minHeight, vh - 48));
     const stagger = ((zIndex % 5) - 2) * 16;
-    const restoredLeft = Math.max(0, Math.floor(vw / 2 - restoredWidth / 2 + stagger));
-    const restoredTop = Math.max(0, Math.floor((vh - 35) / 2 - restoredHeight / 2 + stagger));
+    const fallbackLeft = Math.max(0, Math.floor(vw / 2 - restoredWidth / 2 + stagger));
+    const fallbackTop = Math.max(0, Math.floor((vh - 35) / 2 - restoredHeight / 2 + stagger));
+    const clampedInit = clampWindowGeometry(
+        {
+            left: initialLeft ?? fallbackLeft,
+            top: initialTop ?? fallbackTop,
+            width: restoredWidth,
+            height: restoredHeight,
+            isMaximized: Boolean(initialMaximized)
+        },
+        { minWidth, minHeight, defaultWidth: initialWidth, defaultHeight: initialHeight },
+        vw,
+        vh
+    );
     const startMaximized = Boolean(initialMaximized && isBrowser && vw > 768);
 
-    let width = $state(startMaximized ? vw : restoredWidth);
-    let height = $state(startMaximized ? vh - 35 : restoredHeight);
-    let left = $state(startMaximized ? 0 : restoredLeft);
-    let top = $state(startMaximized ? 0 : restoredTop);
+    let width = $state(startMaximized ? vw : clampedInit.width);
+    let height = $state(startMaximized ? vh - 35 : clampedInit.height);
+    let left = $state(startMaximized ? 0 : clampedInit.left);
+    let top = $state(startMaximized ? 0 : clampedInit.top);
 
     // --- MAXIMIZE LOGIC ---
     let isMaximized = $state(startMaximized);
     let preMaxState = {
-        top: restoredTop,
-        left: restoredLeft,
-        width: restoredWidth,
-        height: restoredHeight
+        top: clampedInit.top,
+        left: clampedInit.left,
+        width: clampedInit.width,
+        height: clampedInit.height
     };
+
+    function commitGeometry() {
+        if (typeof window === "undefined" || window.innerWidth <= 768) return;
+        updateWindowGeometry(id, {
+            left: preMaxState.left,
+            top: preMaxState.top,
+            width: preMaxState.width,
+            height: preMaxState.height,
+            isMaximized
+        });
+    }
 
     function toggleMaximize() {
         if (!isMaximized) {
@@ -56,20 +84,33 @@
             height = window.innerHeight - 35;
             isMaximized = true;
         } else {
-            top = preMaxState.top;
-            left = preMaxState.left;
-            width = preMaxState.width;
-            height = preMaxState.height;
+            const clamped = clampWindowGeometry(
+                { ...preMaxState, isMaximized: false },
+                { minWidth, minHeight, defaultWidth: initialWidth, defaultHeight: initialHeight },
+                window.innerWidth,
+                window.innerHeight
+            );
+            preMaxState = {
+                top: clamped.top,
+                left: clamped.left,
+                width: clamped.width,
+                height: clamped.height
+            };
+            top = clamped.top;
+            left = clamped.left;
+            width = clamped.width;
+            height = clamped.height;
             isMaximized = false;
         }
+        commitGeometry();
     }
 
     // --- DRAG LOGIC (rAF-coalesced) ---
     let isDragging = false;
     let dragStartX: number,
         dragStartY: number,
-        initialLeft: number,
-        initialTop: number;
+        dragOriginLeft: number,
+        dragOriginTop: number;
     let dragRafId: number | null = null;
     let pendingDragX = 0;
     let pendingDragY = 0;
@@ -81,8 +122,8 @@
         isDraggingAnyWindow.set(true);
         dragStartX = e.clientX;
         dragStartY = e.clientY;
-        initialLeft = left;
-        initialTop = top;
+        dragOriginLeft = left;
+        dragOriginTop = top;
 
         focusWindow(id);
 
@@ -98,20 +139,30 @@
         dragRafId = requestAnimationFrame(() => {
             dragRafId = null;
             if (!isDragging) return;
-            left = initialLeft + (pendingDragX - dragStartX);
-            top = Math.max(0, initialTop + (pendingDragY - dragStartY));
+            left = dragOriginLeft + (pendingDragX - dragStartX);
+            top = Math.max(0, dragOriginTop + (pendingDragY - dragStartY));
         });
     }
 
     function onDragEnd() {
-        isDragging = false;
+        const hadPending = dragRafId !== null;
         if (dragRafId !== null) {
             cancelAnimationFrame(dragRafId);
             dragRafId = null;
         }
+        if (isDragging && hadPending) {
+            left = dragOriginLeft + (pendingDragX - dragStartX);
+            top = Math.max(0, dragOriginTop + (pendingDragY - dragStartY));
+        }
+        const wasDragging = isDragging;
+        isDragging = false;
         isDraggingAnyWindow.set(false);
         window.removeEventListener("mousemove", onDrag);
         window.removeEventListener("mouseup", onDragEnd);
+        if (wasDragging && !isMaximized) {
+            preMaxState = { top, left, width, height };
+            commitGeometry();
+        }
     }
 
     // --- OMNI-RESIZE LOGIC (rAF-coalesced) ---
@@ -194,14 +245,86 @@
             resizeRafId = null;
             if (isResizing) applyPendingResize();
         }
+        const wasResizing = isResizing;
         isResizing = false;
         isDraggingAnyWindow.set(false);
         activeHandle = "";
         window.removeEventListener("mousemove", onResize);
         window.removeEventListener("mouseup", onResizeEnd);
+        if (wasResizing && !isMaximized) {
+            preMaxState = { top, left, width, height };
+            commitGeometry();
+        }
     }
 
+    let lastSeenResetTick = $layoutResetTick;
+    $effect(() => {
+        const tickVal = $layoutResetTick;
+        if (tickVal === lastSeenResetTick || typeof window === "undefined") return;
+        lastSeenResetTick = tickVal;
+        const curVw = window.innerWidth;
+        const curVh = window.innerHeight;
+        const nextClamped = clampWindowGeometry(
+            {
+                left: initialLeft ?? left,
+                top: initialTop ?? top,
+                width: initialWidth,
+                height: initialHeight,
+                isMaximized: Boolean(initialMaximized)
+            },
+            { minWidth, minHeight, defaultWidth: initialWidth, defaultHeight: initialHeight },
+            curVw,
+            curVh
+        );
+        preMaxState = {
+            top: nextClamped.top,
+            left: nextClamped.left,
+            width: nextClamped.width,
+            height: nextClamped.height
+        };
+        if (initialMaximized && curVw > 768) {
+            isMaximized = true;
+            top = 0;
+            left = 0;
+            width = curVw;
+            height = curVh - 35;
+        } else {
+            isMaximized = false;
+            top = nextClamped.top;
+            left = nextClamped.left;
+            width = nextClamped.width;
+            height = nextClamped.height;
+        }
+    });
+
+    function handleViewportResize() {
+        if (isDragging || isResizing || typeof window === "undefined" || window.innerWidth <= 768) return;
+        if (isMaximized) {
+            width = window.innerWidth;
+            height = window.innerHeight - 35;
+            return;
+        }
+        const clamped = clampWindowGeometry(
+            { left, top, width, height, isMaximized: false },
+            { minWidth, minHeight, defaultWidth: initialWidth, defaultHeight: initialHeight },
+            window.innerWidth,
+            window.innerHeight
+        );
+        left = clamped.left;
+        top = clamped.top;
+        width = clamped.width;
+        height = clamped.height;
+        preMaxState = { top: clamped.top, left: clamped.left, width: clamped.width, height: clamped.height };
+    }
+
+    onMount(() => {
+        window.addEventListener("resize", handleViewportResize);
+    });
+
     onDestroy(() => {
+        if (typeof window !== "undefined") {
+            window.removeEventListener("resize", handleViewportResize);
+        }
         if (isDragging) onDragEnd();
         if (isResizing) onResizeEnd();
     });

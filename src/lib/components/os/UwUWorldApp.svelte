@@ -156,6 +156,7 @@
         executeUwuTransfer,
         claimDailyRewardRpc,
         loadSavedGraffitiWall,
+        readCachedLocalGraffitiWall,
         saveGraffitiWallState,
         loadActiveWishLanterns,
         saveNewWishLantern,
@@ -610,6 +611,7 @@
     let rouletteTick = $state(0);
 
     // Local Player Identity & Discrete Social State (hot coords live on `sim`!)
+    let isWorldMounted = $state(false);
     let activeSessionUserId = $state("");
     let isLoggingInWithX = $state(false);
     let myId = $state("");
@@ -1685,6 +1687,13 @@
             return;
         }
         hasLoadedInitialWorldData = true;
+        initPersistentGraffitiCanvas();
+
+        // Instant frame-1 cached wall while authoritative Supabase row refreshes in background
+        const cachedWall = readCachedLocalGraffitiWall();
+        if (cachedWall) {
+            applyGraffitiDataUrl(cachedWall, true);
+        }
 
         // B4 + B6-sql: 2-query Casino boot ONLY (graffiti + top-1 arcade champions without 1.5KB ghost payloads)
         loadSavedGraffitiWall().then((savedDataUrl) => {
@@ -2115,9 +2124,10 @@
     }
 
     $effect(() => {
+        const mounted = isWorldMounted;
         const profile = $userProfile;
         const loading = $authLoading;
-        if (loading) return;
+        if (!mounted || loading) return;
         if (profile && profile.id && profile.x_username) {
             if (activeSessionUserId !== profile.id) {
                 startAuthenticatedWorldSession(profile);
@@ -2182,6 +2192,7 @@
 
         // Load persistent world state once on mount (read-only preview data, zero WebSockets!)
         ensureInitialWorldDataLoaded(myUsername);
+        isWorldMounted = true;
 
         diceManager.onStateChanged = () => {
             diceTick++;
@@ -4525,6 +4536,7 @@
     // --- PERSISTENT LIVE GRAFFITI ENGINE (Never resets on join!) ---
     function initPersistentGraffitiCanvas() {
         if (typeof document === "undefined") return;
+        if (persistentGraffitiCanvas && persistentGraffitiCtx) return;
         persistentGraffitiCanvas = document.createElement("canvas");
         persistentGraffitiCanvas.width = 48;
         persistentGraffitiCanvas.height = 32;
@@ -4556,6 +4568,7 @@
 
     function applyGraffitiDataUrl(dataUrl: string, fromDbLoad = false) {
         if (!dataUrl || typeof window === "undefined") return;
+        initPersistentGraffitiCanvas();
         if (fromDbLoad && hasLiveGraffitiState) return;
         // Ignore the untouched default procedural template so a newly joined peer can never reset the wall
         if (defaultGraffitiDataUrl && dataUrl === defaultGraffitiDataUrl) return;
@@ -4641,6 +4654,7 @@
 
     async function openGraffitiModal() {
         if (!requireXAuth("Sign in with 𝕏 to paint on the Global Graffiti Wall.")) return;
+        initPersistentGraffitiCanvas();
         autoMinimizeSynthIfOpen();
         showGraffitiModal = true;
         await tick();
@@ -5427,11 +5441,14 @@
                 if (perfOn) avatarsMs += performance.now() - tAv;
             } else {
                 const tAv = perfOn ? performance.now() : 0;
+                const resolvedLocalUsername = isGhost
+                    ? "👻 Preview"
+                    : myUsername || $userProfile?.x_username?.replace(/^@/, "") || "player";
                 renderPlayerAvatar(
                     ctx,
                     {
-                        id: myId || "ghost_preview",
-                        username: isGhost ? "👻 Preview" : myUsername,
+                        id: myId || $userProfile?.id || "ghost_preview",
+                        username: resolvedLocalUsername,
                         avatarUrl: localCompactAvatarUrl,
                         x: sim.x,
                         y: sim.y,

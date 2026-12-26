@@ -9,6 +9,10 @@ const ROOT = process.cwd();
 const SRC_DIR = path.join(ROOT, 'static', 'traits');
 const OUT_DIR = path.join(ROOT, 'static', 'traits-256');
 const TARGET_SIZE = 256;
+// Overlap seam bridge for top-ring-1..8 (hard-cut at y=1428/1429 in 2048px space) so downscaling
+// never creates a subpixel alpha crack under Porter-Duff source-over compositing.
+const RING_SEAM_START_Y = 1429;
+const RING_SEAM_END_Y = 1452;
 
 function collectPngFiles(dir) {
     const out = [];
@@ -21,6 +25,47 @@ function collectPngFiles(dir) {
         }
     }
     return out;
+}
+
+async function createSourceSharp(srcPath, rel) {
+    const normRel = rel.replace(/\\/g, '/');
+    const ringMatch = normRel.match(/^ring\/top-ring-(\d+)\.png$/i);
+    if (!ringMatch) {
+        return sharp(srcPath);
+    }
+
+    const bottomPath = path.join(SRC_DIR, 'ring', `bottom-ring-${ringMatch[1]}.png`);
+    if (!fs.existsSync(bottomPath)) {
+        return sharp(srcPath);
+    }
+
+    const [topRaw, botRaw] = await Promise.all([
+        sharp(srcPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
+        sharp(bottomPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    ]);
+    if (
+        topRaw.info.width !== botRaw.info.width ||
+        topRaw.info.height !== botRaw.info.height
+    ) {
+        return sharp(srcPath);
+    }
+
+    const { width, height } = topRaw.info;
+    const patched = Buffer.from(topRaw.data);
+    const maxY = Math.min(height - 1, RING_SEAM_END_Y);
+    for (let y = RING_SEAM_START_Y; y <= maxY; y++) {
+        for (let x = 0; x < width; x++) {
+            const idx = (y * width + x) * 4;
+            if (botRaw.data[idx + 3] > patched[idx + 3]) {
+                patched[idx] = botRaw.data[idx];
+                patched[idx + 1] = botRaw.data[idx + 1];
+                patched[idx + 2] = botRaw.data[idx + 2];
+                patched[idx + 3] = botRaw.data[idx + 3];
+            }
+        }
+    }
+
+    return sharp(patched, { raw: { width, height, channels: 4 } });
 }
 
 async function main() {
@@ -41,7 +86,8 @@ async function main() {
 
         srcBytes += fs.statSync(srcPath).size;
 
-        await sharp(srcPath)
+        const pipeline = await createSourceSharp(srcPath, rel);
+        await pipeline
             .resize(TARGET_SIZE, TARGET_SIZE, {
                 fit: 'contain',
                 kernel: sharp.kernel.mitchell,

@@ -8,7 +8,8 @@
         restoreWindow,
         focusWindow,
         minimizeWindow,
-        highestZIndex
+        highestZIndex,
+        resetDesktopLayout
     } from "$lib/stores/os";
     import {
         soundEnabled,
@@ -310,6 +311,16 @@
                     </button>
                 {/each}
                 <div class="menu-divider"></div>
+                <button
+                    class="start-item"
+                    onclick={() => {
+                        startMenuOpen = false;
+                        resetDesktopLayout();
+                    }}
+                >
+                    <span class="icon">🔄</span>
+                    Reset Window Layout
+                </button>
                 {#if $userProfile}
                     <button
                         class="start-item"

@@ -44,7 +44,25 @@ export const hasAvatarChosen = derived(
 const LOCAL_PROFILE_STORAGE_KEY = 'pfpuwu_user_profile_v2';
 
 let authInitialized = false;
+let authSubscription: { unsubscribe: () => void } | null = null;
 let inFlightProfileSync: { userId: string; promise: Promise<void> } | null = null;
+
+/**
+ * Resets internal auth singleton flags (used by unit tests).
+ */
+export function resetAuthStateForTest() {
+    authInitialized = false;
+    inFlightProfileSync = null;
+    if (authSubscription) {
+        try {
+            authSubscription.unsubscribe();
+        } catch {}
+        authSubscription = null;
+    }
+    authLoading.set(true);
+    userProfile.set(null);
+    authError.set('');
+}
 
 /**
  * Strips any ring or background keys from a traits object so only valid transparent character layers remain
@@ -246,7 +264,7 @@ export async function initAuth() {
             window.history.replaceState({}, '', cleanUrl);
         }
 
-        // 1. Check cached compact profile first for instant UI hydration
+        // 1. Hydrate cached compact profile synchronously first (never block session resolution on image fetches!)
         let cached: string | null = null;
         try {
             cached = localStorage.getItem(LOCAL_PROFILE_STORAGE_KEY);
@@ -254,58 +272,94 @@ export async function initAuth() {
         if (cached) {
             try {
                 const parsed = JSON.parse(cached) as UserProfile;
-                const clean = await enforceCleanTransparentProfile(parsed);
-                userProfile.set(clean);
+                if (parsed?.id && parsed?.x_username) {
+                    const cleanTraits = sanitizeAvatarTraits(parsed.avatar_traits);
+                    const immediateProfile: UserProfile = {
+                        ...parsed,
+                        avatar_traits: cleanTraits
+                    };
+                    userProfile.set(immediateProfile);
+                    void enforceCleanTransparentProfile(immediateProfile)
+                        .then((rendered) => {
+                            const current = get(userProfile);
+                            if (
+                                current &&
+                                current.id === rendered.id &&
+                                !current.avatar_url?.startsWith('data:image/')
+                            ) {
+                                userProfile.set({ ...current, avatar_url: rendered.avatar_url });
+                            }
+                        })
+                        .catch(() => {});
+                }
             } catch {}
         }
 
-        // 2. Subscribe to auth changes (handles INITIAL_SESSION + OAuth/token updates single-flight!)
-        let initialSettled = false;
-        let resolveInitial!: () => void;
-        const initialReady = new Promise<void>((resolve) => {
-            resolveInitial = resolve;
-        });
-
-        supabase.auth.onAuthStateChange(async (event, session) => {
-            try {
-                if (session?.user) {
-                    await syncSupabaseUserProfile(session.user);
-                    authError.set('');
-                    if (event === 'SIGNED_IN') {
-                        showAuthModal.set(false);
-                    }
-                    await notifyAuthPopupParentIfApplicable(get(userProfile));
-                } else if (event === 'INITIAL_SESSION' || event === 'SIGNED_OUT') {
-                    // No session on boot (never fire anonymous refreshSession() RTT) or explicit sign-out
-                    userProfile.set(null);
-                    removeLocalProfileSafely();
-                }
-            } finally {
-                if (event === 'INITIAL_SESSION' && !initialSettled) {
-                    initialSettled = true;
-                    resolveInitial();
-                }
-            }
-        });
-
-        // Safety fallback in case INITIAL_SESSION never fires promptly
-        await Promise.race([
-            initialReady,
-            new Promise<void>((resolve) => setTimeout(resolve, 1500))
+        // 2. Settle initial Supabase session BEFORE registering onAuthStateChange.
+        //    This lets GoTrueClient.initializePromise (including any expired-JWT _recoverAndRefresh
+        //    or #access_token= redirect) complete with zero subscribers waiting on DB calls.
+        let session: any = null;
+        let sessionTimedOut = false;
+        const sessionRes = await Promise.race([
+            supabase.auth.getSession().then((res) => ({ timedOut: false, res })),
+            new Promise<{ timedOut: true; res: null }>((resolve) =>
+                setTimeout(() => resolve({ timedOut: true, res: null }), 4000)
+            )
         ]);
-        if (!initialSettled) {
-            const {
-                data: { session }
-            } = await supabase.auth.getSession();
-            if (session?.user) {
-                await syncSupabaseUserProfile(session.user);
-                authError.set('');
-                await notifyAuthPopupParentIfApplicable(get(userProfile));
-            } else {
+        if (sessionRes.timedOut) {
+            sessionTimedOut = true;
+        } else {
+            session = sessionRes.res?.data?.session ?? null;
+        }
+
+        if (session?.user) {
+            await syncSupabaseUserProfile(session.user);
+            authError.set('');
+            showAuthModal.set(false);
+            await notifyAuthPopupParentIfApplicable(get(userProfile));
+        } else if (!sessionTimedOut) {
+            // Confirmed no active Supabase session on boot (never fire anonymous refreshSession() RTT)
+            userProfile.set(null);
+            removeLocalProfileSafely();
+        }
+
+        // 3. Register strictly non-blocking onAuthStateChange listener.
+        //    CRITICAL: Never `await` supabase.from(...) or supabase.auth.* directly inside this
+        //    callback — GoTrueClient awaits all subscribers inside _notifyAllSubscribers while
+        //    holding initializePromise / refreshingDeferred, which deadlocks any nested getSession().
+        const { data: listenerData } = supabase.auth.onAuthStateChange((event, nextSession) => {
+            if (event === 'SIGNED_OUT') {
                 userProfile.set(null);
                 removeLocalProfileSafely();
+                return;
             }
-        }
+            if (event === 'INITIAL_SESSION') {
+                // Initial session was already settled in step 2; only reconcile if step 2 timed out.
+                if (!sessionTimedOut) return;
+                if (!nextSession?.user) {
+                    userProfile.set(null);
+                    removeLocalProfileSafely();
+                    return;
+                }
+            }
+            if (nextSession?.user) {
+                const nextUser = nextSession.user;
+                const isSignIn = event === 'SIGNED_IN';
+                setTimeout(() => {
+                    void (async () => {
+                        try {
+                            await syncSupabaseUserProfile(nextUser);
+                            authError.set('');
+                            if (isSignIn) {
+                                showAuthModal.set(false);
+                            }
+                            await notifyAuthPopupParentIfApplicable(get(userProfile));
+                        } catch {}
+                    })();
+                }, 0);
+            }
+        });
+        authSubscription = listenerData?.subscription ?? null;
     } catch (err) {
         console.warn('Auth initialization warning:', err);
     } finally {
@@ -360,12 +414,34 @@ async function syncSupabaseUserProfile(user: any): Promise<void> {
                     profile.avatar_url = expectedCompactUrl;
                 }
 
-                profile = await enforceCleanTransparentProfile(profile);
-                userProfile.set(profile);
-                persistLocalProfileSafely(profile);
+                // Publish authoritative identity immediately so consumers never wait on PNG rendering
+                const prevInMem = get(userProfile);
+                const sameTraitsAsPrev =
+                    prevInMem &&
+                    prevInMem.id === profile.id &&
+                    prevInMem.avatar_url?.startsWith('data:image/') &&
+                    encodeAvatarTraitsUrl(prevInMem.avatar_traits) === expectedCompactUrl;
+                const immediateProfile: UserProfile = {
+                    ...profile,
+                    avatar_traits: cleanTraits,
+                    avatar_url: sameTraitsAsPrev ? prevInMem.avatar_url : profile.avatar_url
+                };
+                userProfile.set(immediateProfile);
+                persistLocalProfileSafely(immediateProfile);
 
                 if (!profile.avatar_traits || Object.keys(profile.avatar_traits).length === 0) {
                     showAvatarCustomizer.set(true);
+                }
+
+                if (!sameTraitsAsPrev) {
+                    void enforceCleanTransparentProfile(immediateProfile)
+                        .then((rendered) => {
+                            const cur = get(userProfile);
+                            if (cur && cur.id === rendered.id) {
+                                userProfile.set({ ...cur, avatar_url: rendered.avatar_url });
+                            }
+                        })
+                        .catch(() => {});
                 }
                 return;
             }
