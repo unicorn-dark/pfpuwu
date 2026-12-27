@@ -223,4 +223,44 @@ describe('Club Neon Live Link DJ — URL parser, sanitizer, drift & controller',
 
         ctrl.dispose();
     });
+
+    it('never restarts base clubAudio over an active stream on clicks, mute toggles, or zone sync', () => {
+        const { ctrl, clubAudio, groovebox } = createFakeControllerDeps();
+        const t1 = makeTrack();
+
+        expect(ctrl.dropStreamTrack(t1).ok).toBe(true);
+        expect(ctrl.getView().isPlaying).toBe(true);
+        expect(ctrl.getView().isRoomPlaying).toBe(true);
+
+        clubAudio.playTrack.mockClear();
+        groovebox.start.mockClear();
+
+        // Click / keydown autoplay hook must NOT start base synth track over stream
+        ctrl.ensureWorldMusicStarted();
+        expect(clubAudio.playTrack).not.toHaveBeenCalled();
+        expect(groovebox.start).not.toHaveBeenCalled();
+
+        // Guest preview hook must NOT start base synth track over stream
+        ctrl.startLocalPreviewIfIdle();
+        expect(clubAudio.playTrack).not.toHaveBeenCalled();
+
+        // Mute then unmute must keep stream exclusive (never fall back to base deck)
+        ctrl.toggleWorldMusic();
+        expect(ctrl.getView().isPlaying).toBe(false);
+        ctrl.toggleWorldMusic();
+        expect(clubAudio.playTrack).not.toHaveBeenCalled();
+        expect(ctrl.getView().isPlaying).toBe(true);
+
+        // Re-syncing Casino zone must preserve stream mode without starting base deck
+        ctrl.setZone('casino', 1);
+        expect(clubAudio.playTrack).not.toHaveBeenCalled();
+        expect(ctrl.getView().sourceMode).toBe('stream');
+
+        // Remote switch back to deck clears streamState.active cleanly
+        ctrl.handleRemoteDjTrack(2, 'bob');
+        expect(ctrl.getView().sourceMode).toBe('deck');
+        expect(ctrl.getView().roomState.streamState.active).toBeNull();
+
+        ctrl.dispose();
+    });
 });

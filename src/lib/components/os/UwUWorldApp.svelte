@@ -5781,7 +5781,9 @@
         <!-- Floating Club Neon Live Link Monitor (lazy-loaded ONLY while stream active in Casino!) -->
         {#if currentZone === "casino" && musicView.sourceMode === "stream" && musicView.roomState.streamState.active && ClubStreamMonitorComp}
             <ClubStreamMonitorComp
-                streamState={musicView.roomState.streamState}
+                streamState={musicView.localPreviewPlaying
+                    ? { ...musicView.roomState.streamState, isPlaying: false }
+                    : musicView.roomState.streamState}
                 djUser={activeDjUser}
                 isGuest={!$userProfile}
                 onTogglePlayPause={() => {

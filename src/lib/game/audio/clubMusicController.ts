@@ -338,17 +338,31 @@ export class ClubMusicController {
         this.emit();
     }
 
+    private isStreamActiveInCasino(): boolean {
+        return (
+            this.zone === 'casino' &&
+            this.roomState.sourceMode === 'stream' &&
+            Boolean(this.roomState.streamState.active)
+        );
+    }
+
     public getView(): ClubControllerView {
         this.reconcileLazyLeaseExpiry();
         const amIHolder = this.amILeaseHolder();
         const gbPlaying = this.groovebox.isPlaying();
         const deckPlaying = this.clubAudio.isPlaying();
-        const isPlaying = deckPlaying || gbPlaying;
+        const streamPlaying =
+            this.isStreamActiveInCasino() &&
+            this.roomState.streamState.isPlaying &&
+            !this.hub.isMusicMuted;
+        const isPlaying = deckPlaying || gbPlaying || streamPlaying;
         const isCuePlaying = this.localPreviewPlaying || (this.cueMode === 'live' && amIHolder && gbPlaying);
         const isRoomPlaying =
-            this.zone === 'casino' && this.roomState.sourceMode === 'groovebox'
-                ? gbPlaying && !this.localPreviewPlaying
-                : deckPlaying;
+            this.isStreamActiveInCasino()
+                ? streamPlaying && !this.localPreviewPlaying
+                : this.zone === 'casino' && this.roomState.sourceMode === 'groovebox'
+                  ? gbPlaying && !this.localPreviewPlaying
+                  : deckPlaying;
         return {
             uiMode: this.uiMode,
             sourceMode: this.roomState.sourceMode,
@@ -654,6 +668,11 @@ export class ClubMusicController {
             this.emit();
             return;
         }
+        if (this.isStreamActiveInCasino()) {
+            this.clubAudio.stop();
+            this.groovebox.stop();
+            return;
+        }
         if (
             this.roomState.sourceMode === 'groovebox' &&
             this.roomState.grooveboxPattern &&
@@ -673,6 +692,10 @@ export class ClubMusicController {
     /** Local non-broadcast deck playback so Preview Guests hear Casino music + Bar DSP. */
     public startLocalPreviewIfIdle(): void {
         if (this.zone !== 'casino' || this.hub.isMusicMuted) return;
+        if (this.isStreamActiveInCasino()) {
+            this.clubAudio.stop();
+            return;
+        }
         if (this.clubAudio.isPlaying() || this.groovebox.isPlaying()) return;
         this.clubAudio.playTrack(this.roomState.trackId);
         this.emit();
@@ -680,6 +703,12 @@ export class ClubMusicController {
 
     private restoreRoomPlayback(): void {
         if (this.zone !== 'casino' || this.hub.isMusicMuted) return;
+        if (this.isStreamActiveInCasino()) {
+            this.clubAudio.stop();
+            this.groovebox.stop();
+            this.hub.setDjFilter(0);
+            return;
+        }
         if (this.roomState.sourceMode === 'groovebox' && this.roomState.grooveboxPattern) {
             this.clubAudio.stop();
             this.hub.setDjFilter(0);
@@ -1456,6 +1485,10 @@ export class ClubMusicController {
             this.roomState.djLease = null;
             this.stopBeatKeepalive();
         }
+        this.stopStreamKeepalive();
+        this.roomState.streamState.active = null;
+        this.roomState.streamState.isPlaying = false;
+        this.roomState.streamState.posSec = 0;
         this.roomState.sourceMode = 'deck';
         this.roomState.trackId = Math.round(trackId);
         this.roomState.djUser = djUser || 'Club Neon';
@@ -1626,6 +1659,10 @@ export class ClubMusicController {
                 ep: ev.ep,
                 lastActivityMs: this.now()
             };
+            this.stopStreamKeepalive();
+            this.roomState.streamState.active = null;
+            this.roomState.streamState.isPlaying = false;
+            this.roomState.streamState.posSec = 0;
             this.roomState.sourceMode = 'groovebox';
             this.roomState.djUser = ev.djUser || 'DJ';
             this.roomV2Project = v2Proj;
@@ -1677,6 +1714,10 @@ export class ClubMusicController {
                 ep: ev.ep,
                 lastActivityMs: this.now()
             };
+            this.stopStreamKeepalive();
+            this.roomState.streamState.active = null;
+            this.roomState.streamState.isPlaying = false;
+            this.roomState.streamState.posSec = 0;
             this.roomState.sourceMode = 'groovebox';
             this.roomState.djUser = ev.djUser || 'DJ';
             this.roomState.grooveboxPattern = decoded;
@@ -1797,6 +1838,10 @@ export class ClubMusicController {
                     } else if (this.roomState.grooveboxPattern) {
                         this.groovebox.start(this.roomState.grooveboxPattern);
                     }
+                } else if (this.roomState.sourceMode === 'stream' && this.roomState.streamState.active) {
+                    this.clubAudio.stop();
+                    this.groovebox.stop();
+                    this.hub.setDjFilter(0);
                 } else {
                     this.roomState.sourceMode = 'deck';
                     this.groovebox.stop();

@@ -186,6 +186,18 @@ export class ClubStreamPlayer {
             try {
                 this.scWidget.setVolume?.(eff100);
             } catch {}
+        } else if (this.activeProvider === 'spotify' && this.spReady && this.spController) {
+            try {
+                if (eff01 <= 0) {
+                    this.spController.pause?.();
+                } else if (this.isPlayingTarget) {
+                    const desiredPos = this.computeDesiredPosSec();
+                    if (shouldSeekForDrift(this.currentPosSec, desiredPos)) {
+                        this.spController.seek?.(Math.floor(desiredPos));
+                    }
+                    this.spController.play?.();
+                }
+            } catch {}
         }
     }
 
