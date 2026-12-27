@@ -13,6 +13,13 @@
 		type ClubPadId
 	} from '$lib/game/activities/clubNeon';
 	import { audioHub } from '$lib/game/audio/audioHub';
+	import type { ClubStreamState, ClubStreamTrack } from '$lib/game/activities/clubStreamTypes';
+	import {
+		MAX_STREAM_QUEUE,
+		getProviderBadge,
+		loadRecentDrops,
+		saveRecentDrop
+	} from '$lib/game/activities/clubStreamUrl';
 
 	interface Props {
 		currentTrackId: number;
@@ -42,10 +49,17 @@
 		onToggleDance: () => void;
 		onOpenSynth?: () => void;
 		onOpenStudio?: () => void;
-		musicSource?: 'deck' | 'groovebox';
+		musicSource?: 'deck' | 'groovebox' | 'stream';
 		grooveboxTitle?: string;
 		grooveboxBpm?: number;
 		isGuest?: boolean;
+		myUserId?: string;
+		streamState?: ClubStreamState;
+		onDropStreamTrack?: (track: ClubStreamTrack) => void;
+		onEnqueueStreamTrack?: (track: ClubStreamTrack) => void;
+		onRemoveQueuedStreamTrack?: (index: number) => void;
+		onSkipStreamTrack?: () => void;
+		onStopStream?: () => void;
 	}
 
 	let {
@@ -79,7 +93,14 @@
 		musicSource = 'deck',
 		grooveboxTitle = 'PO-98 Live',
 		grooveboxBpm = 128,
-		isGuest = false
+		isGuest = false,
+		myUserId = '',
+		streamState = { active: null, isPlaying: false, posSec: 0, updatedAtMs: 0, queue: [] },
+		onDropStreamTrack,
+		onEnqueueStreamTrack,
+		onRemoveQueuedStreamTrack,
+		onSkipStreamTrack,
+		onStopStream
 	}: Props = $props();
 
 	const GENRES: Array<MusicGenre | 'All'> = [
@@ -112,6 +133,59 @@
 	let cachedNormalGrad: CanvasGradient | null = null;
 	let cachedGradHeight = 0;
 	let backdropPressStarted = false;
+	let linkInput = $state('');
+	let isResolvingLink = $state(false);
+	let linkError = $state('');
+	let recentDrops = $state<ClubStreamTrack[]>(loadRecentDrops());
+
+	async function resolveAndSubmitLink(mode: 'play' | 'queue') {
+		const raw = linkInput.trim();
+		if (!raw || isResolvingLink) return;
+		if (isGuest) {
+			linkError = 'Sign in with 𝕏 to drop live links.';
+			return;
+		}
+		linkError = '';
+		isResolvingLink = true;
+		try {
+			const res = await fetch(`/api/world/dj/resolve?url=${encodeURIComponent(raw)}`);
+			const data = (await res.json()) as {
+				ok?: boolean;
+				error?: string;
+				track?: Omit<ClubStreamTrack, 'uid' | 'addedBy' | 'addedById'>;
+			};
+			if (!res.ok || !data.ok || !data.track) {
+				linkError = data.error || 'Could not resolve that link.';
+				return;
+			}
+			const fullTrack: ClubStreamTrack = {
+				...data.track,
+				uid: `${data.track.provider}_${data.track.mediaId}_${Date.now().toString(36)}`,
+				addedBy: myUsername || 'DJ',
+				addedById: myUserId || ''
+			};
+			recentDrops = saveRecentDrop(fullTrack);
+			linkInput = '';
+			if (mode === 'play') onDropStreamTrack?.(fullTrack);
+			else onEnqueueStreamTrack?.(fullTrack);
+		} catch {
+			linkError = 'Network error resolving link. Try again.';
+		} finally {
+			isResolvingLink = false;
+		}
+	}
+
+	function replayRecentDrop(item: ClubStreamTrack, mode: 'play' | 'queue') {
+		const fresh: ClubStreamTrack = {
+			...item,
+			uid: `${item.provider}_${item.mediaId}_${Date.now().toString(36)}`,
+			addedBy: myUsername || 'DJ',
+			addedById: myUserId || ''
+		};
+		recentDrops = saveRecentDrop(fresh);
+		if (mode === 'play') onDropStreamTrack?.(fresh);
+		else onEnqueueStreamTrack?.(fresh);
+	}
 	const peakHold = new Float32Array(24);
 	const cleanTimers = new Set<number>();
 
@@ -373,7 +447,10 @@
 						{/if}
 					</div>
 				{/if}
-				{#if musicSource === 'groovebox'}
+				{#if musicSource === 'stream' && streamState.active}
+					{@const sBadge = getProviderBadge(streamState.active.provider)}
+					<span class="on-air-pill stream-live-pill">{sBadge.icon} LIVE: {streamState.active.title}</span>
+				{:else if musicSource === 'groovebox'}
 					<span class="on-air-pill po-live-pill">PO-98: {grooveboxTitle} ({effectiveBpm} BPM)</span>
 				{:else}
 					<span class="on-air-pill">🎧 ON AIR: @{activeDjUser || 'Auto-DJ'}</span>
@@ -410,27 +487,48 @@
 				</button>
 
 				<div class="console-center">
-					<div class="now-title">{activeTrack.title}</div>
-					<div class="now-meta">
-						<span class="meta-artist">{activeTrack.artist}</span>
-						<span>•</span>
-						<span class="meta-bpm">{effectiveBpm} BPM</span>
-						<span>•</span>
-						<span class="meta-genre">{activeTrack.genre}</span>
-					</div>
+					{#if musicSource === 'stream' && streamState.active}
+						{@const b = getProviderBadge(streamState.active.provider)}
+						<div class="now-title">{b.icon} {streamState.active.title}</div>
+						<div class="now-meta">
+							<span class="meta-artist">{streamState.active.author}</span>
+							<span>•</span>
+							<span class="meta-genre">{b.label} LIVE</span>
+							<span>•</span>
+							<span class="meta-bpm">@{streamState.active.addedBy}</span>
+						</div>
+					{:else}
+						<div class="now-title">{activeTrack.title}</div>
+						<div class="now-meta">
+							<span class="meta-artist">{activeTrack.artist}</span>
+							<span>•</span>
+							<span class="meta-bpm">{effectiveBpm} BPM</span>
+							<span>•</span>
+							<span class="meta-genre">{activeTrack.genre}</span>
+						</div>
+					{/if}
 					<canvas bind:this={fftCanvas} width="280" height="58" class="fft-canvas"></canvas>
 					<div class="transport-row">
 						<button type="button" class="club-btn primary" onclick={onTogglePlay}>
 							{isMusicPlaying ? '⏸️ Pause' : '▶️ Play'}
 						</button>
-						<button
-							type="button"
-							class="club-btn"
-							disabled={trackQueue.length === 0}
-							onclick={onPlayNextQueued}
-						>
-							⏭️ Next ({trackQueue.length})
-						</button>
+						{#if musicSource === 'stream'}
+							<button type="button" class="club-btn" onclick={() => onSkipStreamTrack?.()}>
+								⏭️ Skip ({streamState.queue.length})
+							</button>
+							<button type="button" class="club-btn" onclick={() => onStopStream?.()}>
+								⏹️ Synth
+							</button>
+						{:else}
+							<button
+								type="button"
+								class="club-btn"
+								disabled={trackQueue.length === 0}
+								onclick={onPlayNextQueued}
+							>
+								⏭️ Next ({trackQueue.length})
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="club-btn {isDancing ? 'active-cyan' : ''}"
@@ -539,6 +637,76 @@
 					>
 						💸 Tip @{cleanDjUser} ({DJ_TIP_AMOUNT} $UWU)
 					</button>
+				{/if}
+			</div>
+
+			<!-- LIVE LINK DJ (YOUTUBE / SOUNDCLOUD / SPOTIFY — FREE FOR ALL, 0 DB!) -->
+			<div class="link-dj-box" data-sfx="none">
+				<div class="link-dj-row">
+					<span class="link-dj-lbl">🔗 LIVE LINK</span>
+					<input
+						type="url"
+						class="link-dj-input"
+						placeholder="Paste YouTube, SoundCloud, or Spotify track link..."
+						bind:value={linkInput}
+						onkeydown={(e) => {
+							if (e.key === 'Enter') {
+								e.preventDefault();
+								void resolveAndSubmitLink('play');
+							}
+						}}
+					/>
+					<button
+						type="button"
+						class="link-btn play"
+						disabled={isResolvingLink || !linkInput.trim()}
+						onclick={() => resolveAndSubmitLink('play')}
+					>
+						{isResolvingLink ? '⏳...' : '▶️ Play Now'}
+					</button>
+					<button
+						type="button"
+						class="link-btn queue"
+						disabled={isResolvingLink || !linkInput.trim() || streamState.queue.length >= MAX_STREAM_QUEUE}
+						onclick={() => resolveAndSubmitLink('queue')}
+					>
+						+ Queue
+					</button>
+				</div>
+				{#if linkError}
+					<div class="link-dj-err">⚠️ {linkError}</div>
+				{/if}
+				{#if streamState.queue.length > 0}
+					<div class="link-queue-list">
+						<span class="lq-hdr">LINK QUEUE ({streamState.queue.length}/{MAX_STREAM_QUEUE}):</span>
+						{#each streamState.queue as qItem, idx (qItem.uid)}
+							{@const qb = getProviderBadge(qItem.provider)}
+							<span class="lq-chip">
+								<span>{qb.icon}</span>
+								<span class="lq-title" title={`${qItem.title} — ${qItem.author}`}>{qItem.title}</span>
+								<span class="lq-by">@{qItem.addedBy}</span>
+								{#if !isGuest}
+									<button type="button" class="q-rm" onclick={() => onRemoveQueuedStreamTrack?.(idx)}>×</button>
+								{/if}
+							</span>
+						{/each}
+					</div>
+				{/if}
+				{#if recentDrops.length > 0}
+					<div class="recent-drops-row">
+						<span class="lq-hdr">🕒 RECENT:</span>
+						{#each recentDrops.slice(0, 6) as rec (`${rec.provider}_${rec.mediaId}`)}
+							{@const rb = getProviderBadge(rec.provider)}
+							<button
+								type="button"
+								class="recent-chip"
+								title={`Re-drop ${rec.title} (${rec.author})`}
+								onclick={() => replayRecentDrop(rec, 'play')}
+							>
+								{rb.icon} {rec.title}
+							</button>
+						{/each}
+					</div>
 				{/if}
 			</div>
 
@@ -1213,6 +1381,139 @@
 	.crate-q-btn { background: #334155; color: #f8fafc; }
 	.crate-drop-btn { background: #d4d0c8; color: #000000; }
 	.crate-q-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+	.stream-live-pill {
+		background: rgba(255, 42, 133, 0.35);
+		border-color: #ff2a85;
+		color: #fde047;
+		max-width: 240px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.link-dj-box {
+		background: #0d0720;
+		border: 1.5px solid #00e5ff;
+		padding: 6px;
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		border-radius: 3px;
+	}
+
+	.link-dj-row {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		flex-wrap: wrap;
+	}
+
+	.link-dj-lbl {
+		font-size: 9.5px;
+		font-weight: 900;
+		color: #00f0ff;
+		white-space: nowrap;
+	}
+
+	.link-dj-input {
+		flex: 1;
+		min-width: 180px;
+		background: #050311;
+		color: #f8fafc;
+		border: 1px inset #64748b;
+		padding: 4px 7px;
+		font-size: 11px;
+		font-family: inherit;
+	}
+
+	.link-btn {
+		padding: 4px 8px;
+		font-size: 10px;
+		font-weight: 900;
+		border: 1px solid #ffffff;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+
+	.link-btn.play {
+		background: #ff2a85;
+		color: #ffffff;
+	}
+
+	.link-btn.queue {
+		background: #0e7490;
+		color: #ffffff;
+	}
+
+	.link-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.link-dj-err {
+		color: #fca5a5;
+		font-size: 10px;
+		font-weight: bold;
+	}
+
+	.link-queue-list,
+	.recent-drops-row {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		flex-wrap: wrap;
+	}
+
+	.lq-hdr {
+		font-size: 9px;
+		font-weight: 900;
+		color: #93c5fd;
+		white-space: nowrap;
+	}
+
+	.lq-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		background: #1e1b38;
+		border: 1px solid #a855f7;
+		color: #f5f3ff;
+		font-size: 9.5px;
+		padding: 1px 5px;
+		border-radius: 3px;
+		max-width: 220px;
+	}
+
+	.lq-title {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 120px;
+	}
+
+	.lq-by {
+		color: #94a3b8;
+		font-size: 8.5px;
+	}
+
+	.recent-chip {
+		background: #111827;
+		border: 1px solid #475569;
+		color: #e2e8f0;
+		font-size: 9.5px;
+		padding: 2px 6px;
+		border-radius: 999px;
+		cursor: pointer;
+		max-width: 160px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.recent-chip:hover {
+		border-color: #00f0ff;
+		color: #00f0ff;
+	}
 
 	@container mmo (max-width: 640px) {
 		.fx-grid {

@@ -131,5 +131,17 @@ describe('traits runtime URL mapping & AudioHub', () => {
         expect(fake.filters[1].frequency.setTargetAtTime).toHaveBeenCalledWith(115, expect.any(Number), 0.025);
         hub.setBarFilterHook(null);
         expect(fake.filters.length).toBe(2);
+
+        // Stream control listener mirrors mute, master volume & 25% PTT ducking
+        const onCtrl = vi.fn();
+        const unsub = hub.onControlChange(onCtrl);
+        hub.setMasterVolume(0.8);
+        expect(hub.getEffectiveStreamVolume()).toBeCloseTo(0.8, 2);
+        hub.setVoiceDucking(true);
+        expect(hub.getEffectiveStreamVolume()).toBeCloseTo(0.2, 2);
+        hub.setMusicMuted(true);
+        expect(hub.getEffectiveStreamVolume()).toBe(0);
+        expect(onCtrl).toHaveBeenCalledTimes(3);
+        unsub();
     });
 });

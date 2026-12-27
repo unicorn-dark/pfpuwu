@@ -36,6 +36,22 @@ export class AudioHub {
     private _isVoiceDucking = false;
     private musicTail: AudioNode | null = null;
     private barFilterHook: (() => { lpfHz: number; lpfQ: number; hpfHz: number; hpfQ: number } | null) | null = null;
+    private controlListeners = new Set<() => void>();
+
+    public onControlChange(cb: () => void): () => void {
+        this.controlListeners.add(cb);
+        return () => this.controlListeners.delete(cb);
+    }
+
+    public getEffectiveStreamVolume(): number {
+        return this._musicMuted
+            ? 0
+            : Math.max(0, Math.min(1, this._masterVolume * (this._isVoiceDucking ? 0.25 : 1)));
+    }
+
+    private emitControlChange(): void {
+        for (const cb of this.controlListeners) cb();
+    }
     private unlockBound = false;
     private visibilityBound = false;
     private gestureHandler: (() => void) | null = null;
@@ -223,6 +239,7 @@ export class AudioHub {
         if (this.masterGain && this.ctx) {
             this.masterGain.gain.setTargetAtTime(this._masterVolume, this.ctx.currentTime, 0.015);
         }
+        this.emitControlChange();
     }
 
     public setMusicMuted(muted: boolean): void {
@@ -232,6 +249,7 @@ export class AudioHub {
             this.musicMuteGain.gain.cancelScheduledValues(now);
             this.musicMuteGain.gain.setTargetAtTime(muted ? 0 : 1, now, 0.025);
         }
+        this.emitControlChange();
     }
 
     public setSfxMuted(muted: boolean): void {
@@ -249,6 +267,7 @@ export class AudioHub {
             const timeConst = active ? 0.08 : 0.35;
             this.voiceDuckGain.gain.setTargetAtTime(target, this.ctx.currentTime, timeConst);
         }
+        this.emitControlChange();
     }
 
     private applyDjFilterNode(norm: number): void {
