@@ -194,4 +194,49 @@ describe('ProximityVoiceManager', () => {
         expect(closeSpy).not.toHaveBeenCalled();
         expect((mgr as any).audioCtx).toBeNull();
     });
+
+    it('initiates outbound when forceOutbound=true even if myUserId >= peerId, gates Safari recvonly renegotiation, and handles ice_batch', async () => {
+        installMockRTC();
+        // 'z_me' >= 'a_peer' -> normally passive, but forceOutbound=true breaks 50% deadlock on PTT!
+        const mgr = new ProximityVoiceManager('z_me');
+        const positions = new Map<string, { x: number; y: number }>([['a_peer', { x: 2, y: 0 }]]);
+        mgr.reconcileProximityPeers({ x: 0, y: 0 }, positions, false);
+        expect(mgr.peers.has('a_peer')).toBe(false);
+
+        mgr.reconcileProximityPeers({ x: 0, y: 0 }, positions, true);
+        expect(mgr.peers.has('a_peer')).toBe(true);
+
+        const peer = mgr.peers.get('a_peer')!;
+        await peer.signalChain;
+        const fakeTrack = { kind: 'audio', enabled: true } as MediaStreamTrack;
+        const replaceTrack = vi.fn(async () => {});
+
+        // Case 1: sendrecv already active -> skip redundant createOffer
+        (peer.connection.getTransceivers as any).mockReturnValue([
+            { sender: { track: fakeTrack, replaceTrack }, receiver: { track: { kind: 'audio' } }, direction: 'sendrecv', currentDirection: 'sendrecv' }
+        ]);
+        (peer.connection.createOffer as any).mockClear();
+        (peer.connection as any).signalingState = 'stable';
+        await (mgr as any).attachLocalTrackToPeer('a_peer', peer, fakeTrack);
+        expect(replaceTrack).toHaveBeenCalledWith(fakeTrack);
+        expect(peer.connection.createOffer).not.toHaveBeenCalled();
+
+        // Case 2: Safari recvonly -> MUST renegotiate with createOffer
+        (peer.connection.getTransceivers as any).mockReturnValue([
+            { sender: { track: null, replaceTrack }, receiver: { track: { kind: 'audio' } }, direction: 'recvonly', currentDirection: 'recvonly' }
+        ]);
+        (peer.connection as any).signalingState = 'stable';
+        await (mgr as any).attachLocalTrackToPeer('a_peer', peer, fakeTrack);
+        expect(peer.connection.createOffer).toHaveBeenCalledTimes(1);
+
+        // Inbound ice_batch queues all candidates cleanly when remoteDescription is absent
+        (peer.connection as any).remoteDescription = null;
+        await mgr.handleSignalingMessage('a_peer', 'ice_batch', [
+            { candidate: 'candidate:1 1 udp 1 127.0.0.1 1001 typ host' },
+            { candidate: 'candidate:2 1 udp 1 127.0.0.1 1002 typ host' }
+        ]);
+        expect(peer.pendingCandidates.length).toBe(2);
+
+        mgr.destroy();
+    });
 });

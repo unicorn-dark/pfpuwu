@@ -33,6 +33,7 @@ export interface BarHostState {
     username: string;
     isSuppressed: boolean;
     isGrooveboxPlaying: boolean;
+    isStreamAudible?: boolean;
 }
 
 export interface BarRuntimeDeps {
@@ -80,7 +81,10 @@ export class BarRuntime {
     private deps: BarRuntimeDeps;
     private snap: BarFxSnapshot;
     private lastHudSyncMs = 0;
+    private lastAudioSyncMs = 0;
     private wasBlackedOut = false;
+    private lastStreamAudible = false;
+    private lastGrooveboxPlaying = false;
     private cheersCooldownUntil = 0;
 
     constructor(deps: BarRuntimeDeps) {
@@ -96,6 +100,28 @@ export class BarRuntime {
 
     public getSnapshot(): BarFxSnapshot {
         return this.snap;
+    }
+
+    /** Non-reactive getter read directly by renderScene/ClubStreamMonitor (0 Svelte churn). */
+    public getRenderSnapshot(): BarFxSnapshot {
+        return this.snap;
+    }
+
+    public onMusicSourceChanged(isStreamAudible: boolean, isGrooveboxPlaying: boolean): void {
+        if (isStreamAudible === this.lastStreamAudible && isGrooveboxPlaying === this.lastGrooveboxPlaying) {
+            return;
+        }
+        this.lastStreamAudible = isStreamAudible;
+        this.lastGrooveboxPlaying = isGrooveboxPlaying;
+        this.lastAudioSyncMs = Date.now();
+        const host = this.deps.getHostState();
+        this.audio.sync(
+            this.snap,
+            host.zone,
+            this.deps.clubAudio.getEffectiveBpm(),
+            isGrooveboxPlaying,
+            isStreamAudible
+        );
     }
 
     public isBlackedOut(): boolean {
@@ -160,11 +186,15 @@ export class BarRuntime {
             this.audio.playConsumeSfx(action);
         }
         this.applyEvents(res.events, res.snapshot);
+        this.lastStreamAudible = Boolean(host.isStreamAudible);
+        this.lastGrooveboxPlaying = host.isGrooveboxPlaying;
+        this.lastAudioSyncMs = nowMs;
         this.audio.sync(
             res.snapshot,
             host.zone,
             this.deps.clubAudio.getEffectiveBpm(),
-            host.isGrooveboxPlaying
+            host.isGrooveboxPlaying,
+            Boolean(host.isStreamAudible)
         );
     }
 
@@ -241,29 +271,42 @@ export class BarRuntime {
             barTick.snapshot.overallIntensity > 0.001 ||
             barTick.snapshot.blackoutActive ||
             barTick.snapshot.waterFadeProgress > 0.001;
+        const streamAudible = Boolean(host.isStreamAudible);
+        const edgeFlipped =
+            streamAudible !== this.lastStreamAudible ||
+            host.isGrooveboxPlaying !== this.lastGrooveboxPlaying ||
+            barTick.events.length > 0 ||
+            barTick.snapshot.blackoutActive !== this.wasBlackedOut;
+
         if (isActive || prevActive) {
-            if (
-                input.nowMs - this.lastHudSyncMs >= 50 ||
-                barTick.events.length > 0 ||
-                barTick.snapshot.blackoutActive !== this.wasBlackedOut
-            ) {
+            this.snap = barTick.snapshot;
+            if (edgeFlipped || input.nowMs - this.lastHudSyncMs >= 200) {
                 this.lastHudSyncMs = input.nowMs;
-                this.snap = barTick.snapshot;
                 this.wasBlackedOut = barTick.snapshot.blackoutActive;
                 this.deps.onSnapshot(barTick.snapshot, input.nowMs);
             }
+            if (edgeFlipped || input.nowMs - this.lastAudioSyncMs >= 200) {
+                this.lastAudioSyncMs = input.nowMs;
+                this.lastStreamAudible = streamAudible;
+                this.lastGrooveboxPlaying = host.isGrooveboxPlaying;
+                this.audio.sync(
+                    barTick.snapshot,
+                    host.zone,
+                    this.deps.clubAudio.getEffectiveBpm(),
+                    host.isGrooveboxPlaying,
+                    streamAudible
+                );
+            }
+        } else if (this.audio.getLiveNodeCount() > 0 && (edgeFlipped || input.nowMs - this.lastAudioSyncMs >= 200)) {
+            this.lastAudioSyncMs = input.nowMs;
+            this.lastStreamAudible = streamAudible;
+            this.lastGrooveboxPlaying = host.isGrooveboxPlaying;
             this.audio.sync(
                 barTick.snapshot,
                 host.zone,
                 this.deps.clubAudio.getEffectiveBpm(),
-                host.isGrooveboxPlaying
-            );
-        } else if (this.audio.getLiveNodeCount() > 0) {
-            this.audio.sync(
-                barTick.snapshot,
-                host.zone,
-                this.deps.clubAudio.getEffectiveBpm(),
-                host.isGrooveboxPlaying
+                host.isGrooveboxPlaying,
+                streamAudible
             );
         }
 
@@ -287,8 +330,8 @@ export class BarRuntime {
             waypointDist: input.waypointDist,
             baseArriveRadius: input.baseArriveRadius
         });
+        // Update non-reactive render snapshot ONLY (NEVER bypass the 200ms Svelte HUD throttle!)
         this.snap = this.state.getSnapshot(input.nowMs);
-        this.deps.onSnapshot(this.snap, input.nowMs);
         return {
             activeMove: true,
             dx: bm.dx,
@@ -313,10 +356,21 @@ export class BarRuntime {
         }
     ): void {
         const nowMs = Date.now();
+        const puddles = this.state.getPuddlesForZone(params.zone, nowMs);
+        if (puddles.length === 0 && !this.snap.wireFx) {
+            let anyPeerFx = false;
+            for (let i = 0; i < params.remotes.length; i++) {
+                if (params.remotes[i].barFx) {
+                    anyPeerFx = true;
+                    break;
+                }
+            }
+            if (!anyPeerFx) return;
+        }
         this.visual.drawGroundLayer(ctx, {
             ...params,
             nowMs,
-            puddles: this.state.getPuddlesForZone(params.zone, nowMs),
+            puddles,
             localBarFx: this.snap.wireFx
         });
     }

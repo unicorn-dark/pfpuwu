@@ -165,4 +165,42 @@ describe('BarAudioFxController & ClubAudioEngine FX rate', () => {
         club.setLocalFxRate(0.65, 1);
         expect(club.getEffectiveBpm()).toBeGreaterThanOrEqual(42);
     });
+
+    it('uses <= 6-node atonal foley (no BarDspCore) on external streams, >= 2.0s noise buffer, and tears down synchronously for PO-98', () => {
+        vi.useFakeTimers();
+        const fake = createFakeAudioContext(48000);
+        vi.stubGlobal('window', {
+            AudioContext: function () { return fake.ctx; },
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn()
+        });
+        vi.stubGlobal('document', { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() });
+
+        const hub = new AudioHub();
+        const club = new ClubAudioEngine();
+        const fx = new BarAudioFxController(hub, club);
+        const mgr = new BarStateManager({ rng: () => 0.99, initialSoftFx: false });
+        mgr.consume('nitrous', 1000);
+        const snap = mgr.consume('lsd', 1500).snapshot;
+
+        // External stream active & PO-98 idle -> bypasses 9-node BarDspCore, mounts <= 6-node foley only
+        fx.sync(snap, 'casino', 128, false, true);
+        const streamNodes = fx.getLiveNodeCount();
+        expect(streamNodes).toBeGreaterThan(0);
+        expect(streamNodes).toBeLessThanOrEqual(6);
+
+        const noiseBuf = (fx as any).foleyNoiseBuffer as { duration: number } | null;
+        expect(noiseBuf).not.toBeNull();
+        expect(noiseBuf!.duration).toBeGreaterThanOrEqual(2.0);
+
+        // Switching back to PO-98 synchronously tears down foley before mounting BarDspCore (<= 80 budget!)
+        fx.sync(snap, 'casino', 128, true, false);
+        const po98BarNodes = fx.getLiveNodeCount();
+        expect(po98BarNodes).toBeGreaterThanOrEqual(BAR_CORE_NODES);
+        expect(po98BarNodes).toBeLessThanOrEqual(15);
+        expect(10 + 43 + Math.max(10, Math.min(23, 27 - po98BarNodes)) + po98BarNodes).toBeLessThanOrEqual(80);
+        expect((fx as any).foleyNodes?.length ?? 0).toBe(0);
+
+        fx.dispose();
+    });
 });

@@ -277,16 +277,21 @@
         } catch {}
     }
 
+    let lastTrackedPresenceKey = "";
     $effect(() => {
         if ($userProfile && presenceChannel) {
+            const compactAvatar = toCompactAvatarUrl(
+                $userProfile.avatar_url,
+                $userProfile.avatar_traits
+            );
+            const key = `${$userProfile.id}:${$userProfile.x_username}:${compactAvatar}`;
+            if (key === lastTrackedPresenceKey) return;
+            lastTrackedPresenceKey = key;
             presenceChannel.track({
                 id: $userProfile.id,
                 x_username: $userProfile.x_username,
                 x_display_name: $userProfile.x_display_name,
-                avatar_url: toCompactAvatarUrl(
-                    $userProfile.avatar_url,
-                    $userProfile.avatar_traits
-                ),
+                avatar_url: compactAvatar,
                 online_at: new Date().toISOString()
             });
         }
@@ -839,11 +844,11 @@
     @keyframes unreadPulse {
         from {
             transform: scale(1);
-            filter: brightness(1);
+            opacity: 0.85;
         }
         to {
             transform: scale(1.05);
-            filter: brightness(1.2);
+            opacity: 1;
         }
     }
 

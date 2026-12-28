@@ -2,7 +2,8 @@
     import {
         LAYER_ORDER,
         TRAITS,
-        getCachedTraitImage
+        getCachedTraitImage,
+        toRuntimeTraitUrl
     } from "$lib/utils/traits";
     import {
         userProfile,
@@ -201,10 +202,11 @@
                                     >
                                         {#if trait.src}
                                             <img
-                                                src={trait.src}
+                                                src={toRuntimeTraitUrl(trait.src)}
                                                 alt={trait.name}
                                                 class="trait-thumb"
                                                 loading="lazy"
+                                                decoding="async"
                                             />
                                         {:else}
                                             <div class="trait-none">None</div>

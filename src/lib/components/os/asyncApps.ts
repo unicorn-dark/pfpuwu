@@ -13,7 +13,10 @@ export type AsyncAppId =
     | 'avatar-customizer-modal';
 
 export async function loadAsyncApp(key: AsyncAppId): Promise<any> {
-    if (key === 'uwu-world') return (await import('./UwUWorldApp.svelte')).default;
+    if (key === 'uwu-world') {
+        void import('$lib/game/isometric/isoAssetLoader').then((m) => m.preloadIsoAssets());
+        return (await import('./UwUWorldApp.svelte')).default;
+    }
     if (key === 'namecard') return (await import('./DesktopNamecard.svelte')).default;
     if (key === 'roadmap') return (await import('./Roadmap.svelte')).default;
     if (key === 'minesweeper') return (await import('./MinesweeperApp.svelte')).default;

@@ -6,7 +6,7 @@
 		type LanternColor,
 		type LanternTier,
 		type WishLanternRecord
-	} from '$lib/game/economy/worldEconomy';
+	} from '$lib/game/economy/parkEconomy';
 	import { PARK_FX_CONTEXT_KEY, type ParkFxContext } from './parkTypes';
 
 	interface Props {

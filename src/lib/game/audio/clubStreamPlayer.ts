@@ -9,6 +9,7 @@
  */
 
 import type { ClubStreamState, ClubStreamTrack, StreamProvider } from '../activities/clubStreamTypes';
+import type { BarFxSnapshot } from '../activities/barTypes';
 import { audioHub } from './audioHub';
 
 export const STREAM_DRIFT_THRESHOLD_SEC = 2.0;
@@ -19,10 +20,11 @@ export function shouldSeekForDrift(currentSec: number, targetSec: number): boole
 }
 
 export interface StreamPlayerCallbacks {
-    onTrackEnded: () => void;
+    onTrackEnded: (endedUid: string, durationSec: number) => void;
     onAutoplayBlocked: (blocked: boolean) => void;
-    onError: (message: string) => void;
+    onError: (message: string, failedUid: string) => void;
     onProgress?: (posSec: number, durationSec: number) => void;
+    getBarRenderState?: () => BarFxSnapshot | null;
 }
 
 let ytApiPromise: Promise<any> | null = null;
@@ -122,6 +124,8 @@ export class ClubStreamPlayer {
     private activeProvider: StreamProvider | null = null;
     private activeUid = '';
     private localVolume = 0.85;
+    private barStreamGain = 1.0;
+    private lastAppliedEff01 = -1;
     private isPlayingTarget = false;
     private currentPosSec = 0;
     private durationSec = 0;
@@ -169,12 +173,26 @@ export class ClubStreamPlayer {
         this.applyVolume();
     }
 
-    private computeEffectiveVolume01(): number {
-        return Math.max(0, Math.min(1, this.localVolume * audioHub.getEffectiveStreamVolume()));
+    private computeBarMacroGain(snap: BarFxSnapshot | null): number {
+        if (!snap) return 1.0;
+        if (snap.blackoutActive) return 0.18;
+        if (snap.pukeActive) return 0.28;
+        if (snap.weights.alcohol > 0.2 || snap.weights.lean > 0.2) return 0.8;
+        return 1.0;
     }
 
-    private applyVolume(): void {
+    private computeEffectiveVolume01(): number {
+        // Never duck to 0 solely from bar FX (keeps Spotify from pausing/rebuffering!)
+        const barGain = Math.max(0.18, Math.min(1, this.barStreamGain));
+        return Math.max(0, Math.min(1, this.localVolume * barGain * audioHub.getEffectiveStreamVolume()));
+    }
+
+    private applyVolume(force = false): void {
         const eff01 = this.computeEffectiveVolume01();
+        if (!force && this.lastAppliedEff01 >= 0 && Math.abs(eff01 - this.lastAppliedEff01) < 0.02) {
+            return;
+        }
+        this.lastAppliedEff01 = eff01;
         const eff100 = Math.round(eff01 * 100);
         if (this.activeProvider === 'youtube' && this.ytReady && this.ytPlayer) {
             try {
@@ -188,7 +206,8 @@ export class ClubStreamPlayer {
             } catch {}
         } else if (this.activeProvider === 'spotify' && this.spReady && this.spController) {
             try {
-                if (eff01 <= 0) {
+                // Only pause Spotify on actual AudioHub mute (never on bar macro duck!)
+                if (audioHub.getEffectiveStreamVolume() <= 0) {
                     this.spController.pause?.();
                 } else if (this.isPlayingTarget) {
                     const desiredPos = this.computeDesiredPosSec();
@@ -204,9 +223,18 @@ export class ClubStreamPlayer {
     private setKickVisualPulse(active: boolean): void {
         if (active) {
             audioHub.setKickImpulseProvider(() => {
+                const snap = this.callbacks.getBarRenderState?.() ?? null;
+                if (snap?.blackoutActive) return 0.08;
+                const wt = snap?.weights;
+                const bpmHz = wt
+                    ? wt.lean > 0.2
+                        ? 1.55
+                        : wt.cocaine > 0.2
+                          ? 2.45
+                          : 2.03
+                    : 2.03;
                 const t = performance.now() * 0.001;
-                // Subtle ~122 BPM visual club pulse so dancefloor stays alive during iframes
-                const beat = (t * 2.03) % 1;
+                const beat = (t * bpmHz) % 1;
                 return Math.exp(-beat * 6.5) * 0.72;
             });
         } else {
@@ -274,11 +302,17 @@ export class ClubStreamPlayer {
         if (this.endedFiredForUid === uid) return;
         this.endedFiredForUid = uid;
         this.setKickVisualPulse(false);
-        this.callbacks.onTrackEnded();
+        this.callbacks.onTrackEnded(uid, this.durationSec);
     }
 
     private pollProgress(): void {
         if (this.disposed || !this.activeProvider) return;
+        // A1: Macro-only volume envelope (<= 2.5 Hz, >= 2% hysteresis, floor >= 0.18)
+        const nextBarGain = this.computeBarMacroGain(this.callbacks.getBarRenderState?.() ?? null);
+        if (Math.abs(nextBarGain - this.barStreamGain) >= 0.02) {
+            this.barStreamGain = nextBarGain;
+            this.applyVolume();
+        }
         if (this.activeProvider === 'youtube' && this.ytReady && this.ytPlayer) {
             try {
                 const pos = Number(this.ytPlayer.getCurrentTime?.() ?? 0);
@@ -397,12 +431,12 @@ export class ClubStreamPlayer {
                                 code === 101 || code === 150
                                     ? 'Owner disabled embedding for this YouTube video — skipping.'
                                     : 'Could not play this YouTube video — skipping.';
-                            this.callbacks.onError(msg);
+                            this.callbacks.onError(msg, this.activeUid);
                         }
                     }
                 });
             } catch {
-                this.callbacks.onError('Failed to load YouTube player.');
+                this.callbacks.onError('Failed to load YouTube player.', this.activeUid);
             }
             return;
         }
@@ -443,10 +477,10 @@ export class ClubStreamPlayer {
                     this.fireEndedOnce(this.activeUid);
                 });
                 widget.bind(SC.Widget.Events.ERROR, () => {
-                    this.callbacks.onError('Could not play this SoundCloud track — skipping.');
+                    this.callbacks.onError('Could not play this SoundCloud track — skipping.', this.activeUid);
                 });
             } catch {
-                this.callbacks.onError('Failed to load SoundCloud player.');
+                this.callbacks.onError('Failed to load SoundCloud player.', this.activeUid);
             }
             return;
         }
@@ -494,7 +528,7 @@ export class ClubStreamPlayer {
                 }
             );
         } catch {
-            this.callbacks.onError('Failed to load Spotify embed player.');
+            this.callbacks.onError('Failed to load Spotify embed player.', this.activeUid);
         }
     }
 

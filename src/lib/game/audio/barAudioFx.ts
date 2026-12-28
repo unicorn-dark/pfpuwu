@@ -55,21 +55,35 @@ interface SlottedLfo {
     kind: string;
 }
 
+interface FoleyChain {
+    src: AudioBufferSourceNode;
+    filter: BiquadFilterNode;
+    gain: GainNode;
+    pan: AudioNode;
+    lfoOsc?: OscillatorNode;
+    lfoGain?: GainNode;
+    kind: string;
+}
+
 export class BarAudioFxController {
     private hub: AudioHub;
     private clubAudio: ClubAudioEngine | null;
     private ctx: AudioContext | null = null;
     private core: BarDspCore | null = null;
+    private foley: FoleyChain | null = null;
     private lfos: Array<SlottedLfo | undefined> = []; // max 2 slots = 4 nodes!
     private earHumNodes: { osc1: OscillatorNode; gain1: GainNode } | null = null;
     private microBedNodes: { osc: OscillatorNode; gain: GainNode } | null = null;
     private noiseBuffer: AudioBuffer | null = null;
+    private foleyNoiseBuffer: AudioBuffer | null = null;
 
     private activeFilterTarget: BarFilterTarget | null = null;
     private currentZone: WorldZone = 'casino';
     private currentBpm = 124;
     private lastSnapshot: BarFxSnapshot | null = null;
     private isGrooveboxPlaying = false;
+    private isExternalStream = false;
+    private lastEmittedNodeCount = -1;
     private unmountTimer: ReturnType<typeof setTimeout> | null = null;
     private visibilityHandler: (() => void) | null = null;
     private lastHeartbeatAtMs = 0;
@@ -98,6 +112,10 @@ export class BarAudioFxController {
     public getLiveNodeCount(): number {
         let count = 0;
         if (this.core) count += BAR_CORE_NODES;
+        if (this.foley) {
+            count += 4;
+            if (this.foley.lfoOsc) count += 2;
+        }
         for (let i = 0; i < this.lfos.length; i++) {
             if (this.lfos[i]) count += 2;
         }
@@ -108,7 +126,10 @@ export class BarAudioFxController {
     }
 
     private emitNodeCount(): void {
-        this.onNodeCountChange?.(this.getLiveNodeCount());
+        const next = this.getLiveNodeCount();
+        if (next === this.lastEmittedNodeCount) return;
+        this.lastEmittedNodeCount = next;
+        this.onNodeCountChange?.(next);
     }
 
     public prewarmBuffers(): void {
@@ -329,8 +350,173 @@ export class BarAudioFxController {
         this.microBedNodes = { osc, gain };
     }
 
+    /** Seamless >= 2.0s crossfaded pink/brown noise loop (zero 1.67 Hz seam click!). */
+    private ensureFoleyNoiseBuffer(ctx: AudioContext): AudioBuffer | null {
+        if (this.foleyNoiseBuffer && this.ctx === ctx) return this.foleyNoiseBuffer;
+        if (typeof ctx.createBuffer !== 'function') return null;
+        this.ctx = ctx;
+        const sr = ctx.sampleRate || 44100;
+        const len = Math.max(1, Math.floor(sr * 2.2));
+        const buf = ctx.createBuffer(1, len, sr);
+        const data = buf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < len; i++) {
+            const white = Math.random() * 2 - 1;
+            b0 = 0.997 * b0 + white * 0.029;
+            b1 = 0.985 * b1 + white * 0.032;
+            b2 = 0.950 * b2 + white * 0.048;
+            data[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + white * 0.015) * 1.4));
+        }
+        // 80ms equal-power loop crossfade at boundary
+        const fade = Math.min(Math.floor(sr * 0.08), Math.floor(len / 6));
+        for (let i = 0; i < fade; i++) {
+            const t = i / fade;
+            const tailIdx = len - fade + i;
+            const blended = data[i] * t + data[tailIdx] * (1 - t);
+            data[i] = blended;
+            data[tailIdx] = blended;
+        }
+        this.foleyNoiseBuffer = buf;
+        return buf;
+    }
+
+    private stopFoley(): void {
+        const f = this.foley;
+        if (!f) return;
+        this.foley = null;
+        try { f.lfoOsc?.stop(); } catch {}
+        try { f.lfoOsc?.disconnect(); } catch {}
+        try { f.lfoGain?.disconnect(); } catch {}
+        try { f.src.stop(); } catch {}
+        try { f.src.disconnect(); } catch {}
+        try { f.filter.disconnect(); } catch {}
+        try { f.gain.disconnect(); } catch {}
+        try { f.pan.disconnect(); } catch {}
+    }
+
+    private ensureFoleyForStream(ctx: AudioContext, snap: BarFxSnapshot): void {
+        const wt = snap.weights;
+        const kind =
+            wt.nitrous > 0.1
+                ? 'nitrous'
+                : wt.lean > 0.1
+                  ? 'lean'
+                  : wt.cocaine > 0.1
+                    ? 'cocaine'
+                    : wt.lsd > 0.1
+                      ? 'lsd'
+                      : wt.absinthe > 0.1
+                        ? 'absinthe'
+                        : 'alcohol';
+
+        try {
+            if (typeof navigator !== 'undefined' && (navigator as any).audioSession) {
+                (navigator as any).audioSession.type = 'playback';
+            }
+        } catch {}
+
+        const buf = this.ensureFoleyNoiseBuffer(ctx);
+        if (!buf) return;
+        const out = this.hub.sfxBus || ctx.destination;
+        const now = ctx.currentTime;
+        const intensity = Math.max(0.05, Math.min(1, snap.overallIntensity));
+
+        if (!this.foley || this.foley.kind !== kind) {
+            this.stopFoley();
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop = true;
+
+            const filter = ctx.createBiquadFilter();
+            const gain = ctx.createGain();
+            gain.gain.value = 0.0005;
+
+            let pan: AudioNode;
+            if (typeof ctx.createStereoPanner === 'function') {
+                const sp = ctx.createStereoPanner();
+                sp.pan.value = 0;
+                pan = sp;
+            } else {
+                const pg = ctx.createGain();
+                pg.gain.value = 1;
+                pan = pg;
+            }
+
+            let lfoOsc: OscillatorNode | undefined;
+            let lfoGain: GainNode | undefined;
+
+            if (kind === 'nitrous') {
+                filter.type = 'bandpass';
+                filter.frequency.value = 720;
+                filter.Q.value = 5.5;
+                lfoOsc = ctx.createOscillator();
+                lfoOsc.type = 'sine';
+                lfoOsc.frequency.value = 2.4;
+                lfoGain = ctx.createGain();
+                lfoGain.gain.value = 420 * intensity;
+                lfoOsc.connect(lfoGain);
+                lfoGain.connect(filter.frequency);
+                lfoOsc.start();
+            } else if (kind === 'lean') {
+                filter.type = 'lowpass';
+                filter.frequency.value = 160;
+                filter.Q.value = 1.6;
+            } else if (kind === 'cocaine') {
+                filter.type = 'highpass';
+                filter.frequency.value = 5500;
+                filter.Q.value = 0.9;
+            } else if (kind === 'lsd' || kind === 'absinthe') {
+                filter.type = 'bandpass';
+                filter.frequency.value = kind === 'absinthe' ? 1400 : 2800;
+                filter.Q.value = 2.2;
+                lfoOsc = ctx.createOscillator();
+                lfoOsc.type = 'sine';
+                lfoOsc.frequency.value = 0.25;
+                lfoGain = ctx.createGain();
+                lfoGain.gain.value = 600 * intensity;
+                lfoOsc.connect(lfoGain);
+                lfoGain.connect(filter.frequency);
+                lfoOsc.start();
+            } else {
+                filter.type = 'lowpass';
+                filter.frequency.value = 340;
+                filter.Q.value = 1.1;
+                lfoOsc = ctx.createOscillator();
+                lfoOsc.type = 'sine';
+                lfoOsc.frequency.value = 0.35;
+                lfoGain = ctx.createGain();
+                lfoGain.gain.value = 120 * intensity;
+                lfoOsc.connect(lfoGain);
+                lfoGain.connect(filter.frequency);
+                lfoOsc.start();
+            }
+
+            src.connect(filter);
+            filter.connect(gain);
+            gain.connect(pan);
+            pan.connect(out);
+            src.start();
+            this.foley = { src, filter, gain, pan, lfoOsc, lfoGain, kind };
+        }
+
+        const level =
+            kind === 'cocaine'
+                ? 0.025 * intensity
+                : kind === 'lean'
+                  ? 0.08 * intensity
+                  : kind === 'nitrous'
+                    ? 0.055 * intensity
+                    : 0.04 * intensity;
+        this.foley.gain.gain.setTargetAtTime(snap.softFx ? level * 0.4 : level, now, 0.08);
+        const panParam = (this.foley.pan as StereoPannerNode).pan;
+        if (panParam && kind === 'alcohol') {
+            panParam.setTargetAtTime(Math.max(-0.6, Math.min(0.6, snap.camSwayX * 0.05)), now, 0.12);
+        }
+    }
+
     private unmountCoreImmediate(): void {
         this.clearLfos();
+        this.stopFoley();
         this.stopEarHum();
         this.stopMicroBed();
         this.activeFilterTarget = null;
@@ -364,14 +550,14 @@ export class BarAudioFxController {
 
     public resyncClock(): void {
         if (!this.lastSnapshot) return;
-        this.sync(this.lastSnapshot, this.currentZone, this.currentBpm, this.isGrooveboxPlaying);
+        this.sync(this.lastSnapshot, this.currentZone, this.currentBpm, this.isGrooveboxPlaying, this.isExternalStream);
     }
 
     public onZoneChanged(zone: WorldZone, bpm: number): void {
         this.currentZone = zone;
         this.currentBpm = Math.max(42, bpm || 124);
         if (this.lastSnapshot) {
-            this.sync(this.lastSnapshot, zone, this.currentBpm, this.isGrooveboxPlaying);
+            this.sync(this.lastSnapshot, zone, this.currentBpm, this.isGrooveboxPlaying, this.isExternalStream);
         }
     }
 
@@ -379,15 +565,18 @@ export class BarAudioFxController {
         snap: BarFxSnapshot | null,
         zone: WorldZone,
         bpm: number,
-        isGrooveboxPlaying: boolean
+        isGrooveboxPlaying: boolean,
+        isExternalStream = false
     ): void {
         this.lastSnapshot = snap;
         this.currentZone = zone;
         this.currentBpm = Math.max(42, bpm || 124);
         this.isGrooveboxPlaying = isGrooveboxPlaying;
+        this.isExternalStream = isExternalStream;
 
         const isActive = Boolean(snap && (snap.overallIntensity > 0.005 || snap.blackoutActive));
         if (!isActive || !snap) {
+            this.stopFoley();
             if (this.core && this.ctx && this.unmountTimer === null) {
                 const now = this.ctx.currentTime;
                 this.core.dryGain.gain.setTargetAtTime(1, now, 0.04);
@@ -405,6 +594,8 @@ export class BarAudioFxController {
                     this.unmountTimer = null;
                     this.unmountCoreImmediate();
                 }, 180);
+            } else if (!this.core) {
+                this.emitNodeCount();
             }
             return;
         }
@@ -412,6 +603,39 @@ export class BarAudioFxController {
         const ctx = this.hub.getContext();
         if (!ctx) return;
         this.cancelUnmountTimer();
+
+        // A1 + A2: During cross-origin external streams (YT/SC/Spotify), bypass dead 9-node BarDspCore
+        // and mount strictly mutually-exclusive <= 6-node atonal psychoacoustic foley on sfxBus!
+        if (isExternalStream && !isGrooveboxPlaying) {
+            if (this.core) {
+                this.unmountCoreImmediate();
+            }
+            this.clearLfos();
+            this.stopMicroBed();
+            if (snap.blackoutActive) {
+                this.stopFoley();
+                if (!snap.softFx) this.startEarHum(ctx);
+                else this.stopEarHum();
+                const nowMs = Date.now();
+                if (nowMs - this.lastHeartbeatAtMs >= 1350) {
+                    this.lastHeartbeatAtMs = nowMs;
+                    this.playHeartbeatPulse(ctx);
+                }
+            } else {
+                this.stopEarHum();
+                if (!this.hub.isSfxMuted && !this.hub.isMusicMuted) {
+                    this.ensureFoleyForStream(ctx, snap);
+                } else {
+                    this.stopFoley();
+                }
+            }
+            this.emitNodeCount();
+            return;
+        }
+
+        // Switching back to WebAudio music / PO-98: tear down stream foley SYNCHRONOUSLY before mounting core!
+        this.stopFoley();
+
         const core = this.mountCoreIfNeeded(ctx);
         if (!core) return;
 
@@ -485,7 +709,7 @@ export class BarAudioFxController {
         }
 
         this.activeFilterTarget = { lpfHz, lpfQ, hpfHz, hpfQ };
-        this.hub.setBarFilterHook(() => this.activeFilterTarget);
+        this.hub.setDjFilter(this.hub.getDjFilter());
 
         // Local deck tempo/pitch rate (procedural tracks only — NEVER touches PO-98 BPM!)
         let tempoMult = 1;
@@ -762,6 +986,7 @@ export class BarAudioFxController {
         }
         this.lastSnapshot = null;
         this.noiseBuffer = null;
+        this.foleyNoiseBuffer = null;
         this.ctx = null;
     }
 }

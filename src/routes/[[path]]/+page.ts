@@ -1,5 +1,9 @@
 // src/routes/[[path]]/+page.ts
-import type { EntryGenerator } from './$types';
+import type { EntryGenerator, PageLoad } from './$types';
+
+export const load: PageLoad = ({ params }) => ({
+    isWorld: params.path === 'world'
+});
 
 export const entries: EntryGenerator = () => [
     { path: '' },

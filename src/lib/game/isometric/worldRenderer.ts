@@ -948,8 +948,6 @@ export function drawWorldObject(
                 ctx.clip();
                 const ava = rctx.getCachedAvatarImage(champ.avatarUrl || '/unicorn.png');
                 if (ava) {
-                    ctx.imageSmoothingEnabled = true;
-                    ctx.imageSmoothingQuality = 'high';
                     ctx.drawImage(ava, -10, holoY - 10, 20, 20);
                 } else {
                     ctx.fillStyle = '#1e293b';

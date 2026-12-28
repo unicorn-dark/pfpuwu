@@ -80,6 +80,7 @@ export function preloadIsoAssets(onReady?: () => void): Promise<void> {
                 atlasPixelRatio = manifest.pixelRatio ?? 1;
             }
             if (img) {
+                await img.decode?.().catch(() => {});
                 atlasImage = img;
             }
         } catch (err) {
@@ -108,8 +109,6 @@ export function drawIsoShadow(
 ): boolean {
     const f = atlasFrames[sizeKey];
     if (!f || !atlasImage) return false;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
     if (alpha < 1) {
         ctx.save();
         ctx.globalAlpha = alpha;
@@ -141,8 +140,6 @@ export function drawIsoDetailSprite(
     const drawW = f.drawW * scaleMultiplier;
     const drawH = f.drawH * scaleMultiplier;
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
     if (alpha < 1) {
         ctx.save();
         ctx.globalAlpha = alpha;
@@ -195,8 +192,6 @@ export function drawIsoObjectSprite(
     const drawH = targetWidthPx !== undefined ? (f.h / f.w) * targetWidthPx : f.drawH;
     const gOff = groundOffsetY !== undefined ? groundOffsetY : f.groundOffsetY;
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
     if (!flipX && alpha >= 1) {
         ctx.drawImage(
             atlasImage,

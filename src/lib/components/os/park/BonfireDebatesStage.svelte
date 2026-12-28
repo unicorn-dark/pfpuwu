@@ -4,7 +4,7 @@
 	import {
 		formatLanternTimeRemaining,
 		type BonfireDebateRecord
-	} from '$lib/game/economy/worldEconomy';
+	} from '$lib/game/economy/parkEconomy';
 	import { PARK_FX_CONTEXT_KEY, type ParkFxContext } from './parkTypes';
 
 	interface Props {

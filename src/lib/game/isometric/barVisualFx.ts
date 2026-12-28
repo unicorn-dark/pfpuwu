@@ -381,8 +381,12 @@ void main() {
     }
 
     // Blend against unwarped scene by master fade-in intensity (zero black flash!)
-    vec3 sceneBase = texture2D(uScene, screenUv).rgb;
-    col = mix(sceneBase, clamp(col, 0.0, 1.0), clamp(uIntensity, 0.0, 1.0));
+    if (uIntensity < 0.999) {
+        vec3 sceneBase = texture2D(uScene, screenUv).rgb;
+        col = mix(sceneBase, clamp(col, 0.0, 1.0), clamp(uIntensity, 0.0, 1.0));
+    } else {
+        col = clamp(col, 0.0, 1.0);
+    }
 
     // Post-warp UNWARPED Blackout twilight eyelids
     if (uBoActive > 0.5) {
@@ -448,6 +452,38 @@ export class BarVisualFxController {
 
     private progPass1: WebGLProgram | null = null;
     private progPass2: WebGLProgram | null = null;
+    private p1Locs: {
+        aPos: number;
+        aUv: number;
+        uScene: WebGLUniformLocation | null;
+        uPrevTrail: WebGLUniformLocation | null;
+        uTexel: WebGLUniformLocation | null;
+        uTime: WebGLUniformLocation | null;
+        uDecay: WebGLUniformLocation | null;
+        uZoneId: WebGLUniformLocation | null;
+        uW: WebGLUniformLocation | null;
+        uW2: WebGLUniformLocation | null;
+        uPlayerVelUv: WebGLUniformLocation | null;
+    } | null = null;
+    private p2Locs: {
+        aPos: number;
+        aUv: number;
+        uScene: WebGLUniformLocation | null;
+        uTrail: WebGLUniformLocation | null;
+        uTexel: WebGLUniformLocation | null;
+        uTime: WebGLUniformLocation | null;
+        uIntensity: WebGLUniformLocation | null;
+        uSoftFx: WebGLUniformLocation | null;
+        uWaterFade: WebGLUniformLocation | null;
+        uW: WebGLUniformLocation | null;
+        uW2: WebGLUniformLocation | null;
+        uPlayerVelUv: WebGLUniformLocation | null;
+        uBoActive: WebGLUniformLocation | null;
+        uBoOpen: WebGLUniformLocation | null;
+        uBoExposure: WebGLUniformLocation | null;
+        uBoUpperCurve: WebGLUniformLocation | null;
+        uBoLowerCurve: WebGLUniformLocation | null;
+    } | null = null;
     private quadBuf: WebGLBuffer | null = null;
     private sceneTex: WebGLTexture | null = null;
     private trailTexA: WebGLTexture | null = null;
@@ -792,6 +828,8 @@ export class BarVisualFxController {
                 this.initAttempted = false;
                 this.isFallback = false;
                 this.gl = null;
+                this.p1Locs = null;
+                this.p2Locs = null;
             };
             fxCanvas.addEventListener('webglcontextlost', this.lostHandler);
             fxCanvas.addEventListener('webglcontextrestored', this.restoredHandler);
@@ -831,6 +869,38 @@ export class BarVisualFxController {
         this.isFallback = false;
         this.progPass1 = p1;
         this.progPass2 = p2;
+        this.p1Locs = {
+            aPos: gl.getAttribLocation(p1, 'aPos'),
+            aUv: gl.getAttribLocation(p1, 'aUv'),
+            uScene: gl.getUniformLocation(p1, 'uScene'),
+            uPrevTrail: gl.getUniformLocation(p1, 'uPrevTrail'),
+            uTexel: gl.getUniformLocation(p1, 'uTexel'),
+            uTime: gl.getUniformLocation(p1, 'uTime'),
+            uDecay: gl.getUniformLocation(p1, 'uDecay'),
+            uZoneId: gl.getUniformLocation(p1, 'uZoneId'),
+            uW: gl.getUniformLocation(p1, 'uW'),
+            uW2: gl.getUniformLocation(p1, 'uW2'),
+            uPlayerVelUv: gl.getUniformLocation(p1, 'uPlayerVelUv')
+        };
+        this.p2Locs = {
+            aPos: gl.getAttribLocation(p2, 'aPos'),
+            aUv: gl.getAttribLocation(p2, 'aUv'),
+            uScene: gl.getUniformLocation(p2, 'uScene'),
+            uTrail: gl.getUniformLocation(p2, 'uTrail'),
+            uTexel: gl.getUniformLocation(p2, 'uTexel'),
+            uTime: gl.getUniformLocation(p2, 'uTime'),
+            uIntensity: gl.getUniformLocation(p2, 'uIntensity'),
+            uSoftFx: gl.getUniformLocation(p2, 'uSoftFx'),
+            uWaterFade: gl.getUniformLocation(p2, 'uWaterFade'),
+            uW: gl.getUniformLocation(p2, 'uW'),
+            uW2: gl.getUniformLocation(p2, 'uW2'),
+            uPlayerVelUv: gl.getUniformLocation(p2, 'uPlayerVelUv'),
+            uBoActive: gl.getUniformLocation(p2, 'uBoActive'),
+            uBoOpen: gl.getUniformLocation(p2, 'uBoOpen'),
+            uBoExposure: gl.getUniformLocation(p2, 'uBoExposure'),
+            uBoUpperCurve: gl.getUniformLocation(p2, 'uBoUpperCurve'),
+            uBoLowerCurve: gl.getUniformLocation(p2, 'uBoLowerCurve')
+        };
 
         // Interleaved fullscreen quad: (x, y, u, v)
         const quad = new Float32Array([
@@ -933,10 +1003,8 @@ export class BarVisualFxController {
         this.pingIdx = 0;
     }
 
-    private bindQuad(gl: WebGLRenderingContext, prog: WebGLProgram): void {
+    private bindQuad(gl: WebGLRenderingContext, posLoc: number, uvLoc: number): void {
         gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
-        const posLoc = gl.getAttribLocation(prog, 'aPos');
-        const uvLoc = gl.getAttribLocation(prog, 'aUv');
         if (posLoc >= 0) {
             gl.enableVertexAttribArray(posLoc);
             gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 16, 0);
@@ -957,7 +1025,9 @@ export class BarVisualFxController {
         h: number
     ): void {
         const gl = this.gl;
-        if (!gl || !this.progPass1 || !this.progPass2) return;
+        const p1 = this.p1Locs;
+        const p2 = this.p2Locs;
+        if (!gl || !this.progPass1 || !this.progPass2 || !p1 || !p2) return;
         this.ensureGlTargets(gl, fxCanvas, w, h);
         if (!this.sceneTex || !this.trailTexA || !this.trailTexB || !this.trailFboA || !this.trailFboB) return;
 
@@ -969,7 +1039,7 @@ export class BarVisualFxController {
         } else {
             if (!this.uploadCanvas && typeof document !== 'undefined') {
                 this.uploadCanvas = document.createElement('canvas');
-                this.uploadCtx = this.uploadCanvas.getContext('2d');
+                this.uploadCtx = this.uploadCanvas.getContext('2d', { alpha: false });
             }
             if (this.uploadCanvas && this.uploadCtx) {
                 if (this.uploadCanvas.width !== w || this.uploadCanvas.height !== h) {
@@ -997,45 +1067,45 @@ export class BarVisualFxController {
         gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
         gl.viewport(0, 0, this.halfW, this.halfH);
         gl.useProgram(this.progPass1);
-        this.bindQuad(gl, this.progPass1);
-        gl.uniform1i(gl.getUniformLocation(this.progPass1, 'uScene'), 0);
+        this.bindQuad(gl, p1.aPos, p1.aUv);
+        gl.uniform1i(p1.uScene, 0);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, prevTex);
-        gl.uniform1i(gl.getUniformLocation(this.progPass1, 'uPrevTrail'), 1);
-        gl.uniform2f(gl.getUniformLocation(this.progPass1, 'uTexel'), 1 / this.halfW, 1 / this.halfH);
-        gl.uniform1f(gl.getUniformLocation(this.progPass1, 'uTime'), uTime);
+        gl.uniform1i(p1.uPrevTrail, 1);
+        gl.uniform2f(p1.uTexel, 1 / this.halfW, 1 / this.halfH);
+        gl.uniform1f(p1.uTime, uTime);
         const decay = Math.max(0.75, Math.min(0.92, 0.8 + wt.lsd * 0.09 + wt.lean * 0.1 + wt.absinthe * 0.08));
-        gl.uniform1f(gl.getUniformLocation(this.progPass1, 'uDecay'), decay);
-        gl.uniform1f(gl.getUniformLocation(this.progPass1, 'uZoneId'), zoneId);
-        gl.uniform4f(gl.getUniformLocation(this.progPass1, 'uW'), wt.alcohol, wt.cocaine, wt.lsd, wt.lean);
-        gl.uniform2f(gl.getUniformLocation(this.progPass1, 'uW2'), wt.nitrous, wt.absinthe);
-        gl.uniform2f(gl.getUniformLocation(this.progPass1, 'uPlayerVelUv'), snap.velUvX, snap.velUvY);
+        gl.uniform1f(p1.uDecay, decay);
+        gl.uniform1f(p1.uZoneId, zoneId);
+        gl.uniform4f(p1.uW, wt.alcohol, wt.cocaine, wt.lsd, wt.lean);
+        gl.uniform2f(p1.uW2, wt.nitrous, wt.absinthe);
+        gl.uniform2f(p1.uPlayerVelUv, snap.velUvX, snap.velUvY);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
         // Pass 2: screen composite uber-shader + unwarped blackout eyelids
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, w, h);
         gl.useProgram(this.progPass2);
-        this.bindQuad(gl, this.progPass2);
+        this.bindQuad(gl, p2.aPos, p2.aUv);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
-        gl.uniform1i(gl.getUniformLocation(this.progPass2, 'uScene'), 0);
+        gl.uniform1i(p2.uScene, 0);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, dstTex);
-        gl.uniform1i(gl.getUniformLocation(this.progPass2, 'uTrail'), 1);
-        gl.uniform2f(gl.getUniformLocation(this.progPass2, 'uTexel'), 1 / w, 1 / h);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uTime'), uTime);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uIntensity'), this.fadeInIntensity);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uSoftFx'), snap.softFx ? 1 : 0);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uWaterFade'), snap.waterFadeProgress);
-        gl.uniform4f(gl.getUniformLocation(this.progPass2, 'uW'), wt.alcohol, wt.cocaine, wt.lsd, wt.lean);
-        gl.uniform2f(gl.getUniformLocation(this.progPass2, 'uW2'), wt.nitrous, wt.absinthe);
-        gl.uniform2f(gl.getUniformLocation(this.progPass2, 'uPlayerVelUv'), snap.velUvX, snap.velUvY);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uBoActive'), snap.blackoutActive ? 1 : 0);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uBoOpen'), bo.open);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uBoExposure'), bo.exposure);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uBoUpperCurve'), bo.upperCurve);
-        gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uBoLowerCurve'), bo.lowerCurve);
+        gl.uniform1i(p2.uTrail, 1);
+        gl.uniform2f(p2.uTexel, 1 / w, 1 / h);
+        gl.uniform1f(p2.uTime, uTime);
+        gl.uniform1f(p2.uIntensity, this.fadeInIntensity);
+        gl.uniform1f(p2.uSoftFx, snap.softFx ? 1 : 0);
+        gl.uniform1f(p2.uWaterFade, snap.waterFadeProgress);
+        gl.uniform4f(p2.uW, wt.alcohol, wt.cocaine, wt.lsd, wt.lean);
+        gl.uniform2f(p2.uW2, wt.nitrous, wt.absinthe);
+        gl.uniform2f(p2.uPlayerVelUv, snap.velUvX, snap.velUvY);
+        gl.uniform1f(p2.uBoActive, snap.blackoutActive ? 1 : 0);
+        gl.uniform1f(p2.uBoOpen, bo.open);
+        gl.uniform1f(p2.uBoExposure, bo.exposure);
+        gl.uniform1f(p2.uBoUpperCurve, bo.upperCurve);
+        gl.uniform1f(p2.uBoLowerCurve, bo.lowerCurve);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
@@ -1196,6 +1266,8 @@ export class BarVisualFxController {
             if (this.quadBuf) { this.gl.deleteBuffer(this.quadBuf); this.quadBuf = null; }
             if (this.progPass1) { this.gl.deleteProgram(this.progPass1); this.progPass1 = null; }
             if (this.progPass2) { this.gl.deleteProgram(this.progPass2); this.progPass2 = null; }
+            this.p1Locs = null;
+            this.p2Locs = null;
             try {
                 this.gl.getExtension('WEBGL_lose_context')?.loseContext();
             } catch {}

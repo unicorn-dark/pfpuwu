@@ -65,12 +65,20 @@ function dataSafeNum(v: unknown, fallback: number): number {
     return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
+export interface PosSnapshot {
+    x: number;
+    y: number;
+    t: number;
+}
+
 export interface RemotePlayer extends PlayerAvatarState {
     targetX: number;
     targetY: number;
     lastNetworkTs: number;
     zone: 'casino' | 'forest' | 'museum';
     layoutVersion?: number;
+    snapshots?: PosSnapshot[];
+    emaDeltaMs?: number;
 }
 
 export type DojoPvPItem = ShotgunItem;
@@ -114,9 +122,19 @@ export class WorldNetworkManager {
     private localBarFx: PeerBarFx | null = null;
     private remotePlayers = new Map<string, RemotePlayer>();
     private peerEconomyStats = new Map<string, PlayerEconomyStats>();
+    private remotesCacheDirty = true;
+    private cachedRemotesAll: RemotePlayer[] = [];
+    private cachedRemotesByZone: Record<'casino' | 'forest' | 'museum', RemotePlayer[]> = {
+        casino: [],
+        forest: [],
+        museum: []
+    };
+    private presenceTrackLastMs = -Infinity;
+    private presenceTrackTimer: ReturnType<typeof setTimeout> | null = null;
+    private presenceTrackPending = false;
 
     private lastBroadcastTime = 0;
-    private broadcastIntervalMs = 125; // Adaptive: 8Hz when N<=15, 5Hz when N>15, 0Hz idle + 15s keepalive
+    private broadcastIntervalMs = 125; // Adaptive: 8Hz when N<=15, 5Hz when 16..30, 3Hz when >30
     private hasInitialPresenceSynced = false;
     private gbSyncReqTimer: ReturnType<typeof setTimeout> | null = null;
     private lastSentPos: {
@@ -185,8 +203,65 @@ export class WorldNetworkManager {
     }
 
     public getAdaptiveBroadcastIntervalMs(zone: 'casino' | 'forest' | 'museum' = this.currentZoneName): number {
-        const zonePeerCount = this.getRemotePlayers(zone).length;
+        let zonePeerCount = 0;
+        this.remotePlayers.forEach((p) => {
+            if ((p.zone || 'casino') === zone) zonePeerCount++;
+        });
+        if (zonePeerCount > 30) return 333;
         return zonePeerCount > 15 ? 200 : 125;
+    }
+
+    private invalidateRemotesCache(): void {
+        this.remotesCacheDirty = true;
+    }
+
+    private rebuildRemotesCacheIfDirty(): void {
+        if (!this.remotesCacheDirty) return;
+        this.remotesCacheDirty = false;
+        const all: RemotePlayer[] = [];
+        const casino: RemotePlayer[] = [];
+        const forest: RemotePlayer[] = [];
+        const museum: RemotePlayer[] = [];
+        this.remotePlayers.forEach((p) => {
+            all.push(p);
+            const z = p.zone || 'casino';
+            if (z === 'forest') forest.push(p);
+            else if (z === 'museum') museum.push(p);
+            else casino.push(p);
+        });
+        this.cachedRemotesAll = all;
+        this.cachedRemotesByZone = { casino, forest, museum };
+    }
+
+    private schedulePresenceTrack(immediate = false): void {
+        if (!this.globalChannel || typeof this.globalChannel.track !== 'function') return;
+        const now = Date.now();
+        const elapsed = now - this.presenceTrackLastMs;
+        if (immediate || elapsed >= 6500) {
+            if (this.presenceTrackTimer !== null) {
+                clearTimeout(this.presenceTrackTimer);
+                this.presenceTrackTimer = null;
+            }
+            this.presenceTrackPending = false;
+            this.presenceTrackLastMs = now;
+            try {
+                void this.globalChannel.track(this.buildPresencePayload());
+            } catch {}
+            return;
+        }
+        this.presenceTrackPending = true;
+        if (this.presenceTrackTimer === null) {
+            this.presenceTrackTimer = setTimeout(() => {
+                this.presenceTrackTimer = null;
+                if (this.presenceTrackPending) {
+                    this.presenceTrackPending = false;
+                    this.presenceTrackLastMs = Date.now();
+                    try {
+                        void this.globalChannel?.track(this.buildPresencePayload());
+                    } catch {}
+                }
+            }, Math.max(0, 6500 - elapsed));
+        }
     }
 
     private serializeWireBarFx(now = Date.now()): PeerBarFx | null {
@@ -206,22 +281,29 @@ export class WorldNetworkManager {
 
     private buildPresencePayload() {
         const fx = this.serializeWireBarFx();
+        // Strict <= 8 keys (Supabase Realtime Presence cap is 10 keys/object; preserves lv & fx!)
         const payload: Record<string, any> = {
             id: this.localUserId,
             username: this.localPlayerState.username,
-            displayName: this.localPlayerState.displayName,
             avatarUrl: toCompactAvatarUrl(this.localPlayerState.avatarUrl),
-            x: this.localPlayerState.x,
-            y: this.localPlayerState.y,
-            dir: this.localPlayerState.dir,
+            x: Math.round(this.localPlayerState.x * 10) / 10,
+            y: Math.round(this.localPlayerState.y * 10) / 10,
             zone: this.localPlayerState.zone || this.currentZoneName,
-            lv: LAYOUT_VERSION,
-            chips: this.localPlayerState.chips ?? 2500,
-            wins: this.localPlayerState.wins ?? 0,
-            losses: this.localPlayerState.losses ?? 0
+            lv: LAYOUT_VERSION
         };
         if (fx) payload.fx = fx;
         return payload;
+    }
+
+    private safeRemoveChannel(ch: any): void {
+        if (!ch) return;
+        try {
+            if (typeof (supabase as any).removeChannel === 'function') {
+                void supabase.removeChannel(ch);
+            } else {
+                ch.unsubscribe?.();
+            }
+        } catch {}
     }
 
     private cancelPendingGbSyncReq() {
@@ -234,9 +316,7 @@ export class WorldNetworkManager {
     private subscribeZoneChannel(zone: 'casino' | 'forest' | 'museum') {
         this.cancelPendingGbSyncReq();
         if (this.channel) {
-            try {
-                this.channel.unsubscribe();
-            } catch {}
+            this.safeRemoveChannel(this.channel);
             this.channel = null;
         }
 
@@ -252,6 +332,7 @@ export class WorldNetworkManager {
                 if (!payload || payload.id === this.localUserId) return;
                 if (String(payload.id).startsWith('user_') || /^anon\d*$/i.test(payload.username || '')) return;
                 const p = this.remotePlayers.get(payload.id);
+                const nowMs = Date.now();
                 if (p) {
                     const prevZone = p.zone;
                     const zoneChanged = Boolean(payload.zone && payload.zone !== p.zone);
@@ -259,13 +340,23 @@ export class WorldNetworkManager {
                     const maxCoord = getZoneMapSize(zName) - 0.5;
                     const clampedX = clamp(dataSafeNum(payload.x, ZONE_SPAWNS[zName].x), 0.5, maxCoord);
                     const clampedY = clamp(dataSafeNum(payload.y, ZONE_SPAWNS[zName].y), 0.5, maxCoord);
+                    const dtMs = p.lastNetworkTs > 0 ? clamp(nowMs - p.lastNetworkTs, 40, 600) : 125;
+                    p.emaDeltaMs = p.emaDeltaMs ? lerp(p.emaDeltaMs, dtMs, 0.25) : dtMs;
                     p.targetX = clampedX;
                     p.targetY = clampedY;
-                    if (zoneChanged) {
+                    if (zoneChanged || Math.hypot(clampedX - p.x, clampedY - p.y) > 4.5) {
                         p.x = clampedX;
                         p.y = clampedY;
-                        p.zone = zName;
-                        this.onPeerZoneChanged(p.id, prevZone, zName);
+                        p.snapshots = [{ x: clampedX, y: clampedY, t: nowMs }];
+                        if (zoneChanged) {
+                            p.zone = zName;
+                            this.invalidateRemotesCache();
+                            this.onPeerZoneChanged(p.id, prevZone, zName);
+                        }
+                    } else {
+                        const buf = p.snapshots ?? (p.snapshots = []);
+                        buf.push({ x: clampedX, y: clampedY, t: nowMs });
+                        if (buf.length > 3) buf.shift();
                     }
                     p.layoutVersion = LAYOUT_VERSION;
                     p.dir = payload.dir;
@@ -277,9 +368,9 @@ export class WorldNetworkManager {
                     if (typeof payload.wins === 'number') p.wins = payload.wins;
                     if (typeof payload.losses === 'number') p.losses = payload.losses;
                     if ('fx' in payload) {
-                        p.barFx = hydratePeerBarFx(payload.fx, Date.now());
+                        p.barFx = hydratePeerBarFx(payload.fx, nowMs);
                     }
-                    p.lastNetworkTs = Date.now();
+                    p.lastNetworkTs = nowMs;
                 } else {
                     const zName = (payload.zone || zone) as 'casino' | 'forest' | 'museum';
                     const maxCoord = getZoneMapSize(zName) - 0.5;
@@ -293,6 +384,8 @@ export class WorldNetworkManager {
                         y: clampedY,
                         targetX: clampedX,
                         targetY: clampedY,
+                        snapshots: [{ x: clampedX, y: clampedY, t: nowMs }],
+                        emaDeltaMs: 125,
                         dir: payload.dir,
                         isWalking: payload.isWalking,
                         isDancing: payload.isDancing,
@@ -304,9 +397,10 @@ export class WorldNetworkManager {
                         losses: dataSafeNum(payload.losses, 0),
                         zone: zName,
                         layoutVersion: LAYOUT_VERSION,
-                        barFx: 'fx' in payload ? hydratePeerBarFx(payload.fx, Date.now()) : null,
-                        lastNetworkTs: Date.now()
+                        barFx: 'fx' in payload ? hydratePeerBarFx(payload.fx, nowMs) : null,
+                        lastNetworkTs: nowMs
                     });
+                    this.invalidateRemotesCache();
                     this.onPeerJoined(payload.id, this.hasInitialPresenceSynced);
                     this.onOnlineCountChanged(this.remotePlayers.size + 1);
                 }
@@ -397,7 +491,12 @@ export class WorldNetworkManager {
                 .on('broadcast', { event: 'club_fx' }, ({ payload }: any) => {
                     if (!payload || typeof payload !== 'object' || typeof payload.kind !== 'string') return;
                     if (payload.kind.length > 24) return;
-                    if (payload.kind === 'gb_snap' || payload.kind === 'gb_snap2') {
+                    if (
+                        payload.kind === 'gb_snap' ||
+                        payload.kind === 'gb_snap2' ||
+                        payload.kind === 'stream_play' ||
+                        payload.kind === 'stream_state'
+                    ) {
                         this.cancelPendingGbSyncReq();
                     }
                     this.onClubFxReceived(payload as ClubFxEvent);
@@ -452,9 +551,7 @@ export class WorldNetworkManager {
         if (typeof window === 'undefined') return;
         if (this.globalChannel) {
             this.subscribeZoneChannel(nextZone);
-            try {
-                void this.globalChannel.track(this.buildPresencePayload());
-            } catch {}
+            this.schedulePresenceTrack(false);
         }
     }
 
@@ -504,6 +601,8 @@ export class WorldNetworkManager {
                                     y: py,
                                     targetX: px,
                                     targetY: py,
+                                    snapshots: [{ x: px, y: py, t: Date.now() }],
+                                    emaDeltaMs: 125,
                                     dir: data.dir || 'SE',
                                     isWalking: false,
                                     isDancing: false,
@@ -519,12 +618,14 @@ export class WorldNetworkManager {
                                     lastNetworkTs: Date.now()
                                 });
                                 newlyJoined.push(data.id);
+                                this.invalidateRemotesCache();
                             } else {
                                 const existing = this.remotePlayers.get(data.id)!;
                                 const prevZone = existing.zone;
                                 if (data.zone) {
                                     existing.zone = peerZone;
                                     if (prevZone !== peerZone) {
+                                        this.invalidateRemotesCache();
                                         this.onPeerZoneChanged(data.id, prevZone, peerZone);
                                     }
                                 }
@@ -538,6 +639,7 @@ export class WorldNetworkManager {
                 for (const [id] of this.remotePlayers.entries()) {
                     if (!activeIds.has(id)) {
                         this.remotePlayers.delete(id);
+                        this.invalidateRemotesCache();
                         this.onPeerLeft(id);
                     }
                 }
@@ -616,7 +718,9 @@ export class WorldNetworkManager {
 
         const now = Date.now();
         this.broadcastIntervalMs = this.getAdaptiveBroadcastIntervalMs(zone);
-        if (!force && now - this.lastBroadcastTime < this.broadcastIntervalMs) {
+        // Bypass interval throttle immediately when stopping so peers don't freeze short of stop tile
+        const isStopTransition = Boolean(this.lastSentPos?.isWalking && !isWalking);
+        if (!force && !isStopTransition && now - this.lastBroadcastTime < this.broadcastIntervalMs) {
             return;
         }
 
@@ -742,11 +846,7 @@ export class WorldNetworkManager {
     public updateLocalAvatar(avatarUrl: string) {
         const compact = toCompactAvatarUrl(avatarUrl);
         this.localPlayerState.avatarUrl = compact;
-        if (this.globalChannel && typeof this.globalChannel.track === 'function') {
-            try {
-                void this.globalChannel.track(this.buildPresencePayload());
-            } catch {}
-        }
+        this.schedulePresenceTrack(false);
         if (this.channel) {
             this.broadcastPosition(
                 this.localPlayerState.x,
@@ -896,11 +996,7 @@ export class WorldNetworkManager {
         const nextWire = this.serializeWireBarFx();
         const nextSig = getBarFxSig(nextWire);
         if (prevSig === nextSig) return;
-        if (this.globalChannel && typeof this.globalChannel.track === 'function') {
-            try {
-                void this.globalChannel.track(this.buildPresencePayload());
-            } catch {}
-        }
+        this.schedulePresenceTrack(false);
         if (this.channel) {
             this.broadcastPosition(
                 this.localPlayerState.x,
@@ -949,11 +1045,40 @@ export class WorldNetworkManager {
     }
 
     public tickInterpolation(deltaSec: number) {
-        const lerpFactor = Math.min(1, deltaSec * 16);
+        const now = Date.now();
+        const fallbackLerp = Math.min(1, deltaSec * 12);
 
         this.remotePlayers.forEach((p) => {
-            p.x = lerp(p.x, p.targetX, lerpFactor);
-            p.y = lerp(p.y, p.targetY, lerpFactor);
+            const buf = p.snapshots;
+            if (buf && buf.length >= 2) {
+                const ema = p.emaDeltaMs || 125;
+                const interpDelayMs = clamp(ema * 1.15, 90, 460);
+                const renderTs = now - interpDelayMs;
+                const last = buf[buf.length - 1];
+                const prev = buf[buf.length - 2];
+                if (renderTs <= prev.t) {
+                    p.x = prev.x;
+                    p.y = prev.y;
+                } else if (renderTs <= last.t) {
+                    const span = Math.max(1, last.t - prev.t);
+                    const u = clamp((renderTs - prev.t) / span, 0, 1);
+                    p.x = lerp(prev.x, last.x, u);
+                    p.y = lerp(prev.y, last.y, u);
+                } else if (p.isWalking && renderTs - last.t <= 100) {
+                    const span = Math.max(1, last.t - prev.t);
+                    const vx = (last.x - prev.x) / span;
+                    const vy = (last.y - prev.y) / span;
+                    const dtExtrap = renderTs - last.t;
+                    p.x = last.x + vx * dtExtrap;
+                    p.y = last.y + vy * dtExtrap;
+                } else {
+                    p.x = lerp(p.x, last.x, fallbackLerp);
+                    p.y = lerp(p.y, last.y, fallbackLerp);
+                }
+            } else {
+                p.x = lerp(p.x, p.targetX, fallbackLerp);
+                p.y = lerp(p.y, p.targetY, fallbackLerp);
+            }
 
             if (p.isWalking || p.isDancing) {
                 p.walkAnimTick += deltaSec * 6;
@@ -962,9 +1087,9 @@ export class WorldNetworkManager {
     }
 
     public getRemotePlayers(zoneFilter?: 'casino' | 'forest' | 'museum'): RemotePlayer[] {
-        const all = Array.from(this.remotePlayers.values());
-        if (!zoneFilter) return all;
-        return all.filter((p) => (p.zone || 'casino') === zoneFilter);
+        this.rebuildRemotesCacheIfDirty();
+        if (!zoneFilter) return this.cachedRemotesAll;
+        return this.cachedRemotesByZone[zoneFilter];
     }
 
     public getZonePlayerCounts(myZone: 'casino' | 'forest' | 'museum'): {
@@ -1018,25 +1143,24 @@ export class WorldNetworkManager {
 
     public destroy() {
         this.cancelPendingGbSyncReq();
+        if (this.presenceTrackTimer !== null) {
+            clearTimeout(this.presenceTrackTimer);
+            this.presenceTrackTimer = null;
+        }
         if (this.channel) {
-            try {
-                this.channel.unsubscribe();
-            } catch {}
+            this.safeRemoveChannel(this.channel);
             this.channel = null;
         }
         if (this.globalChannel) {
-            try {
-                this.globalChannel.unsubscribe();
-            } catch {}
+            this.safeRemoveChannel(this.globalChannel);
             this.globalChannel = null;
         }
         if (this.dbChannel) {
-            try {
-                supabase.removeChannel(this.dbChannel);
-            } catch {}
+            this.safeRemoveChannel(this.dbChannel);
             this.dbChannel = null;
         }
         this.remotePlayers.clear();
         this.peerEconomyStats.clear();
+        this.invalidateRemotesCache();
     }
 }

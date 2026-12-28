@@ -32,6 +32,10 @@ import { bakeStaticZoneFloor } from './terrainBaker';
 
 export type { WorldZone };
 
+const FOREST_LILYPAD_MAP = new Map<number, (typeof FOREST_LILYPADS)[number]>(
+    FOREST_LILYPADS.map((l) => [l.y * 32 + l.x, l])
+);
+
 /** Backwards-compatible default constant matching Casino room size */
 export const MAP_SIZE = ZONE_SIZES.casino;
 
@@ -1185,7 +1189,7 @@ export function drawRichIsometricTile(
             ctx.ellipse(sx, cy, ripR, ripR * 0.5, 0, 0, Math.PI);
             ctx.stroke();
 
-            const lily = FOREST_LILYPADS.find((l) => l.x === gx && l.y === gy);
+            const lily = FOREST_LILYPAD_MAP.get(gy * 32 + gx);
             if (lily) {
                 drawIsoDetailSprite(
                     ctx,

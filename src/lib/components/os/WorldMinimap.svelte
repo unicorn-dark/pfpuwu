@@ -72,7 +72,8 @@
     let atlasCanvas: HTMLCanvasElement | null = $state(null);
     let atlasZone = $state<WorldZone>("casino");
     let userCollapsedOverride = $state<boolean | null>(null);
-    let radarIntervalId: number | null = null;
+    let atlasIntervalId: number | null = null;
+    let lastRadarSig = "";
 
     const RADAR_W = 136;
     const RADAR_H = 88;
@@ -239,14 +240,23 @@
         return c;
     }
 
-    function drawRadarOverlay() {
+    function drawRadarOverlay(force = false) {
         if (!radarCanvas || !isRadarExpanded || isSuspended) return;
-        const dpr = getCanvasDpr();
-        const bw = Math.round(RADAR_W * dpr);
-        const bh = Math.round(RADAR_H * dpr);
-        if (radarCanvas.width !== bw || radarCanvas.height !== bh) {
-            radarCanvas.width = bw;
-            radarCanvas.height = bh;
+        const size = getZoneMapSize(currentZone);
+        const peers = getLivePeers();
+        let sig = `${currentZone}|${Math.round(sim.x * 4)},${Math.round(sim.y * 4)}`;
+        for (const peer of peers) {
+            if (peer.zone !== currentZone) continue;
+            sig += `|${Math.round(peer.x * 2)},${Math.round(peer.y * 2)}`;
+        }
+        if (!force && sig === lastRadarSig) return;
+        lastRadarSig = sig;
+
+        // Radar is a tiny 136x88 HUD canvas: DPR=1 saves 4x fill & VRAM with crisp pixels.
+        const dpr = 1;
+        if (radarCanvas.width !== RADAR_W || radarCanvas.height !== RADAR_H) {
+            radarCanvas.width = RADAR_W;
+            radarCanvas.height = RADAR_H;
         }
         const ctx = radarCanvas.getContext("2d");
         if (!ctx) return;
@@ -255,9 +265,6 @@
         const base = getStaticZoneBase(currentZone, RADAR_W, RADAR_H, dpr);
         ctx.clearRect(0, 0, RADAR_W, RADAR_H);
         if (base) ctx.drawImage(base, 0, 0, RADAR_W, RADAR_H);
-
-        const size = getZoneMapSize(currentZone);
-        const now = performance.now();
 
         // POI dots
         const pins = getStationMapPins(currentZone);
@@ -270,7 +277,6 @@
         }
 
         // Same-zone live remote peers (clamped inside diamond)
-        const peers = getLivePeers();
         for (const peer of peers) {
             if (peer.zone !== currentZone) continue;
             const px = Math.max(0, Math.min(size, peer.x));
@@ -280,19 +286,22 @@
             ctx.fillRect(p.px - 1.5, p.py - 1.5, 3, 3);
         }
 
-        // Local player pulsing beacon
+        // Static cyan local-player reticle (zero idle pulse repaint)
         const me = projectDiamond(sim.x, sim.y, size, RADAR_W, RADAR_H);
-        const pulse = 0.5 + 0.5 * Math.sin(now / 220);
-        ctx.strokeStyle = `rgba(0, 255, 255, ${0.4 + 0.5 * pulse})`;
+        ctx.strokeStyle = "rgba(0, 255, 255, 0.85)";
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.arc(me.px, me.py, 3.5 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.arc(me.px, me.py, 4.5, 0, Math.PI * 2);
         ctx.stroke();
 
         ctx.fillStyle = "#00ffff";
         ctx.beginPath();
         ctx.arc(me.px, me.py, 2.4, 0, Math.PI * 2);
         ctx.fill();
+    }
+
+    export function drawRadar(force = false) {
+        drawRadarOverlay(force);
     }
 
     function drawAtlasMap() {
@@ -392,17 +401,36 @@
         }
     }
 
-    onMount(() => {
-        drawRadarOverlay();
-        radarIntervalId = window.setInterval(() => {
+    $effect(() => {
+        void currentZone;
+        void isRadarExpanded;
+        void isSuspended;
+        if (radarCanvas && isRadarExpanded && !isSuspended) {
+            drawRadarOverlay(true);
+        }
+    });
+
+    $effect(() => {
+        if (!isAtlasOpen) return;
+        drawAtlasMap();
+        atlasIntervalId = window.setInterval(() => {
             if (typeof document !== "undefined" && document.hidden) return;
-            if (isRadarExpanded && !isSuspended) drawRadarOverlay();
-            if (isAtlasOpen) drawAtlasMap();
-        }, 66); // ~15 Hz lightweight overlay
+            drawAtlasMap();
+        }, 125);
+        return () => {
+            if (atlasIntervalId !== null) {
+                clearInterval(atlasIntervalId);
+                atlasIntervalId = null;
+            }
+        };
+    });
+
+    onMount(() => {
+        drawRadarOverlay(true);
     });
 
     onDestroy(() => {
-        if (radarIntervalId !== null) clearInterval(radarIntervalId);
+        if (atlasIntervalId !== null) clearInterval(atlasIntervalId);
         // Zero all cached DPR radar/atlas backing canvases (~4.11 MiB @ DPR 2) on unmount for Safari VRAM safety
         for (const c of staticRadarBases.values()) {
             c.width = 0;

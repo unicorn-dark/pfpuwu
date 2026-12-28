@@ -163,25 +163,6 @@
         loadSavedGraffitiWall,
         readCachedLocalGraffitiWall,
         saveGraffitiWallState,
-        loadActiveWishLanterns,
-        saveNewWishLantern,
-        toggleWishLanternGlow,
-        recordWishLanternTip,
-        loadActiveBonfireDebates,
-        saveNewBonfireDebate,
-        voteOrStakeBonfireDebate,
-        addBonfireDebateReply,
-        toggleDebateReplyReaction,
-        loadDojoLeaderboard,
-        recordDojoVictory,
-        loadKoiDerbyRecords,
-        saveKoiDerbyRecord,
-        loadAllParkDataBatched,
-        formatLanternTimeRemaining,
-        WISH_LANTERN_TTL_MS,
-        loadArcadeLeaderboards,
-        submitArcadeHighScore,
-        mergeArcadeLeaderboardMaps,
         createEmptyCabinetBoards,
         loadCabinetBoards,
         mergeCabinetBoards,
@@ -195,11 +176,22 @@
         type BonfireDebateRecord,
         type DebateReply,
         type DojoLeaderboardEntry,
-        type KoiDerbyRecord,
-        type ArcadeScoreGameId,
-        type ArcadeLeaderboardMap
+        type KoiDerbyRecord
     } from "$lib/game/economy/worldEconomy";
     import type { ParkStationId } from "./park/parkTypes";
+
+    const WISH_LANTERN_TTL_MS = 24 * 60 * 60 * 1000;
+    type ParkEconomyMod = typeof import("$lib/game/economy/parkEconomy");
+    let parkEconomyModPromise: Promise<ParkEconomyMod> | null = null;
+    function loadParkEconomyMod(): Promise<ParkEconomyMod> {
+        if (!parkEconomyModPromise) {
+            parkEconomyModPromise = import("$lib/game/economy/parkEconomy").catch((err) => {
+                parkEconomyModPromise = null;
+                throw err;
+            });
+        }
+        return parkEconomyModPromise;
+    }
 
     let {
         isMinimized = false,
@@ -216,6 +208,21 @@
     let arcadeReloadTimer: number | null = null;
     let lastVoiceUpdateMs = 0;
     let lastGraffitiSyncReplyMs = 0;
+    let minimapRef: WorldMinimap | null = $state(null);
+    let dprQualityMode = $state<"auto" | "sharp" | "perf">("auto");
+    let baseMaxDpr = 1;
+    const frameCostRing = new Float32Array(120);
+    let frameCostIdx = 0;
+    let frameCostCount = 0;
+    let lastDprAdjustMs = 0;
+    let lastMinimapDrawMs = 0;
+    let lastNearbySpeakCheckMs = 0;
+    let lastCrowdComputeMs = 0;
+    const crowdedRemoteIds = new Set<string>();
+    let wasNearDiceTable = false;
+    function handlePageHide() {
+        musicController.releaseLease();
+    }
     let dojoBoardDirty = false;
     let derbyRecordsDirty = false;
 
@@ -538,7 +545,12 @@
                             musicView.uiMode === "synth_studio" ||
                             isCasinoRoundLocked ||
                             parkRoundLocked,
-                        isGrooveboxPlaying: musicView.isGrooveboxPlaying
+                        isGrooveboxPlaying: musicView.isGrooveboxPlaying,
+                        isStreamAudible:
+                            musicView.sourceMode === "stream" &&
+                            Boolean(musicView.roomState.streamState.active) &&
+                            !musicView.isMusicMuted &&
+                            !musicView.localPreviewPlaying
                     }),
                     onSnapshot: (s, t) => {
                         barSnapshot = s;
@@ -849,7 +861,7 @@
     let isSendingTransfer = $state(false);
 
     // Transparent Unicorn House Dealer Avatar Data URL
-    let dealerAvatarSrc = $state("/traits/body/classic.png");
+    let dealerAvatarSrc = $state("/traits-256/body/classic.webp");
 
     // Camera Zoom & Viewport (hot cameraX/cameraY live on `sim`!)
     let cameraZoom = $state(1.0);
@@ -1030,6 +1042,8 @@
         if (!dealerAvatarSrc) dealerAvatarSrc = getTransparentDealerDataUrl();
         void ensureCasinoStageLoaded(game);
         openCasinoTable = game;
+        if (game === "dice") syncDiceReactiveState();
+        else if (game === "roulette") syncRouletteReactiveState();
         sim.clearWaypoints();
         for (const k of Object.keys(keysPressed)) keysPressed[k] = false;
         casinoAudio.playChipClack(1);
@@ -1109,18 +1123,18 @@
             ensureParkDataLoaded();
         } else if (station === "wishes") {
             parkClockNowMs = Date.now();
-            loadActiveWishLanterns().then((l) => (wishLanterns = l));
+            void loadParkEconomyMod().then((m) => m.loadActiveWishLanterns().then((l) => (wishLanterns = l)));
         } else if (station === "debates") {
-            loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
+            void loadParkEconomyMod().then((m) => m.loadActiveBonfireDebates().then((d) => (sakuraDebates = d)));
         } else if (station === "dojo") {
             if (dojoBoardDirty || dojoLeaderboard.length === 0) {
                 dojoBoardDirty = false;
-                loadDojoLeaderboard().then((b) => (dojoLeaderboard = b));
+                void loadParkEconomyMod().then((m) => m.loadDojoLeaderboard().then((b) => (dojoLeaderboard = b)));
             }
         } else if (station === "derby") {
             if (derbyRecordsDirty || derbyRecords.length === 0) {
                 derbyRecordsDirty = false;
-                loadKoiDerbyRecords().then((r) => (derbyRecords = r));
+                void loadParkEconomyMod().then((m) => m.loadKoiDerbyRecords().then((r) => (derbyRecords = r)));
             }
         }
     }
@@ -1311,9 +1325,15 @@
             } else if (view.uiMode === "synth_mini" || view.uiMode === "synth_dock") {
                 void ensurePocketSynthDockLoaded();
             }
-            if (view.sourceMode === "stream" && view.zone === "casino") {
+            if (view.sourceMode === "stream" && (view.zone === "casino" || view.carryStream)) {
                 void ensureClubStreamMonitorLoaded();
             }
+            const streamAudible =
+                view.sourceMode === "stream" &&
+                Boolean(view.roomState.streamState.active) &&
+                !view.isMusicMuted &&
+                !view.localPreviewPlaying;
+            barRuntime?.onMusicSourceChanged(streamAudible, view.isGrooveboxPlaying);
         });
         clubAudio.onBarCompleted = () => {
             musicController.handleBarCompleted();
@@ -1736,7 +1756,7 @@
                         ? [payload.debate, ...sakuraDebates]
                         : sakuraDebates.map((d, i) => (i === idx ? payload.debate : d));
             } else {
-                loadActiveBonfireDebates().then((d) => (sakuraDebates = d));
+                void loadParkEconomyMod().then((m) => m.loadActiveBonfireDebates().then((d) => (sakuraDebates = d)));
             }
         } else if (payload.kind === "dojo_win") {
             dojoBoardDirty = true;
@@ -1748,7 +1768,8 @@
     function ensureParkDataLoaded() {
         if (zoneLoadState.park !== "idle") return;
         zoneLoadState.park = "loading";
-        loadAllParkDataBatched()
+        loadParkEconomyMod()
+            .then((m) => m.loadAllParkDataBatched())
             .then((park) => {
                 wishLanterns = park.wishLanterns;
                 sakuraDebates = park.sakuraDebates;
@@ -1922,6 +1943,9 @@
         networkManager = new WorldNetworkManager(myId, initialAvatar);
         musicController.setIdentity(myId, myUsername, false);
         musicController.setNetwork(networkManager);
+        musicController.setCasinoPeerIdsProvider(() =>
+            (networkManager?.getRemotePlayers("casino") || []).map((p) => p.id)
+        );
         lastSyncedAvatarUrl = avatarUrl;
         networkManager.onOnlineCountChanged = (count) => {
             onlineCount = count;
@@ -2256,15 +2280,23 @@
         networkManager.onWebRTCSignal = (fromUserId, payload) => {
             if (voiceManager) {
                 voiceManager.handleSignalingMessage(fromUserId, payload);
-            } else if (pendingWebRtcSignals.length < 32) {
-                pendingWebRtcSignals.push({ fromUserId, payload });
+            } else if (payload?.type === "offer") {
+                if (pendingWebRtcSignals.length < 32) {
+                    pendingWebRtcSignals.push({ fromUserId, payload });
+                }
+                void ensureVoiceModuleLoaded(false);
             }
         };
 
         networkManager.init();
+    }
 
-        const myVoiceGen = ++voiceLoadGen;
+    function ensureVoiceModuleLoaded(forceOutbound = false): Promise<ProximityVoiceManager | null> {
+        if (voiceManager) return Promise.resolve(voiceManager);
+        if (voiceLoadPromise) return voiceLoadPromise;
         const sessionUserId = myId;
+        if (!sessionUserId || !activeSessionUserId) return Promise.resolve(null);
+        const myVoiceGen = ++voiceLoadGen;
         voiceLoadPromise = import("$lib/game/audio/proximityVoice")
             .then(({ ProximityVoiceManager: VoiceMgr }) => {
                 if (myVoiceGen !== voiceLoadGen || activeSessionUserId !== sessionUserId) return null;
@@ -2297,12 +2329,17 @@
                 if (networkManager) {
                     vm.reconcileProximityPeers(
                         { x: sim.x, y: sim.y },
-                        networkManager.getRemotePositions(sim.zone)
+                        networkManager.getRemotePositions(sim.zone),
+                        forceOutbound
                     );
                 }
                 return vm;
             })
-            .catch(() => null);
+            .catch(() => {
+                voiceLoadPromise = null;
+                return null;
+            });
+        return voiceLoadPromise;
     }
 
     $effect(() => {
@@ -2358,11 +2395,11 @@
             }
         };
 
-        // Preload isometric atlas; build static floor cache ONCE (terrainBaker never reads atlas.webp)
+        // Preload isometric atlas FIRST so props appear faster while static floor cache bakes
         updateCanvasDimensions();
+        preloadIsoAssets();
         activeFloorCache.build(sim.zone, floorCacheDpr);
         lastBuiltFloorCacheDpr = floorCacheDpr;
-        preloadIsoAssets();
         initPersistentGraffitiCanvas();
         dealerAvatarSrc = getTransparentDealerDataUrl();
 
@@ -2378,11 +2415,13 @@
 
         diceManager.onStateChanged = () => {
             diceTick++;
-            syncDiceReactiveState();
+            if (openCasinoTable === "dice") syncDiceReactiveState();
         };
         rouletteManager.onStateChanged = () => {
             rouletteTick++;
-            syncRouletteReactiveState();
+            if (openCasinoTable === "roulette" || lockedRouletteBetId !== null) {
+                syncRouletteReactiveState();
+            }
         };
 
         dailyClockInterval = window.setInterval(() => {
@@ -2402,6 +2441,7 @@
         window.addEventListener("resize", handleWindowResize);
         window.addEventListener("keydown", handleKeyDown);
         window.addEventListener("keyup", handleKeyUp);
+        window.addEventListener("pagehide", handlePageHide);
 
         lastFrameTime = performance.now();
         animationFrameId = requestAnimationFrame(gameLoop);
@@ -2497,6 +2537,7 @@
             window.removeEventListener("resize", handleWindowResize);
             window.removeEventListener("keydown", handleKeyDown);
             window.removeEventListener("keyup", handleKeyUp);
+            window.removeEventListener("pagehide", handlePageHide);
             cancelAnimationFrame(animationFrameId);
         }
         resizeObserver?.disconnect();
@@ -2572,10 +2613,17 @@
         canvasWidth = nextW;
         canvasHeight = nextH;
 
-        // Cap DPR (1.5x touch/iOS / 2x desktop) and share with floor cache + renderScene
+        // Cap DPR (1.5x touch/iOS / 2x desktop); adaptive governor adjusts currentCanvasDpr independently of floorCacheDpr
         const rawDpr = window.devicePixelRatio || 1;
-        currentCanvasDpr = Math.min(rawDpr, detectTouchOrIos() ? 1.5 : 2);
-        floorCacheDpr = currentCanvasDpr;
+        baseMaxDpr = Math.min(rawDpr, detectTouchOrIos() ? 1.5 : 2);
+        floorCacheDpr = baseMaxDpr;
+        if (dprQualityMode === "perf") {
+            currentCanvasDpr = 1;
+        } else if (dprQualityMode === "sharp") {
+            currentCanvasDpr = baseMaxDpr;
+        } else {
+            currentCanvasDpr = Math.max(1, Math.min(baseMaxDpr, currentCanvasDpr || baseMaxDpr));
+        }
         canvasElement.style.width = `${canvasWidth}px`;
         canvasElement.style.height = `${canvasHeight}px`;
 
@@ -2584,9 +2632,9 @@
         if (canvasElement.width !== targetBackingW || canvasElement.height !== targetBackingH) {
             canvasElement.width = targetBackingW;
             canvasElement.height = targetBackingH;
-            cachedCtx = canvasElement.getContext("2d");
+            cachedCtx = canvasElement.getContext("2d", { alpha: false });
         } else if (!cachedCtx) {
-            cachedCtx = canvasElement.getContext("2d");
+            cachedCtx = canvasElement.getContext("2d", { alpha: false });
         }
 
         if (lastBuiltFloorCacheDpr > 0 && Math.abs(floorCacheDpr - lastBuiltFloorCacheDpr) > 0.01) {
@@ -2599,6 +2647,28 @@
                 }
             }, 200);
         }
+    }
+
+    function applyCanvasBackingDpr(nextDpr: number) {
+        if (!canvasElement) return;
+        const clamped = Math.max(1, Math.min(baseMaxDpr, nextDpr));
+        if (Math.abs(clamped - currentCanvasDpr) < 0.05) return;
+        currentCanvasDpr = clamped;
+        const targetBackingW = Math.round(canvasWidth * currentCanvasDpr);
+        const targetBackingH = Math.round(canvasHeight * currentCanvasDpr);
+        if (canvasElement.width !== targetBackingW || canvasElement.height !== targetBackingH) {
+            canvasElement.width = targetBackingW;
+            canvasElement.height = targetBackingH;
+            cachedCtx = canvasElement.getContext("2d", { alpha: false });
+        }
+    }
+
+    function setDprQualityMode(mode: "auto" | "sharp" | "perf") {
+        dprQualityMode = mode;
+        lastDprAdjustMs = performance.now();
+        if (mode === "perf") applyCanvasBackingDpr(1);
+        else if (mode === "sharp") applyCanvasBackingDpr(baseMaxDpr);
+        else applyCanvasBackingDpr(baseMaxDpr);
     }
 
     function setCameraZoom(nextZoom: number) {
@@ -2634,12 +2704,22 @@
         showEmoteMenu = false;
     }
 
-    async function ensureVoiceInitialized() {
-        if (!voiceManager && voiceLoadPromise) await voiceLoadPromise;
+    async function ensureVoiceInitialized(fromPtt = false) {
+        if (!voiceManager) {
+            if (fromPtt) showToast("🎙️ Connecting voice...", 1800);
+            await ensureVoiceModuleLoaded(fromPtt);
+        }
         if (!voiceManager) return;
         voiceManager.unlockAudio();
         if (!hasMicPermission) {
             hasMicPermission = await voiceManager.init();
+        }
+        if (fromPtt && networkManager) {
+            voiceManager.reconcileProximityPeers(
+                { x: sim.x, y: sim.y },
+                networkManager.getRemotePositions(sim.zone),
+                true
+            );
         }
     }
 
@@ -2669,7 +2749,7 @@
             if (e.code === "Space" && !e.repeat) {
                 e.preventDefault();
                 if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
-                ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
+                ensureVoiceInitialized(true).then(() => voiceManager?.startTransmitting());
             }
             return;
         }
@@ -2728,7 +2808,7 @@
         if (e.code === "Space" && !e.repeat) {
             e.preventDefault();
             if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
-            ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
+            ensureVoiceInitialized(true).then(() => voiceManager?.startTransmitting());
             return;
         }
 
@@ -3935,7 +4015,8 @@
             likes: []
         };
 
-        wishLanterns = await saveNewWishLantern(newLantern);
+        const parkEcon = await loadParkEconomyMod();
+        wishLanterns = await parkEcon.saveNewWishLantern(newLantern);
         isReleasingLantern = false;
 
         speechBubble = { text: `🏮 ${wish}`, expiresAt: Date.now() + 7000 };
@@ -3960,7 +4041,8 @@
     async function handleGlowLantern(lanternId: string) {
         if (!myUsername) return;
         casinoAudio.playChipClack(1);
-        wishLanterns = await toggleWishLanternGlow(lanternId, myUsername);
+        const parkEcon = await loadParkEconomyMod();
+        wishLanterns = await parkEcon.toggleWishLanternGlow(lanternId, myUsername);
         networkManager?.broadcastForestEvent({
             kind: "lantern_glow",
             lanternId,
@@ -3994,7 +4076,8 @@
         if (res.record) networkManager?.broadcastUwuTransfer(res.record);
 
         casinoAudio.playCashoutChime();
-        wishLanterns = await recordWishLanternTip(lantern.id, amount, myUsername);
+        const parkEcon = await loadParkEconomyMod();
+        wishLanterns = await parkEcon.recordWishLanternTip(lantern.id, amount, myUsername);
         networkManager?.broadcastForestEvent({
             kind: "lantern_tip",
             lanternId: lantern.id,
@@ -4032,7 +4115,8 @@
             expires_at: new Date(nowMs + WISH_LANTERN_TTL_MS).toISOString()
         };
 
-        sakuraDebates = await saveNewBonfireDebate(newDebate);
+        const parkEcon = await loadParkEconomyMod();
+        sakuraDebates = await parkEcon.saveNewBonfireDebate(newDebate);
         const createdDebate = sakuraDebates.find((d) => d.id === newDebate.id) || newDebate;
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
@@ -4053,7 +4137,8 @@
         } else {
             casinoAudio.playChipClack(1);
         }
-        sakuraDebates = await voteOrStakeBonfireDebate(debateId, myUsername, side, stakeAmount);
+        const parkEcon = await loadParkEconomyMod();
+        sakuraDebates = await parkEcon.voteOrStakeBonfireDebate(debateId, myUsername, side, stakeAmount);
         const updatedDebate = sakuraDebates.find((d) => d.id === debateId);
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
@@ -4074,7 +4159,8 @@
             based: [],
             ratio: []
         };
-        sakuraDebates = await addBonfireDebateReply(debateId, reply);
+        const parkEcon = await loadParkEconomyMod();
+        sakuraDebates = await parkEcon.addBonfireDebateReply(debateId, reply);
         speechBubble = { text: `🔥 ${cleanText.slice(0, 80)}`, expiresAt: Date.now() + 6000 };
         const updatedDebate = sakuraDebates.find((d) => d.id === debateId);
         networkManager?.broadcastForestEvent({
@@ -4085,7 +4171,8 @@
 
     async function handleReactDebateReply(debateId: string, replyId: string, kind: "based" | "ratio") {
         casinoAudio.playChipClack(1);
-        sakuraDebates = await toggleDebateReplyReaction(debateId, replyId, myUsername, kind);
+        const parkEcon = await loadParkEconomyMod();
+        sakuraDebates = await parkEcon.toggleDebateReplyReaction(debateId, replyId, myUsername, kind);
         const updatedDebate = sakuraDebates.find((d) => d.id === debateId);
         networkManager?.broadcastForestEvent({
             kind: "debate_update",
@@ -4113,7 +4200,8 @@
         dojoWinStreak += 1;
         triggerConfettiCelebration();
         if (myUsername) {
-            dojoLeaderboard = await recordDojoVictory(myUsername, game, dojoWinStreak, net);
+            const parkEcon = await loadParkEconomyMod();
+            dojoLeaderboard = await parkEcon.recordDojoVictory(myUsername, game, dojoWinStreak, net);
         }
         networkManager?.broadcastForestEvent({
             kind: "dojo_win",
@@ -4164,7 +4252,8 @@
             dojoWinStreak += 1;
             triggerConfettiCelebration();
             if (myUsername) {
-                dojoLeaderboard = await recordDojoVictory(myUsername, "revolver", dojoWinStreak, net);
+                const parkEcon = await loadParkEconomyMod();
+                dojoLeaderboard = await parkEcon.recordDojoVictory(myUsername, "revolver", dojoWinStreak, net);
             }
             networkManager?.broadcastForestEvent({
                 kind: "dojo_win",
@@ -4197,7 +4286,8 @@
                 payout,
                 created_at: new Date().toISOString()
             };
-            derbyRecords = await saveKoiDerbyRecord(rec);
+            const parkEcon = await loadParkEconomyMod();
+            derbyRecords = await parkEcon.saveKoiDerbyRecord(rec);
             if (payout >= 300) {
                 networkManager?.broadcastForestEvent({
                     kind: "koi_derby_win",
@@ -4865,18 +4955,44 @@
                 if (throttleMobileSynth) lastMobileDockFrameMs = now;
                 lastDeltaSec = deltaSec;
                 const perfProbe = getPerfProbe();
+                const frameStart = performance.now();
                 if (perfProbe.enabled) {
-                    const tFrame = performance.now();
                     updatePhysics(deltaSec);
                     const tRender = performance.now();
-                    perfProbe.recordPhase("update", tRender - tFrame);
+                    perfProbe.recordPhase("update", tRender - frameStart);
                     renderScene(now);
                     const tEnd = performance.now();
                     perfProbe.recordPhase("renderTotal", tEnd - tRender);
-                    perfProbe.recordPhase("frame", tEnd - tFrame);
+                    perfProbe.recordPhase("frame", tEnd - frameStart);
                 } else {
                     updatePhysics(deltaSec);
                     renderScene(now);
+                }
+                const frameCostMs = performance.now() - frameStart;
+                if (dprQualityMode === "auto" && baseMaxDpr > 1.05) {
+                    frameCostRing[frameCostIdx] = frameCostMs;
+                    frameCostIdx = (frameCostIdx + 1) % 120;
+                    if (frameCostCount < 120) frameCostCount++;
+                    if (frameCostCount >= 60 && now - lastDprAdjustMs >= 6000) {
+                        let sum = 0;
+                        for (let i = 0; i < frameCostCount; i++) sum += frameCostRing[i];
+                        const avg = sum / frameCostCount;
+                        if (avg > 11.5 && currentCanvasDpr > 1.05) {
+                            lastDprAdjustMs = now;
+                            applyCanvasBackingDpr(Math.max(1, currentCanvasDpr - 0.5));
+                            frameCostCount = 0;
+                            frameCostIdx = 0;
+                        } else if (avg < 5.5 && currentCanvasDpr < baseMaxDpr - 0.05) {
+                            lastDprAdjustMs = now;
+                            applyCanvasBackingDpr(Math.min(baseMaxDpr, currentCanvasDpr + 0.5));
+                            frameCostCount = 0;
+                            frameCostIdx = 0;
+                        }
+                    }
+                }
+                if (now - lastMinimapDrawMs >= 125) {
+                    lastMinimapDrawMs = now;
+                    minimapRef?.drawRadar();
                 }
             }
         }
@@ -5073,7 +5189,7 @@
                 ? (canvasWidth <= 640 ? 150 : canvasHeight <= 650 ? 96 : 112)
                 : 0;
         const dockCamOffsetY = dockShiftPx / Math.max(0.75, cameraZoom);
-        sim.stepCamera(canvasWidth, canvasHeight, 0.14, dockCamOffsetY);
+        sim.stepCamera(canvasWidth, canvasHeight, 0.14, dockCamOffsetY, deltaSec);
 
         if (networkManager) {
             networkManager.broadcastPosition(
@@ -5091,6 +5207,21 @@
         }
 
         const nowProxMs = performance.now();
+        if (!voiceManager && networkManager && activeSessionUserId && nowProxMs - lastNearbySpeakCheckMs >= 1000) {
+            lastNearbySpeakCheckMs = nowProxMs;
+            const zonePeers = networkManager.getRemotePlayers(sim.zone);
+            for (let i = 0; i < zonePeers.length; i++) {
+                const p = zonePeers[i];
+                if (p.isSpeaking) {
+                    const dx = p.x - sim.x;
+                    const dy = p.y - sim.y;
+                    if (dx * dx + dy * dy <= 196) {
+                        void ensureVoiceModuleLoaded(false);
+                        break;
+                    }
+                }
+            }
+        }
         if (voiceManager && networkManager) {
             if (nowProxMs - lastVoiceReconcileMs >= 1000) {
                 lastVoiceReconcileMs = nowProxMs;
@@ -5113,7 +5244,10 @@
         const shouldCheckProximity = movedEnough || nowProxMs - lastProximityCheckMs >= 180;
 
         if (sim.zone === "casino") {
-            if (shouldCheckProximity && networkManager) {
+            const diceDist = gridDistance(sim.x, sim.y, CASINO_STATIONS.dice.x, CASINO_STATIONS.dice.y);
+            const nearDice = diceDist <= 5.5;
+            if (nearDice && shouldCheckProximity && networkManager) {
+                wasNearDiceTable = true;
                 const allPlayers = [
                     {
                         id: myId,
@@ -5125,13 +5259,16 @@
                     ...networkManager.getRemotePlayers("casino")
                 ];
                 diceManager.updateOccupants(allPlayers, myId);
+            } else if (!nearDice && wasNearDiceTable) {
+                wasNearDiceTable = false;
+                diceManager.updateOccupants([], myId);
             }
             myDiceSeatIndex = diceManager.getSeatedPlayerSeat(myId);
             isSeatedAtDiceTable = myDiceSeatIndex !== -1;
             if (isSeatedAtDiceTable) {
                 amIReady = diceManager.seats[myDiceSeatIndex].isReady;
             }
-            if (rouletteManager.isSpinning) {
+            if (openCasinoTable === "roulette" && rouletteManager.isSpinning) {
                 rouletteAngleState = rouletteManager.currentAngle;
                 rouletteSpinningState = true;
             }
@@ -5166,7 +5303,7 @@
     function renderScene(timeMs: number) {
         if (!canvasElement) return;
         if (!cachedCtx) {
-            cachedCtx = canvasElement.getContext("2d");
+            cachedCtx = canvasElement.getContext("2d", { alpha: false });
         }
         const ctx = cachedCtx;
         if (!ctx) return;
@@ -5174,11 +5311,14 @@
         const dpr = currentCanvasDpr || 1;
         const effectiveScale = dpr * cameraZoom;
         const zone = sim.zone;
-        const camX = snapPx(sim.cameraX + (barSnapshot?.camSwayX ?? 0), effectiveScale);
-        const camY = snapPx(sim.cameraY + (barSnapshot?.camSwayY ?? 0), effectiveScale);
+        const barRender = barRuntime?.getRenderSnapshot() ?? null;
+        const camX = snapPx(sim.cameraX + (barRender?.camSwayX ?? 0), effectiveScale);
+        const camY = snapPx(sim.cameraY + (barRender?.camSwayY ?? 0), effectiveScale);
 
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "medium";
 
         const perfProbe = getPerfProbe();
         const perfOn = perfProbe.enabled;
@@ -5224,8 +5364,8 @@
             const srcH = srcY2 - srcY;
 
             if (srcW > 0 && srcH > 0) {
-                ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = "high";
+                const needSmooth = Math.abs(fs - effectiveScale) >= 0.02;
+                if (!needSmooth) ctx.imageSmoothingEnabled = false;
                 ctx.drawImage(
                     activeFloorCache.canvas,
                     srcX,
@@ -5237,14 +5377,29 @@
                     srcW / fs,
                     srcH / fs
                 );
+                if (!needSmooth) ctx.imageSmoothingEnabled = true;
             }
         }
         if (perfOn) perfProbe.recordPhase("floorBlit", performance.now() - tFloor);
 
         const tAnimTiles = perfOn ? performance.now() : 0;
 
-        const musicBins = zone === "casino" ? audioHub.getMusicBins() : null;
-        const musicBeatEnergy = zone === "casino" ? audioHub.getBeatEnergy() : 0;
+        let musicBins: Uint8Array | null = null;
+        let musicBeatEnergy = 0;
+        if (zone === "casino") {
+            if (musicView.sourceMode === "stream") {
+                musicBeatEnergy = audioHub.getBeatEnergy();
+            } else if (musicView.isGrooveboxPlaying) {
+                musicBins = audioHub.getMusicBins();
+                musicBeatEnergy = audioHub.getBeatEnergy();
+            } else {
+                musicBins = audioHub.getMusicBins();
+                musicBeatEnergy = Math.min(
+                    1,
+                    ((musicBins[0] ?? 0) + (musicBins[1] ?? 0) + (musicBins[2] ?? 0)) / 765
+                );
+            }
+        }
         const neonDropActive = zone === "casino" && isNeonDropActive(neonDropEndsAt, Date.now());
         const animCoords =
             zone === "forest"
@@ -5510,6 +5665,25 @@
         renderEntities.sort((a, b) => a.depth - b.depth);
 
         const isGhost = !$userProfile;
+        if (timeMs - lastCrowdComputeMs >= 250) {
+            lastCrowdComputeMs = timeMs;
+            crowdedRemoteIds.clear();
+            for (let i = 0; i < remotes.length; i++) {
+                const a = remotes[i];
+                if (("isHouseDealer" in a && a.isHouseDealer) || a.isSpeaking) continue;
+                let near = 0;
+                const ldx = a.x - sim.x;
+                const ldy = a.y - sim.y;
+                if (ldx * ldx + ldy * ldy <= 4.84) near++;
+                for (let j = 0; j < remotes.length && near < 3; j++) {
+                    if (i === j) continue;
+                    const dx = a.x - remotes[j].x;
+                    const dy = a.y - remotes[j].y;
+                    if (dx * dx + dy * dy <= 4.84) near++;
+                }
+                if (near >= 3) crowdedRemoteIds.add(a.id);
+            }
+        }
         let avatarsMs = 0;
         for (let i = 0; i < renderEntities.length; i++) {
             const ent = renderEntities[i];
@@ -5520,16 +5694,18 @@
             } else if (ent.type === "remote") {
                 const tAv = perfOn ? performance.now() : 0;
                 const p = ent.payload;
-                let nearCount = 0;
-                if (!p.isHouseDealer && !p.isSpeaking) {
-                    for (let j = 0; j < remotes.length; j++) {
-                        if (remotes[j].id !== p.id && gridDistance(p.x, p.y, remotes[j].x, remotes[j].y) <= 2.2) {
-                            nearCount++;
-                        }
-                    }
-                    if (gridDistance(p.x, p.y, sim.x, sim.y) <= 2.2) nearCount++;
-                }
-                renderPlayerAvatar(ctx, p, camX, camY, canvasWidth, canvasHeight, false, zone, dpr, nearCount >= 3);
+                renderPlayerAvatar(
+                    ctx,
+                    p,
+                    camX,
+                    camY,
+                    canvasWidth,
+                    canvasHeight,
+                    false,
+                    zone,
+                    dpr,
+                    !p.isHouseDealer && !p.isSpeaking && crowdedRemoteIds.has(p.id)
+                );
                 if (perfOn) avatarsMs += performance.now() - tAv;
             } else {
                 const tAv = perfOn ? performance.now() : 0;
@@ -5554,7 +5730,7 @@
                         currentEmote,
                         hasVaultCrown,
                         hasHighRollerCrown,
-                        barFx: barSnapshot?.wireFx ?? null,
+                        barFx: barRender?.wireFx ?? null,
                         staggerTiltRad: barSnapshot?.staggerTiltRad ?? 0,
                         barHopOffsetPx: barSnapshot?.hopOffsetPx ?? 0,
                         barJitterX: barSnapshot?.jitterX ?? 0,
@@ -5778,14 +5954,17 @@
             style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;display:none;"
         ></canvas>
 
-        <!-- Floating Club Neon Live Link Monitor (lazy-loaded ONLY while stream active in Casino!) -->
-        {#if currentZone === "casino" && musicView.sourceMode === "stream" && musicView.roomState.streamState.active && ClubStreamMonitorComp}
+        <!-- Floating Club Neon Live Link Monitor (lazy-loaded while active in Casino or Follow mode) -->
+        {#if (currentZone === "casino" || musicView.carryStream) && musicView.sourceMode === "stream" && musicView.roomState.streamState.active && ClubStreamMonitorComp}
             <ClubStreamMonitorComp
                 streamState={musicView.localPreviewPlaying
                     ? { ...musicView.roomState.streamState, isPlaying: false }
                     : musicView.roomState.streamState}
                 djUser={activeDjUser}
                 isGuest={!$userProfile}
+                isInCasino={currentZone === "casino"}
+                carryStream={musicView.carryStream}
+                onToggleCarry={() => musicController.setCarryStream(!musicView.carryStream)}
                 onTogglePlayPause={() => {
                     if (!requireXAuth("Sign in with 𝕏 to control Club Neon playback.")) return;
                     musicController.toggleStreamPlayPause();
@@ -5796,10 +5975,12 @@
                 }}
                 onOpenDeck={() => openDjOrSynthUi(false)}
                 onRegisterPosProvider={(fn) => musicController.setStreamPosProvider(fn)}
-                onTrackEnded={() => musicController.handleStreamTrackEnded()}
-                onErrorSkip={(msg) => {
+                onDurationKnown={(uid, dur) => musicController.reportStreamDuration(uid, dur)}
+                getBarRenderState={() => barRuntime?.getRenderSnapshot() ?? null}
+                onTrackEnded={(endedUid, dur) => musicController.handleStreamTrackEnded(endedUid, dur)}
+                onErrorSkip={(msg, failedUid) => {
                     showToast(msg, 4000);
-                    musicController.handleStreamErrorSkip();
+                    musicController.handleStreamErrorSkip(failedUid);
                 }}
             />
         {/if}
@@ -6055,6 +6236,30 @@
                                         <button type="button" class="win98-btn" onclick={() => stepCameraZoom(1)}>+</button>
                                     </div>
                                 </div>
+
+                                <div class="zoom-control-row">
+                                    <span>🖥️ Graphics:</span>
+                                    <div class="zoom-btns">
+                                        <button
+                                            type="button"
+                                            class="win98-btn"
+                                            class:active-gfx={dprQualityMode === "auto"}
+                                            onclick={() => setDprQualityMode("auto")}
+                                        >Auto</button>
+                                        <button
+                                            type="button"
+                                            class="win98-btn"
+                                            class:active-gfx={dprQualityMode === "sharp"}
+                                            onclick={() => setDprQualityMode("sharp")}
+                                        >2×</button>
+                                        <button
+                                            type="button"
+                                            class="win98-btn"
+                                            class:active-gfx={dprQualityMode === "perf"}
+                                            onclick={() => setDprQualityMode("perf")}
+                                        >1×</button>
+                                    </div>
+                                </div>
                             </div>
                         </div>
                     {/if}
@@ -6064,23 +6269,14 @@
 
         <!-- HUD-3 Zone Strip + Collapsible Top-Right Diamond Radar + HUD-2 Visual 3-Zone Atlas -->
         <WorldMinimap
+            bind:this={minimapRef}
             {sim}
             {currentZone}
             {cameraZoom}
             containerWidth={canvasWidth}
             containerHeight={canvasHeight}
             {zoneCounts}
-            getRemotePlayers={() =>
-                (networkManager?.getRemotePlayers() || []).map((p) => ({
-                    id: p.id,
-                    username: p.username,
-                    avatarUrl: p.avatarUrl,
-                    x: p.x,
-                    y: p.y,
-                    zone: p.zone,
-                    layoutVersion: p.layoutVersion
-                }))
-            }
+            getRemotePlayers={() => networkManager?.getRemotePlayers() || []}
             isDjLive={musicView.isRoomPlaying}
             openDojoPvpCount={openDojoPvpTables.length}
             museumExhibitCount={Object.keys(museumState.spots).length}
@@ -6351,7 +6547,7 @@
             onmousedown={(e) => {
                 e.stopPropagation();
                 if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
-                ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
+                ensureVoiceInitialized(true).then(() => voiceManager?.startTransmitting());
             }}
             onmouseup={(e) => {
                 e.stopPropagation();
@@ -6361,7 +6557,7 @@
                 e.stopPropagation();
                 e.preventDefault();
                 if (!requireXAuth("Sign in with 𝕏 to use Push-To-Talk proximity voice.")) return;
-                ensureVoiceInitialized().then(() => voiceManager?.startTransmitting());
+                ensureVoiceInitialized(true).then(() => voiceManager?.startTransmitting());
             }}
             ontouchend={(e) => {
                 e.stopPropagation();
@@ -7150,8 +7346,14 @@
         cursor: pointer;
     }
 
-    canvas {
+    .canvas-wrapper canvas {
         display: block;
+        image-rendering: auto;
+    }
+
+    .active-gfx {
+        background: #000080 !important;
+        color: #ffff80 !important;
     }
 
     .status-notice {

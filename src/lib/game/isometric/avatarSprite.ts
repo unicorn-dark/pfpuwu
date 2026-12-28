@@ -75,10 +75,12 @@ function updateFallProgress(id: string, isCollapsed: boolean, nowMs: number): nu
     return prev.p;
 }
 
-const MAX_AVATAR_CACHE = 48;
+const MAX_AVATAR_CACHE = 112;
 const avatarDrawableCache = new Map<string, HTMLCanvasElement | HTMLImageElement>();
 const loadingUrls = new Set<string>();
 let cachedDealerDataUrl = '';
+let lastStripBudgetFrameMs = -1;
+const pendingStripQueue: Array<{ url: string; img: HTMLImageElement }> = [];
 
 function setBoundedCache<T>(map: Map<string, T>, key: string, value: T, max = MAX_AVATAR_CACHE): void {
     if (map.has(key)) {
@@ -146,6 +148,7 @@ async function buildTransparentCompositeCanvas(layerUrls: string[], cacheKey: st
         const loaded = await Promise.all(layerUrls.map(loadRawImage));
         const valid = loaded.filter((i): i is HTMLImageElement => i !== null && i.naturalWidth > 0);
         if (valid.length > 0) {
+            await Promise.all(valid.map((img) => img.decode?.().catch(() => {})));
             const c = document.createElement('canvas');
             c.width = 128;
             c.height = 128;
@@ -153,7 +156,7 @@ async function buildTransparentCompositeCanvas(layerUrls: string[], cacheKey: st
             if (ctx) {
                 ctx.clearRect(0, 0, 128, 128);
                 ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = 'high';
+                ctx.imageSmoothingQuality = 'medium';
                 for (const img of valid) {
                     ctx.drawImage(img, 0, 0, 128, 128);
                 }
@@ -401,14 +404,30 @@ export function getCachedAvatarImage(url: string): HTMLCanvasElement | HTMLImage
         return avatarDrawableCache.get('default_unicorn') || null;
     }
 
+    if (pendingStripQueue.length > 0) {
+        const frameStamp = Math.floor((typeof performance !== 'undefined' ? performance.now() : Date.now()) / 14);
+        if (frameStamp !== lastStripBudgetFrameMs) {
+            lastStripBudgetFrameMs = frameStamp;
+            const next = pendingStripQueue.shift();
+            if (next) {
+                const cleanCanvas = stripBackgroundAndRingToCanvas(next.img);
+                setBoundedCache(avatarDrawableCache, next.url, cleanCanvas);
+                loadingUrls.delete(next.url);
+                if (next.url === url) return cleanCanvas;
+            }
+        }
+    }
+
     if (!loadingUrls.has(url)) {
         loadingUrls.add(url);
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
-            loadingUrls.delete(url);
-            const cleanCanvas = stripBackgroundAndRingToCanvas(img);
-            setBoundedCache(avatarDrawableCache, url, cleanCanvas);
+            if (pendingStripQueue.length < 32) {
+                pendingStripQueue.push({ url, img });
+            } else {
+                loadingUrls.delete(url);
+            }
         };
         img.onerror = () => {
             loadingUrls.delete(url);
@@ -551,8 +570,6 @@ export function renderPlayerAvatar(
     const AVATAR_SIZE = 64;
     const drawOffsetY = -AVATAR_SIZE + 5 + 27 * sinFall;
     if (drawable) {
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(drawable, -AVATAR_SIZE / 2, drawOffsetY, AVATAR_SIZE, AVATAR_SIZE);
     } else {
         ctx.fillStyle = '#ffffff';

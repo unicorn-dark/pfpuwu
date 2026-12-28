@@ -12,7 +12,7 @@
 import { gridDistance } from '../isometric/isoMath';
 import { audioHub } from './audioHub';
 
-export type VoiceSignalType = 'offer' | 'answer' | 'ice' | 'busy';
+export type VoiceSignalType = 'offer' | 'answer' | 'ice' | 'ice_batch' | 'busy';
 
 export interface PeerAudioNode {
     userId: string;
@@ -26,8 +26,12 @@ export interface PeerAudioNode {
     stream?: MediaStream;
     isSpeaking: boolean;
     pendingCandidates: RTCIceCandidateInit[];
+    pendingOutboundIce: RTCIceCandidateInit[];
+    iceBatchTimer?: ReturnType<typeof setTimeout> | null;
     makingOffer: boolean;
     connectedAtMs: number;
+    lastGain: number;
+    lastSpeakingMs: number;
     signalChain: Promise<void>;
     disconnectedTimer?: ReturnType<typeof setTimeout> | null;
 }
@@ -47,6 +51,8 @@ export const MIN_INCUMBENT_DWELL_MS = 3_000; // Incumbent dwells at least 3s bef
 export const MAX_VOICE_PEERS = 6; // Hard cap on active WebRTC peer connections
 const MAX_PENDING_CANDIDATES = 32;
 const DISCONNECTED_GRACE_MS = 4_000;
+const ICE_BATCH_MS = 100;
+const IDLE_SILENT_REAP_MS = 90_000;
 const BUSY_BACKOFF_STEPS_MS = [10_000, 20_000, 30_000];
 
 export class ProximityVoiceManager {
@@ -228,8 +234,11 @@ export class ProximityVoiceManager {
                     }
                 }
 
-                // Renegotiate through serialized signalChain so PTT never races inbound offers
-                if (pc.signalingState === 'stable' && !peer.makingOffer) {
+                // Renegotiate through serialized signalChain ONLY when transceiver is not already sendrecv/sendonly
+                // (preserves Safari recvonly -> sendrecv renegotiation while avoiding needless SDP offers).
+                const dir = audioTransceiver?.currentDirection ?? audioTransceiver?.direction;
+                const needsOffer = dir !== 'sendrecv' && dir !== 'sendonly';
+                if (needsOffer && pc.signalingState === 'stable' && !peer.makingOffer) {
                     peer.makingOffer = true;
                     try {
                         const offer = await pc.createOffer();
@@ -332,8 +341,12 @@ export class ProximityVoiceManager {
             connection: pc,
             isSpeaking: false,
             pendingCandidates: [],
+            pendingOutboundIce: [],
+            iceBatchTimer: null,
             makingOffer: false,
             connectedAtMs: Date.now(),
+            lastGain: -1,
+            lastSpeakingMs: Date.now(),
             signalChain: Promise.resolve(),
             disconnectedTimer: null
         };
@@ -350,14 +363,23 @@ export class ProximityVoiceManager {
             } catch {}
         }
 
-        // ICE Candidate Handler
+        // ICE Candidate Handler (100ms batching reduces Supabase broadcast frames per connection)
         pc.onicecandidate = (event) => {
-            if (event.candidate) {
-                this.emitSignal(
-                    remoteUserId,
-                    'ice',
-                    event.candidate.toJSON ? event.candidate.toJSON() : event.candidate
-                );
+            if (!event.candidate) return;
+            const json = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
+            peerNode.pendingOutboundIce.push(json);
+            if (!peerNode.iceBatchTimer) {
+                peerNode.iceBatchTimer = setTimeout(() => {
+                    peerNode.iceBatchTimer = null;
+                    if (this.peers.get(remoteUserId) !== peerNode) return;
+                    if (peerNode.pendingOutboundIce.length === 0) return;
+                    const batch = peerNode.pendingOutboundIce.splice(0);
+                    if (batch.length === 1) {
+                        this.emitSignal(remoteUserId, 'ice', batch[0]);
+                    } else {
+                        this.emitSignal(remoteUserId, 'ice_batch', batch);
+                    }
+                }, ICE_BATCH_MS);
             }
         };
 
@@ -558,6 +580,19 @@ export class ProximityVoiceManager {
                     } else if (targetPeer.pendingCandidates.length < MAX_PENDING_CANDIDATES) {
                         targetPeer.pendingCandidates.push(data);
                     }
+                } else if (type === 'ice_batch' && Array.isArray(data)) {
+                    for (const item of data) {
+                        if (!item) continue;
+                        if (pc.remoteDescription && pc.remoteDescription.type) {
+                            const cand =
+                                typeof RTCIceCandidate !== 'undefined'
+                                    ? new RTCIceCandidate(item)
+                                    : item;
+                            await pc.addIceCandidate(cand).catch(() => {});
+                        } else if (targetPeer.pendingCandidates.length < MAX_PENDING_CANDIDATES) {
+                            targetPeer.pendingCandidates.push(item);
+                        }
+                    }
                 }
             } catch (err) {
                 console.warn('Signaling message error:', err);
@@ -644,6 +679,7 @@ export class ProximityVoiceManager {
         }
 
         const effectiveMute = myMuteAll || this.isAllMuted;
+        const nowMs = Date.now();
 
         if (this.isPttActive && this.localAnalyser) {
             if (!this.localFreqData || this.localFreqData.length !== this.localAnalyser.frequencyBinCount) {
@@ -658,12 +694,13 @@ export class ProximityVoiceManager {
             this.isLocalSpeaking = this.isPttActive;
         }
 
-        for (const [userId, peer] of this.peers.entries()) {
+        for (const [userId, peer] of Array.from(this.peers.entries())) {
             const pos = remotePositions.get(userId);
 
             if (!pos || effectiveMute || this.mutedPeerIds.has(userId)) {
-                if (peer.audioEl) {
+                if (peer.audioEl && peer.lastGain !== 0) {
                     peer.audioEl.volume = 0;
+                    peer.lastGain = 0;
                 }
                 peer.isSpeaking = false;
                 continue;
@@ -676,14 +713,13 @@ export class ProximityVoiceManager {
                 targetGain = Math.max(0, Math.min(1, Math.pow(1 - dist / MAX_VOICE_DISTANCE, 1.35)));
             }
 
-            if (peer.audioEl) {
+            if (peer.audioEl && Math.abs(targetGain - peer.lastGain) > 0.01) {
                 peer.audioEl.volume = targetGain;
-                if (targetGain > 0 && peer.audioEl.paused) {
-                    peer.audioEl.play().catch(() => {});
-                }
+                peer.lastGain = targetGain;
             }
 
-            if (peer.analyser && targetGain > 0.02) {
+            const isConnected = peer.connection.connectionState === 'connected';
+            if (peer.analyser && targetGain > 0.02 && isConnected) {
                 if (!peer.freqData || peer.freqData.length !== peer.analyser.frequencyBinCount) {
                     peer.freqData = new Uint8Array(new ArrayBuffer(peer.analyser.frequencyBinCount));
                 }
@@ -694,6 +730,12 @@ export class ProximityVoiceManager {
                 peer.isSpeaking = avg > 8;
             } else {
                 peer.isSpeaking = false;
+            }
+
+            if (peer.isSpeaking || this.isLocalSpeaking) {
+                peer.lastSpeakingMs = nowMs;
+            } else if (isConnected && nowMs - peer.lastSpeakingMs > IDLE_SILENT_REAP_MS) {
+                this.removePeer(userId);
             }
         }
 
@@ -729,6 +771,11 @@ export class ProximityVoiceManager {
                 clearTimeout(peer.disconnectedTimer);
                 peer.disconnectedTimer = null;
             }
+            if (peer.iceBatchTimer) {
+                clearTimeout(peer.iceBatchTimer);
+                peer.iceBatchTimer = null;
+            }
+            peer.pendingOutboundIce.length = 0;
             try {
                 peer.sourceNode?.disconnect();
             } catch {}
@@ -761,7 +808,8 @@ export class ProximityVoiceManager {
      */
     public reconcileProximityPeers(
         myPos: { x: number; y: number },
-        sameZonePositions: Map<string, { x: number; y: number }>
+        sameZonePositions: Map<string, { x: number; y: number }>,
+        forceOutbound = false
     ) {
         const now = Date.now();
         this.lastMyPos = myPos;
@@ -832,10 +880,10 @@ export class ProximityVoiceManager {
             }
         }
 
-        // 6. Initiator-only outbound connect (non-initiators lazily accept inbound offers)
+        // 6. Initiator-only outbound connect unless forceOutbound (PTT pressed: avoids 50% deadlock with lazy peers)
         for (const peerId of desired) {
             if (this.peers.has(peerId)) continue;
-            if (this.myUserId >= peerId) continue;
+            if (!forceOutbound && this.myUserId >= peerId) continue;
             const backoff = this.peerBackoff.get(peerId);
             if (backoff && now < backoff.until) continue;
             void this.connectToPeer(peerId, true);

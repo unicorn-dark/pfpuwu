@@ -32,7 +32,10 @@
     } from "$lib/stores/namecard";
     import { playSuccess, playPop } from "$lib/utils/audio";
 
-    let { isMinimized = false }: { isMinimized?: boolean } = $props();
+    let {
+        isMinimized = false,
+        isFocused = true
+    }: { isMinimized?: boolean; isFocused?: boolean } = $props();
 
     let cardConfig = $state<NamecardConfig>(
         generateDefaultNamecardConfig("guest", "player", "Player")
@@ -177,19 +180,34 @@
         }
     });
 
-    // Throttled 24 FPS foil loop ONLY when Holo Sweep is active and window is visible
+    // Throttled 24 FPS foil loop ONLY when Holo Sweep is active, focused, and visible (zero idle rAF!)
+    function scheduleHoloLoop() {
+        if (animFrameId !== null) return;
+        if (isMinimized || !isFocused || cardConfig.finishId !== "holo_sweep") return;
+        animFrameId = requestAnimationFrame(renderLoop);
+    }
+
     function renderLoop(now: number) {
-        if (!isMinimized && typeof document !== "undefined" && !document.hidden) {
-            if (cardConfig.finishId === "holo_sweep") {
-                if (now - lastFrameDrawMs >= 42) {
-                    lastFrameDrawMs = now;
-                    if (!startTime) startTime = now;
-                    redrawBackgroundOnce((now - startTime) / 1000);
-                }
+        animFrameId = null;
+        if (isMinimized || !isFocused || cardConfig.finishId !== "holo_sweep") return;
+        if (typeof document !== "undefined" && !document.hidden) {
+            if (now - lastFrameDrawMs >= 42) {
+                lastFrameDrawMs = now;
+                if (!startTime) startTime = now;
+                redrawBackgroundOnce((now - startTime) / 1000);
             }
         }
         animFrameId = requestAnimationFrame(renderLoop);
     }
+
+    $effect(() => {
+        if (!isMinimized && isFocused && cardConfig.finishId === "holo_sweep") {
+            scheduleHoloLoop();
+        } else if (animFrameId !== null && typeof cancelAnimationFrame !== "undefined") {
+            cancelAnimationFrame(animFrameId);
+            animFrameId = null;
+        }
+    });
 
     function handleStatsUpdatedEvent(e: Event) {
         const custom = e as CustomEvent<PlayerEconomyStats>;
@@ -203,7 +221,7 @@
             cleanAvatarSrc = url;
         });
         redrawBackgroundOnce(1.2);
-        animFrameId = requestAnimationFrame(renderLoop);
+        scheduleHoloLoop();
         window.addEventListener("uwu-stats-updated", handleStatsUpdatedEvent);
     });
 

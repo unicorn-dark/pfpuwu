@@ -114,14 +114,22 @@
     let dragRafId: number | null = null;
     let pendingDragX = 0;
     let pendingDragY = 0;
+    let dragOffsetX = $state(0);
+    let dragOffsetY = $state(0);
+    let isActivelyDragging = $state(false);
 
     function onDragStart(e: MouseEvent) {
         if (e.button !== 0 || isMaximized || window.innerWidth <= 768) return;
 
         isDragging = true;
+        isActivelyDragging = true;
+        dragOffsetX = 0;
+        dragOffsetY = 0;
         isDraggingAnyWindow.set(true);
         dragStartX = e.clientX;
         dragStartY = e.clientY;
+        pendingDragX = e.clientX;
+        pendingDragY = e.clientY;
         dragOriginLeft = left;
         dragOriginTop = top;
 
@@ -139,22 +147,26 @@
         dragRafId = requestAnimationFrame(() => {
             dragRafId = null;
             if (!isDragging) return;
-            left = dragOriginLeft + (pendingDragX - dragStartX);
-            top = Math.max(0, dragOriginTop + (pendingDragY - dragStartY));
+            const nextLeft = dragOriginLeft + (pendingDragX - dragStartX);
+            const nextTop = Math.max(0, dragOriginTop + (pendingDragY - dragStartY));
+            dragOffsetX = nextLeft - dragOriginLeft;
+            dragOffsetY = nextTop - dragOriginTop;
         });
     }
 
     function onDragEnd() {
-        const hadPending = dragRafId !== null;
         if (dragRafId !== null) {
             cancelAnimationFrame(dragRafId);
             dragRafId = null;
         }
-        if (isDragging && hadPending) {
+        const wasDragging = isDragging;
+        if (wasDragging) {
             left = dragOriginLeft + (pendingDragX - dragStartX);
             top = Math.max(0, dragOriginTop + (pendingDragY - dragStartY));
         }
-        const wasDragging = isDragging;
+        dragOffsetX = 0;
+        dragOffsetY = 0;
+        isActivelyDragging = false;
         isDragging = false;
         isDraggingAnyWindow.set(false);
         window.removeEventListener("mousemove", onDrag);
@@ -343,6 +355,7 @@
         left: {left}px;
         width: {width}px;
         height: {height}px;
+        {isActivelyDragging ? `transform: translate3d(${dragOffsetX}px, ${dragOffsetY}px, 0); will-change: transform;` : ''}
     "
     onmousedown={() => focusWindow(id)}
 >

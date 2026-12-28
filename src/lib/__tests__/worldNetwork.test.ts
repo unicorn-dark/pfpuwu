@@ -215,4 +215,100 @@ describe('WorldNetworkManager', () => {
 
         mgr.destroy();
     });
+
+    it('supports >30 crowd tier (333ms), <=8-key Presence payload, 6.5s throttle, cached getRemotePlayers(), monotonic snapshot interpolation, and removeChannel cleanup', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-28T00:00:00Z'));
+
+        const { supabase } = await import('$lib/supabaseClient');
+        const removeSpy = vi.spyOn(supabase, 'removeChannel').mockResolvedValue('ok' as any);
+        const { mgr } = createManager();
+        const remotes = (mgr as any).remotePlayers as Map<string, any>;
+
+        // 31 same-zone peers triggers 3rd crowd tier (333ms)
+        for (let i = 0; i < 31; i++) {
+            remotes.set(`p-${i}`, {
+                id: `p-${i}`,
+                username: `u${i}`,
+                avatarUrl: '/unicorn.png',
+                x: 10,
+                y: 10,
+                targetX: 10,
+                targetY: 10,
+                dir: 'SE',
+                isWalking: false,
+                isDancing: false,
+                isSpeaking: false,
+                walkAnimTick: 0,
+                zone: 'casino',
+                lastNetworkTs: Date.now()
+            });
+        }
+        (mgr as any).invalidateRemotesCache();
+        expect(mgr.getAdaptiveBroadcastIntervalMs('casino')).toBe(333);
+
+        // Cached getRemotePlayers() returns identical array reference while clean
+        const ref1 = mgr.getRemotePlayers('casino');
+        const ref2 = mgr.getRemotePlayers('casino');
+        expect(ref1).toBe(ref2);
+        expect(ref1.length).toBe(31);
+
+        // Presence payload <= 8 keys preserving lv & fx
+        mgr.setLocalBarFx({ s: ['l'], t: 1, boEndsAtMs: 0 });
+        const payload = (mgr as any).buildPresencePayload();
+        expect(Object.keys(payload).length).toBeLessThanOrEqual(8);
+        expect(payload.lv).toBeDefined();
+        expect(payload.fx).toEqual({ s: ['l'], t: 1 });
+
+        // 6.5s leading+trailing Presence throttle
+        const track = vi.fn();
+        (mgr as any).globalChannel = { track, unsubscribe: vi.fn() };
+        (mgr as any).schedulePresenceTrack(false); // leading
+        (mgr as any).schedulePresenceTrack(false); // throttled
+        (mgr as any).schedulePresenceTrack(false); // throttled
+        expect(track).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(6500);
+        expect(track).toHaveBeenCalledTimes(2);
+
+        // Monotonic 3-slot snapshot interpolation
+        const interpPeer: any = {
+            id: 'walker',
+            username: 'bob',
+            avatarUrl: '/unicorn.png',
+            x: 0,
+            y: 0,
+            targetX: 2,
+            targetY: 0,
+            dir: 'SE',
+            isWalking: true,
+            isDancing: false,
+            isSpeaking: false,
+            walkAnimTick: 0,
+            zone: 'casino',
+            lastNetworkTs: Date.now(),
+            snaps: [
+                { x: 0, y: 0, ts: Date.now() - 250 },
+                { x: 1, y: 0, ts: Date.now() - 125 },
+                { x: 2, y: 0, ts: Date.now() }
+            ],
+            emaDeltaMs: 125
+        };
+        remotes.clear();
+        remotes.set('walker', interpPeer);
+        (mgr as any).invalidateRemotesCache();
+        let prevX = interpPeer.x;
+        for (let step = 0; step < 5; step++) {
+            vi.advanceTimersByTime(32);
+            mgr.tickInterpolation(0.032);
+            expect(interpPeer.x).toBeGreaterThanOrEqual(prevX);
+            prevX = interpPeer.x;
+        }
+        expect(prevX).toBeGreaterThan(0.5);
+
+        // destroy() invokes supabase.removeChannel
+        const ch = (mgr as any).channel;
+        mgr.destroy();
+        expect(removeSpy).toHaveBeenCalledWith(ch);
+        removeSpy.mockRestore();
+    });
 });

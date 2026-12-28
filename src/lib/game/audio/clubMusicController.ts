@@ -152,6 +152,7 @@ export interface ClubControllerView {
     amILeaseHolder: boolean;
     canGoLive: boolean;
     bankQuantize: BankQuantizeMode;
+    carryStream: boolean;
 }
 
 export interface IClubAudio {
@@ -218,11 +219,18 @@ export class ClubMusicController {
     private bankQuantize: BankQuantizeMode = 'bar';
     private activePunchFx: GrooveboxPunchFxId | null = null;
     private myEpoch = 0;
+    private maxSeenEpoch = 0;
     private liveRev = 0;
     private syncReplyWantsV2 = false;
     private liveSnap2Provider: ((bar: number, step: number) => GrooveboxWireSnap2 | null) | null = null;
     private streamPosProvider: (() => number) | null = null;
     private streamKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+    private casinoPeerIdsProvider: (() => string[]) | null = null;
+    private departedDjIds = new Map<string, number>();
+    private casinoReentryGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    private carryStreamAcrossZones = false;
+    private lastReportedDurUid = '';
+    private selfHealReqTimer: ReturnType<typeof setTimeout> | null = null;
     private liveV2Mode = false;
     private liveV2Project: GrooveboxProjectV2 | null = null;
     private liveV2PatternIdx = 0;
@@ -283,13 +291,135 @@ export class ClubMusicController {
         this.streamPosProvider = provider;
     }
 
+    public setCasinoPeerIdsProvider(provider: (() => string[]) | null): void {
+        this.casinoPeerIdsProvider = provider;
+    }
+
+    public setCarryStream(enabled: boolean): void {
+        this.carryStreamAcrossZones = enabled;
+        if (!enabled && this.zone !== 'casino' && this.roomState.sourceMode === 'stream') {
+            this.roomState.streamState.active = null;
+            this.roomState.streamState.isPlaying = false;
+            this.roomState.streamState.posSec = 0;
+            this.roomState.streamState.queue = [];
+            this.roomState.sourceMode = 'deck';
+            if (!this.hub.isMusicMuted) {
+                this.clubAudio.playTrack(this.roomState.trackId);
+            }
+        }
+        this.emit();
+    }
+
+    private noteEpoch(ep: number | undefined): void {
+        if (typeof ep === 'number' && Number.isFinite(ep) && ep > this.maxSeenEpoch) {
+            this.maxSeenEpoch = ep;
+        }
+    }
+
+    private pruneDepartedDjs(): void {
+        const now = this.now();
+        for (const [id, until] of this.departedDjIds) {
+            if (until <= now) this.departedDjIds.delete(id);
+        }
+    }
+
+    /**
+     * Deterministic Custodian Election in Casino:
+     * 0 = active lease holder (or lowest authenticated Casino peer ID when lease is absent/departed)
+     * k > 0 = backup responder rank for jittered cancellable sync replies
+     * -1 = not eligible (guest, outside Casino, or another active non-departed lease holder exists)
+     */
+    public getCustodianRank(): number {
+        if (this.zone !== 'casino' || !this.localUserId || this.isGuest) return -1;
+        this.pruneDepartedDjs();
+        if (this.amILeaseHolder()) return 0;
+        const cur = this.roomState.djLease;
+        if (cur && this.isLeaseActive(cur) && !this.departedDjIds.has(cur.djId)) {
+            return -1;
+        }
+        const remoteIds = this.casinoPeerIdsProvider ? this.casinoPeerIdsProvider() : [];
+        const unique = new Set<string>([this.localUserId]);
+        for (const id of remoteIds) {
+            if (id && !id.startsWith('user_') && !this.departedDjIds.has(id)) {
+                unique.add(id);
+            }
+        }
+        const sorted = Array.from(unique).sort();
+        return sorted.indexOf(this.localUserId);
+    }
+
+    private cancelCasinoReentryGrace(): void {
+        if (this.casinoReentryGraceTimer !== null) {
+            clearTimeout(this.casinoReentryGraceTimer);
+            this.casinoReentryGraceTimer = null;
+        }
+    }
+
+    private cancelSyncReplyTimer(): void {
+        if (this.syncReplyTimer !== null) {
+            clearTimeout(this.syncReplyTimer);
+            this.syncReplyTimer = null;
+        }
+    }
+
+    private scheduleSelfHealSyncReq(): void {
+        if (this.zone !== 'casino' || this.selfHealReqTimer !== null || !this.network) return;
+        this.selfHealReqTimer = setTimeout(() => {
+            this.selfHealReqTimer = null;
+            if (this.zone !== 'casino' || !this.network) return;
+            this.network.broadcastClubFx({
+                kind: 'gb_sync_req',
+                requesterId: this.localUserId,
+                v: 2,
+                ts: this.now()
+            });
+        }, 180 + Math.floor(Math.random() * 240));
+    }
+
+    private persistStream(
+        op: 'play' | 'state' | 'queue' | 'stop' | 'duration',
+        ep: number,
+        djUser: string,
+        stopped = false
+    ): void {
+        const snapshot: ClubStreamState = {
+            ...this.roomState.streamState,
+            active: this.roomState.streamState.active ? { ...this.roomState.streamState.active } : null,
+            queue: this.roomState.streamState.queue.map((t) => ({ ...t }))
+        };
+        const djId = this.localUserId;
+        const nowMs = this.now();
+        void import('./clubStreamPersistence')
+            .then((m) => {
+                m.saveLocalStreamMirror(snapshot, ep, djId, djUser, stopped, nowMs);
+                if (!this.isGuest && this.localUserId) {
+                    m.saveClubStreamRemote(op, ep, djUser, snapshot, stopped);
+                }
+            })
+            .catch(() => {});
+    }
+
     private estimateStreamPosSec(): number {
         const st = this.roomState.streamState;
         if (!st.active) return 0;
         const live = this.streamPosProvider ? this.streamPosProvider() : -1;
-        if (Number.isFinite(live) && live >= 0) return Math.round(live * 100) / 100;
+        // Guard against unready/buffering players returning 0 and rewinding the whole room!
+        if (Number.isFinite(live) && live > 0.25) return Math.round(live * 100) / 100;
         if (!st.isPlaying || st.updatedAtMs <= 0) return Math.max(0, st.posSec);
         return Math.max(0, st.posSec + (this.now() - st.updatedAtMs) / 1000);
+    }
+
+    public reportStreamDuration(uid: string, durationSec: number): void {
+        const active = this.roomState.streamState.active;
+        if (!active || active.uid !== uid) return;
+        if (!Number.isFinite(durationSec) || durationSec <= 10 || durationSec > 43200) return;
+        if (this.lastReportedDurUid === uid && active.durationSec && Math.abs(active.durationSec - durationSec) < 2) return;
+        this.lastReportedDurUid = uid;
+        active.durationSec = Math.round(durationSec);
+        if (this.getCustodianRank() === 0 && !this.isGuest) {
+            const ep = this.roomState.djLease?.ep ?? this.maxSeenEpoch;
+            this.persistStream('duration', ep, this.roomState.djUser || this.localUsername, false);
+        }
     }
 
     private stopStreamKeepalive(): void {
@@ -307,28 +437,37 @@ export class ClubMusicController {
                 this.zone !== 'casino' ||
                 this.roomState.sourceMode !== 'stream' ||
                 !this.roomState.streamState.active ||
-                !this.amILeaseHolder()
+                this.getCustodianRank() !== 0
             ) {
                 this.stopStreamKeepalive();
                 return;
             }
-            const lease = this.roomState.djLease;
-            if (!lease) {
-                this.stopStreamKeepalive();
-                return;
-            }
+            const now = this.now();
             const posSec = this.estimateStreamPosSec();
-            lease.lastActivityMs = this.now();
+            const lease = this.roomState.djLease;
+            const ep = lease ? lease.ep : Math.max(this.myEpoch, this.maxSeenEpoch) + 1;
+            if (lease) {
+                lease.lastActivityMs = now;
+            } else {
+                this.myEpoch = ep;
+                this.noteEpoch(ep);
+                this.roomState.djLease = {
+                    djId: this.localUserId,
+                    djUsername: this.roomState.djUser || this.localUsername,
+                    ep,
+                    lastActivityMs: now
+                };
+            }
             this.roomState.streamState.posSec = posSec;
-            this.roomState.streamState.updatedAtMs = this.now();
+            this.roomState.streamState.updatedAtMs = now;
             this.network?.broadcastClubFx({
                 kind: 'stream_state',
                 djId: this.localUserId,
-                ep: lease.ep,
+                ep,
                 uid: this.roomState.streamState.active.uid,
                 posSec,
                 isPlaying: this.roomState.streamState.isPlaying,
-                ts: this.now()
+                ts: now
             });
         }, GB_BEAT_KEEPALIVE_MS);
     }
@@ -407,7 +546,8 @@ export class ClubMusicController {
             activePunchFx: this.activePunchFx,
             amILeaseHolder: amIHolder,
             canGoLive: !this.isGuest && this.zone === 'casino',
-            bankQuantize: this.bankQuantize
+            bankQuantize: this.bankQuantize,
+            carryStream: this.carryStreamAcrossZones
         };
     }
 
@@ -453,7 +593,8 @@ export class ClubMusicController {
 
     private claimLocalLease(): DjLease {
         const curEp = this.roomState.djLease?.ep ?? 0;
-        this.myEpoch = Math.max(this.myEpoch, curEp) + 1;
+        this.myEpoch = Math.max(this.myEpoch, this.maxSeenEpoch, curEp) + 1;
+        this.maxSeenEpoch = this.myEpoch;
         const lease: DjLease = {
             djId: this.localUserId,
             djUsername: this.localUsername,
@@ -462,6 +603,7 @@ export class ClubMusicController {
         };
         this.roomState.djLease = lease;
         this.roomState.djUser = this.localUsername;
+        this.departedDjIds.delete(this.localUserId);
         return lease;
     }
 
@@ -521,9 +663,11 @@ export class ClubMusicController {
             this.filterThrottleTimer = null;
         }
         this.filterTrailingPending = false;
-        if (this.syncReplyTimer !== null) {
-            clearTimeout(this.syncReplyTimer);
-            this.syncReplyTimer = null;
+        this.cancelSyncReplyTimer();
+        this.cancelCasinoReentryGrace();
+        if (this.selfHealReqTimer !== null) {
+            clearTimeout(this.selfHealReqTimer);
+            this.selfHealReqTimer = null;
         }
     }
 
@@ -1293,7 +1437,9 @@ export class ClubMusicController {
             posSec: 0,
             updatedAtMs: now
         };
+        this.cancelCasinoReentryGrace();
         this.startStreamKeepalive();
+        this.persistStream('play', lease.ep, lease.djUsername, false);
         this.network?.broadcastClubFx({
             kind: 'stream_play',
             djId: this.localUserId,
@@ -1316,6 +1462,7 @@ export class ClubMusicController {
         const last = q[q.length - 1];
         if (last && last.provider === track.provider && last.mediaId === track.mediaId) return;
         this.roomState.streamState.queue = [...q, { ...track }].slice(0, MAX_STREAM_QUEUE);
+        this.persistStream('queue', this.roomState.djLease?.ep ?? this.maxSeenEpoch, this.roomState.djUser || this.localUsername, false);
         this.network?.broadcastClubFx({
             kind: 'stream_queue',
             user: this.localUsername,
@@ -1329,6 +1476,7 @@ export class ClubMusicController {
         if (this.isGuest || this.zone !== 'casino') return;
         if (index < 0 || index >= this.roomState.streamState.queue.length) return;
         this.roomState.streamState.queue = this.roomState.streamState.queue.filter((_, i) => i !== index);
+        this.persistStream('queue', this.roomState.djLease?.ep ?? this.maxSeenEpoch, this.roomState.djUser || this.localUsername, false);
         this.network?.broadcastClubFx({
             kind: 'stream_queue',
             user: this.localUsername,
@@ -1358,6 +1506,8 @@ export class ClubMusicController {
         st.isPlaying = !st.isPlaying;
         st.posSec = posSec;
         st.updatedAtMs = now;
+        this.startStreamKeepalive();
+        this.persistStream('state', lease.ep, lease.djUsername, false);
         this.network?.broadcastClubFx({
             kind: 'stream_state',
             djId: this.localUserId,
@@ -1372,13 +1522,15 @@ export class ClubMusicController {
 
     public stopStream(): void {
         this.stopStreamKeepalive();
+        this.cancelCasinoReentryGrace();
         const prevLease = this.roomState.djLease;
         this.roomState.streamState.active = null;
         this.roomState.streamState.isPlaying = false;
         this.roomState.streamState.posSec = 0;
+        const ep = Math.max(this.myEpoch, this.maxSeenEpoch, prevLease?.ep ?? 0) + 1;
+        this.myEpoch = ep;
+        this.noteEpoch(ep);
         if (!this.isGuest && this.localUserId && this.zone === 'casino') {
-            const ep = Math.max(this.myEpoch, prevLease?.ep ?? 0) + 1;
-            this.myEpoch = ep;
             this.network?.broadcastClubFx({
                 kind: 'stream_stop',
                 djId: this.localUserId,
@@ -1387,31 +1539,42 @@ export class ClubMusicController {
             });
         }
         this.roomState.sourceMode = 'deck';
+        this.persistStream('stop', ep, this.localUsername, true);
         if (!this.hub.isMusicMuted && this.zone === 'casino') {
             this.clubAudio.playTrack(this.roomState.trackId);
         }
         this.emit();
     }
 
-    public handleStreamTrackEnded(): void {
+    public handleStreamTrackEnded(endedUid?: string, reportedDurSec?: number): void {
         if (this.roomState.sourceMode !== 'stream' || this.zone !== 'casino') return;
-        // Lease-holder gated auto-advance (avoids multi-client double-skip race)
-        if (!this.amILeaseHolder() && this.isLeaseActive()) return;
+        const active = this.roomState.streamState.active;
+        if (!active) return;
+        if (endedUid && endedUid !== active.uid) return;
+        // Ignore Spotify 30s logged-out preview false-ends
+        const dur = reportedDurSec ?? active.durationSec ?? 0;
+        if (active.provider === 'spotify' && dur > 0 && dur <= 31.5) return;
+        // Custodian-gated auto-advance (avoids multi-client double-skip race)
+        if (this.getCustodianRank() !== 0) return;
         if (!this.playNextStreamTrack()) {
             this.stopStream();
         }
     }
 
-    public handleStreamErrorSkip(): void {
+    public handleStreamErrorSkip(failedUid?: string): void {
         if (this.roomState.sourceMode !== 'stream' || this.zone !== 'casino') return;
-        if (!this.amILeaseHolder() && this.isLeaseActive()) return;
+        const active = this.roomState.streamState.active;
+        if (!active) return;
+        if (failedUid && failedUid !== active.uid) return;
+        if (this.getCustodianRank() !== 0) return;
         if (!this.playNextStreamTrack()) {
             this.stopStream();
         }
     }
 
-    private scheduleCoalescedSyncReply(): void {
+    private scheduleCoalescedSyncReply(delayOverrideMs?: number): void {
         if (this.syncReplyTimer !== null) return;
+        const delayMs = delayOverrideMs ?? SYNC_REPLY_COALESCE_MS;
         this.syncReplyTimer = setTimeout(() => {
             this.syncReplyTimer = null;
             const wantsV2 = this.syncReplyWantsV2;
@@ -1419,9 +1582,10 @@ export class ClubMusicController {
             if (this.zone !== 'casino') return;
             if (this.roomState.sourceMode === 'stream' && this.roomState.streamState.active) {
                 if (this.isGuest) return;
-                if (!this.amILeaseHolder() && this.isLeaseActive()) return;
+                if (this.getCustodianRank() < 0) return;
                 const posSec = this.estimateStreamPosSec();
-                const ep = this.roomState.djLease?.ep ?? this.myEpoch;
+                const ep = Math.max(this.roomState.djLease?.ep ?? 0, this.maxSeenEpoch, this.myEpoch, 1);
+                this.noteEpoch(ep);
                 this.network?.broadcastClubFx({
                     kind: 'stream_play',
                     djId: this.localUserId,
@@ -1451,7 +1615,11 @@ export class ClubMusicController {
                 }
                 this.sendGrooveboxSnapshotNow();
             } else {
-                this.network?.broadcastDJTrack(this.roomState.trackId, this.localUsername);
+                const ep = Math.max(this.roomState.djLease?.ep ?? 0, this.maxSeenEpoch, this.myEpoch, 1);
+                this.network?.broadcastDJTrack(this.roomState.trackId, this.localUsername, {
+                    djId: this.localUserId,
+                    ep
+                });
                 if (this.roomState.trackQueue.length > 0 && !this.isGuest) {
                     this.network?.broadcastClubFx({
                         kind: 'queue_sync',
@@ -1461,7 +1629,7 @@ export class ClubMusicController {
                     });
                 }
             }
-        }, SYNC_REPLY_COALESCE_MS);
+        }, delayMs);
     }
 
     // -------------------------------------------------------------------------
@@ -1474,6 +1642,12 @@ export class ClubMusicController {
         meta?: { djId?: string; ep?: number }
     ): void {
         if (!Number.isFinite(trackId) || trackId < 1 || trackId > 99) return;
+        if (meta?.ep !== undefined) {
+            this.noteEpoch(meta.ep);
+            if (meta.djId && !this.shouldAcceptLease(meta.djId, meta.ep)) return;
+        }
+        this.cancelCasinoReentryGrace();
+        this.cancelSyncReplyTimer();
         const cur = this.roomState.djLease;
         if (
             cur &&
@@ -1524,9 +1698,12 @@ export class ClubMusicController {
 
     public handleRemoteClubFx(ev: ClubFxEvent): void {
         if (ev.kind === 'stream_play') {
+            this.noteEpoch(ev.ep);
             const cleanTrack = sanitizeStreamTrack(ev.track);
             if (!cleanTrack) return;
             if (!this.shouldAcceptLease(ev.djId, ev.ep)) return;
+            this.cancelCasinoReentryGrace();
+            this.cancelSyncReplyTimer();
             const safeQueue = Array.isArray(ev.queue)
                 ? ev.queue
                       .map((item) => sanitizeStreamTrack(item))
@@ -1540,6 +1717,7 @@ export class ClubMusicController {
                 ep: ev.ep,
                 lastActivityMs: this.now()
             };
+            this.departedDjIds.delete(ev.djId);
             this.roomState.sourceMode = 'stream';
             this.roomState.djUser = ev.djUser || 'DJ';
             this.roomState.grooveboxFx = null;
@@ -1563,9 +1741,15 @@ export class ClubMusicController {
         }
 
         if (ev.kind === 'stream_state') {
+            this.noteEpoch(ev.ep);
             const st = this.roomState.streamState;
-            if (!st.active || st.active.uid !== ev.uid) return;
+            if (!st.active || st.active.uid !== ev.uid) {
+                // Self-heal: request full stream_play if we missed track drop
+                this.scheduleSelfHealSyncReq();
+                return;
+            }
             if (!this.shouldAcceptLease(ev.djId, ev.ep)) return;
+            this.cancelCasinoReentryGrace();
             this.roomState.djLease = {
                 djId: ev.djId,
                 djUsername: this.roomState.djLease?.djUsername || this.roomState.djUser,
@@ -1590,11 +1774,15 @@ export class ClubMusicController {
         }
 
         if (ev.kind === 'stream_stop') {
+            this.noteEpoch(ev.ep);
+            if (!this.shouldAcceptLease(ev.djId, ev.ep)) return;
+            this.cancelCasinoReentryGrace();
             this.stopStreamKeepalive();
             this.roomState.djLease = null;
             this.roomState.streamState.active = null;
             this.roomState.streamState.isPlaying = false;
             this.roomState.streamState.posSec = 0;
+            this.roomState.streamState.queue = [];
             this.roomState.sourceMode = 'deck';
             if (!this.localPreviewPlaying && this.zone === 'casino' && !this.hub.isMusicMuted) {
                 this.clubAudio.playTrack(this.roomState.trackId);
@@ -1604,20 +1792,33 @@ export class ClubMusicController {
         }
 
         if (ev.kind === 'gb_sync_req') {
-            if (this.amILeaseHolder() && this.zone === 'casino' && ev.requesterId !== this.localUserId) {
-                if (ev.v === 2) this.syncReplyWantsV2 = true;
-                this.scheduleCoalescedSyncReply();
+            if (this.zone === 'casino' && ev.requesterId !== this.localUserId) {
+                if (this.roomState.sourceMode === 'stream' && this.roomState.streamState.active) {
+                    const rank = this.getCustodianRank();
+                    if (rank >= 0 && !this.isGuest) {
+                        const delayMs = rank === 0 ? 60 : 180 + rank * 140 + Math.floor(Math.random() * 80);
+                        this.scheduleCoalescedSyncReply(delayMs);
+                    }
+                } else if (this.amILeaseHolder()) {
+                    if (ev.v === 2) this.syncReplyWantsV2 = true;
+                    this.scheduleCoalescedSyncReply();
+                }
             }
             return;
         }
 
         if (ev.kind === 'dj_lease_release') {
+            this.noteEpoch(ev.ep);
+            this.departedDjIds.set(ev.djId, this.now() + 2000);
             const cur = this.roomState.djLease;
             if (cur && cur.djId === ev.djId && ev.ep >= cur.ep) {
                 this.roomState.djLease = null;
                 this.roomState.grooveboxFx = null;
                 if (!this.localPreviewPlaying && this.roomState.sourceMode === 'groovebox') {
                     this.groovebox.setPunchFx(null);
+                }
+                if (this.roomState.sourceMode === 'stream' && this.roomState.streamState.active && this.getCustodianRank() === 0) {
+                    this.startStreamKeepalive();
                 }
                 this.emit();
             }
@@ -1644,9 +1845,12 @@ export class ClubMusicController {
         }
 
         if (ev.kind === 'gb_snap2') {
+            this.noteEpoch(ev.ep);
             const decoded = decodeGrooveboxSnap2(ev.s);
             if (!decoded) return;
             if (!this.shouldAcceptLease(ev.djId, ev.ep)) return;
+            this.cancelCasinoReentryGrace();
+            this.cancelSyncReplyTimer();
 
             const prevBankIdx = this.roomState.grooveboxSnap2?.bankIndex;
             const bankChanged = prevBankIdx !== undefined && prevBankIdx !== decoded.bankIndex;
@@ -1704,9 +1908,12 @@ export class ClubMusicController {
         }
 
         if (ev.kind === 'gb_snap') {
+            this.noteEpoch(ev.ep);
             const decoded = decodeGrooveboxSnapshot(ev.snap);
             if (!decoded) return;
             if (!this.shouldAcceptLease(ev.djId, ev.ep)) return;
+            this.cancelCasinoReentryGrace();
+            this.cancelSyncReplyTimer();
 
             this.roomState.djLease = {
                 djId: ev.djId,
@@ -1804,15 +2011,27 @@ export class ClubMusicController {
     public setZone(nextZone: WorldZoneName, zoneTrackId?: number): void {
         const prev = this.zone;
         if (prev === 'casino' && nextZone !== 'casino') {
+            const wasStreaming = this.roomState.sourceMode === 'stream' && Boolean(this.roomState.streamState.active);
+            const keepCarry = this.carryStreamAcrossZones && wasStreaming;
+            if (wasStreaming) {
+                // Save current position right before exit without wiping room peers!
+                const posSec = this.estimateStreamPosSec();
+                this.roomState.streamState.posSec = posSec;
+                this.roomState.streamState.updatedAtMs = this.now();
+            }
             if (this.amILeaseHolder()) {
                 this.releaseLease();
             }
             this.groovebox.stop();
             this.stopStreamKeepalive();
-            this.roomState.streamState.active = null;
-            this.roomState.streamState.isPlaying = false;
-            if (this.roomState.sourceMode === 'stream') {
-                this.roomState.sourceMode = 'deck';
+            if (!keepCarry) {
+                this.roomState.streamState.active = null;
+                this.roomState.streamState.isPlaying = false;
+                this.roomState.streamState.posSec = 0;
+                this.roomState.streamState.queue = [];
+                if (this.roomState.sourceMode === 'stream') {
+                    this.roomState.sourceMode = 'deck';
+                }
             }
             this.hub.setDjFilter(0);
             this.localPreviewPlaying = false;
@@ -1842,6 +2061,44 @@ export class ClubMusicController {
                     this.clubAudio.stop();
                     this.groovebox.stop();
                     this.hub.setDjFilter(0);
+                } else if (prev !== 'casino') {
+                    // Hold a 550ms grace window on Casino re-entry so live sync or lazy persistence restores stream with zero synth blast!
+                    this.clubAudio.stop();
+                    this.groovebox.stop();
+                    this.cancelCasinoReentryGrace();
+                    this.casinoReentryGraceTimer = setTimeout(() => {
+                        this.casinoReentryGraceTimer = null;
+                        if (this.zone !== 'casino' || this.roomState.sourceMode !== 'deck') return;
+                        void import('./clubStreamPersistence')
+                            .then((m) => m.loadClubStreamRemote(this.now()))
+                            .then((restored) => {
+                                if (this.zone !== 'casino' || this.roomState.sourceMode !== 'deck') return;
+                                if (restored && restored.state.active) {
+                                    this.noteEpoch(restored.ep);
+                                    this.roomState.sourceMode = 'stream';
+                                    this.roomState.djUser = restored.djUser || 'Club Neon';
+                                    this.roomState.streamState = restored.state;
+                                    this.clubAudio.stop();
+                                    this.groovebox.stop();
+                                    this.hub.setDjFilter(0);
+                                    if (this.getCustodianRank() === 0) {
+                                        this.startStreamKeepalive();
+                                    }
+                                    this.emit();
+                                    return;
+                                }
+                                if (!this.hub.isMusicMuted) {
+                                    this.hub.setDjFilter(this.roomState.filterNorm);
+                                    this.clubAudio.setTempoRatio(this.roomState.tempoRatio);
+                                    this.clubAudio.playTrack(zoneTrackId);
+                                }
+                            })
+                            .catch(() => {
+                                if (this.zone === 'casino' && this.roomState.sourceMode === 'deck' && !this.hub.isMusicMuted) {
+                                    this.clubAudio.playTrack(zoneTrackId);
+                                }
+                            });
+                    }, 550);
                 } else {
                     this.roomState.sourceMode = 'deck';
                     this.groovebox.stop();
@@ -1850,14 +2107,23 @@ export class ClubMusicController {
                     this.clubAudio.playTrack(zoneTrackId);
                 }
             } else {
-                this.groovebox.stop();
-                this.clubAudio.playTrack(zoneTrackId);
+                // Suppress Park/Museum ambient music while opt-in Follow carry stream is active!
+                if (this.carryStreamAcrossZones && this.roomState.sourceMode === 'stream' && this.roomState.streamState.active) {
+                    this.clubAudio.stop();
+                    this.groovebox.stop();
+                } else {
+                    this.groovebox.stop();
+                    this.clubAudio.playTrack(zoneTrackId);
+                }
             }
         }
         this.emit();
     }
 
     public dispose(): void {
+        if (this.amILeaseHolder()) {
+            this.releaseLease();
+        }
         this.clearTimers();
         this.groovebox.stop();
         this.hub.setDjFilter(0);

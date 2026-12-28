@@ -2,6 +2,7 @@
 <script lang="ts">
     import { onDestroy, onMount } from "svelte";
     import type { ClubStreamState } from "$lib/game/activities/clubStreamTypes";
+    import type { BarFxSnapshot } from "$lib/game/activities/barTypes";
     import { getProviderBadge } from "$lib/game/activities/clubStreamUrl";
     import { ClubStreamPlayer } from "$lib/game/audio/clubStreamPlayer";
 
@@ -9,6 +10,11 @@
         streamState,
         djUser = "Club Neon",
         isGuest = false,
+        isInCasino = true,
+        carryStream = false,
+        getBarRenderState,
+        onToggleCarry,
+        onDurationKnown,
         onTogglePlayPause,
         onSkip,
         onOpenDeck,
@@ -19,20 +25,30 @@
         streamState: ClubStreamState;
         djUser?: string;
         isGuest?: boolean;
+        isInCasino?: boolean;
+        carryStream?: boolean;
+        getBarRenderState?: () => BarFxSnapshot | null;
+        onToggleCarry?: (enabled: boolean) => void;
+        onDurationKnown?: (uid: string, durationSec: number) => void;
         onTogglePlayPause: () => void;
         onSkip: () => void;
         onOpenDeck: () => void;
         onRegisterPosProvider: (fn: (() => number) | null) => void;
-        onTrackEnded: () => void;
-        onErrorSkip: (msg: string) => void;
+        onTrackEnded: (endedUid: string, durSec: number) => void;
+        onErrorSkip: (msg: string, failedUid: string) => void;
     } = $props();
 
     let hostEl = $state<HTMLDivElement | null>(null);
+    let monitorEl = $state<HTMLDivElement | null>(null);
+    let scrimEl = $state<HTMLDivElement | null>(null);
     let collapsed = $state(false);
     let autoplayBlocked = $state(false);
     let localVol = $state(0.85);
     let posSec = $state(0);
     let durSec = $state(0);
+    let lastSyncKey = "";
+    let lastDurReportedUid = "";
+    let fxTimer: ReturnType<typeof setInterval> | null = null;
     let player: ClubStreamPlayer | null = null;
 
     const active = $derived(streamState.active);
@@ -56,6 +72,9 @@
 
     $effect(() => {
         if (!player || !hostEl) return;
+        const key = `${streamState.active?.uid ?? ""}|${streamState.isPlaying ? 1 : 0}|${Math.round(streamState.posSec * 10)}|${streamState.updatedAtMs}`;
+        if (key === lastSyncKey) return;
+        lastSyncKey = key;
         const snapshot: ClubStreamState = {
             ...streamState,
             active: streamState.active ? { ...streamState.active } : null,
@@ -68,23 +87,69 @@
         player?.setLocalVolume(localVol);
     });
 
+    function updateBarOverlay() {
+        // Short-circuit completely when collapsed (0 compositor cost)
+        if (collapsed || !monitorEl || !scrimEl) return;
+        const snap = getBarRenderState?.() ?? null;
+        if (!snap || (snap.overallIntensity <= 0.01 && !snap.blackoutActive)) {
+            if (monitorEl.style.transform) monitorEl.style.transform = "";
+            if (scrimEl.style.opacity !== "0") scrimEl.style.opacity = "0";
+            return;
+        }
+        // Gentle translate3d ONLY (NO rotate/scale on cross-origin Safari iframe!)
+        if (!snap.softFx && !snap.blackoutActive) {
+            const sx = Math.max(-6, Math.min(6, snap.camSwayX * 0.45));
+            const sy = Math.max(-4, Math.min(4, snap.camSwayY * 0.45));
+            monitorEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
+        } else if (monitorEl.style.transform) {
+            monitorEl.style.transform = "";
+        }
+        if (snap.blackoutActive) {
+            const op = Math.max(0.55, Math.min(0.88, 0.85 - Math.min(0.3, snap.blackoutElapsedMs / 35000)));
+            scrimEl.style.background = "#05020d";
+            scrimEl.style.opacity = op.toFixed(2);
+        } else if (snap.weights.lean > 0.15 || snap.weights.lsd > 0.15 || snap.weights.absinthe > 0.15) {
+            scrimEl.style.background =
+                snap.weights.lean > 0.15
+                    ? "rgba(88,28,135,0.28)"
+                    : snap.weights.absinthe > 0.15
+                      ? "rgba(16,185,129,0.2)"
+                      : "rgba(236,72,153,0.18)";
+            scrimEl.style.opacity = Math.min(0.45, snap.overallIntensity * 0.4).toFixed(2);
+        } else {
+            scrimEl.style.opacity = "0";
+        }
+    }
+
     onMount(() => {
         player = new ClubStreamPlayer({
-            onTrackEnded: () => onTrackEnded(),
+            onTrackEnded: (endedUid, d) => onTrackEnded(endedUid, d),
             onAutoplayBlocked: (blocked) => (autoplayBlocked = blocked),
-            onError: (msg) => onErrorSkip(msg),
+            onError: (msg, failedUid) => onErrorSkip(msg, failedUid),
             onProgress: (p, d) => {
                 posSec = p;
                 durSec = d;
-            }
+                const uid = streamState.active?.uid;
+                if (uid && d > 10 && uid !== lastDurReportedUid) {
+                    lastDurReportedUid = uid;
+                    onDurationKnown?.(uid, d);
+                }
+            },
+            getBarRenderState
         });
         if (hostEl) player.mount(hostEl);
         player.setLocalVolume(localVol);
         onRegisterPosProvider(() => player?.getCurrentPositionSec() ?? 0);
+        fxTimer = setInterval(updateBarOverlay, 125); // 8 Hz non-reactive DOM scrim/sway
+        lastSyncKey = `${streamState.active?.uid ?? ""}|${streamState.isPlaying ? 1 : 0}|${Math.round(streamState.posSec * 10)}|${streamState.updatedAtMs}`;
         void player.syncTo(streamState, Date.now());
     });
 
     onDestroy(() => {
+        if (fxTimer !== null) {
+            clearInterval(fxTimer);
+            fxTimer = null;
+        }
         onRegisterPosProvider(null);
         player?.dispose();
         player = null;
@@ -92,7 +157,7 @@
 </script>
 
 {#if active}
-    <div class="stream-monitor" class:is-collapsed={collapsed}>
+    <div class="stream-monitor" class:is-collapsed={collapsed} bind:this={monitorEl}>
         <div class="sm-head">
             <span class="sm-badge" style="background:{badge?.color || '#ff2a85'}">
                 {badge?.icon} {badge?.label}
@@ -114,6 +179,7 @@
         <!-- NEVER use display:none on iframe host (YouTube/Safari halt audio!) -->
         <div class="sm-stage-wrap" class:sm-slim={collapsed}>
             <div class="sm-player-host" bind:this={hostEl}></div>
+            <div class="sm-fx-scrim" bind:this={scrimEl}></div>
             {#if autoplayBlocked && !collapsed}
                 <button type="button" class="sm-unlock-overlay" onclick={handleSyncTap}>
                     🔊 Tap to Sync Club Audio
@@ -149,12 +215,23 @@
                 aria-label="Stream volume"
                 title="Local volume"
             />
-            {#if !isGuest}
+            {#if !isGuest && isInCasino}
                 <button type="button" class="sm-btn" onclick={onTogglePlayPause} title="Play / Pause">
                     {streamState.isPlaying ? "⏸️" : "▶️"}
                 </button>
                 <button type="button" class="sm-btn" onclick={onSkip} title="Next track / Stop">
                     ⏭️
+                </button>
+            {/if}
+            {#if onToggleCarry}
+                <button
+                    type="button"
+                    class="sm-btn"
+                    class:sm-follow-on={carryStream}
+                    onclick={() => onToggleCarry(!carryStream)}
+                    title={carryStream ? "Following across zones (click to scope to Casino)" : "Keep listening in Museum & Park"}
+                >
+                    🎧
                 </button>
             {/if}
             <button type="button" class="sm-btn" onclick={onOpenDeck} title="Open DJ Deck">
@@ -253,6 +330,20 @@
     .sm-player-host {
         width: 100%;
         height: 146px;
+    }
+
+    .sm-fx-scrim {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 180ms linear;
+    }
+
+    .sm-btn.sm-follow-on {
+        background: #0e7490;
+        border-color: #22d3ee;
+        color: #ffffff;
     }
 
     .sm-unlock-overlay {

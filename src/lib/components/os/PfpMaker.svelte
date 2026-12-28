@@ -24,6 +24,13 @@
         if (isFocused && !isMinimized && !hasBeenRevealed) {
             hasBeenRevealed = true;
         }
+        if (isMinimized && hdSlotCache.size > 0) {
+            hdSlotCache.clear();
+            if (canvasElement) {
+                canvasElement.width = 0;
+                canvasElement.height = 0;
+            }
+        }
     });
 
     // Component-scoped active-slot cache for original 2048x2048 PNG layers (strictly <= 9 active slots,
@@ -168,7 +175,7 @@
     }
 
     async function renderPfp() {
-        if (!canvasElement) return;
+        if (isMinimized || !canvasElement) return;
 
         const activeTraits = { ...currentTraits };
         const activeRing = currentRing;

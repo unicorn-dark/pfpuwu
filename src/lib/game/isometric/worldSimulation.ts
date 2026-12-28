@@ -136,10 +136,11 @@ export class WorldSimulation {
         this.cameraY = pt.y - canvasH / 2 + camOffsetY;
     }
 
-    public stepCamera(canvasW: number, canvasH: number, factor = 0.14, camOffsetY = 0) {
+    public stepCamera(canvasW: number, canvasH: number, factor = 0.14, camOffsetY = 0, deltaSec?: number) {
         const pt = gridToScreen(this.x, this.y, 0, 0, 0, canvasW, canvasH);
-        this.cameraX += (pt.x - canvasW / 2 - this.cameraX) * factor;
-        this.cameraY += (pt.y - canvasH / 2 + camOffsetY - this.cameraY) * factor;
+        const k = deltaSec !== undefined ? 1 - Math.exp(-Math.max(0.001, Math.min(0.1, deltaSec)) * 9) : factor;
+        this.cameraX += (pt.x - canvasW / 2 - this.cameraX) * k;
+        this.cameraY += (pt.y - canvasH / 2 + camOffsetY - this.cameraY) * k;
     }
 
     public setZoneAndSpawn(zone: WorldZone, x: number, y: number, canvasW: number, canvasH: number) {

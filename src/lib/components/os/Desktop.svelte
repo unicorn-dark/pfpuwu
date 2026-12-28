@@ -216,7 +216,10 @@
                         <div class="app-content">
                             {#if loadedAsyncApps["namecard"]}
                                 {@const NamecardComp = loadedAsyncApps["namecard"]}
-                                <NamecardComp isMinimized={win.isMinimized} />
+                                <NamecardComp
+                                    isMinimized={win.isMinimized}
+                                    isFocused={win.zIndex === $highestZIndex}
+                                />
                             {:else}
                                 <div class="app-chunk-loading">⌛ Loading My Namecard...</div>
                             {/if}
